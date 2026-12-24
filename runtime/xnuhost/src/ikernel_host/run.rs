@@ -468,7 +468,7 @@ fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'st
 fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
     enabled
         && !simulated
-        && matches!(profile, "galaxy-s25-ultra" | "galaxy-s26-ultra")
+        && matches!(profile, "galaxy-s25" | "galaxy-s25-ultra" | "galaxy-s26-ultra")
         && crate::session::native_cellular_host(profile, facts)
 }
 
@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn host_pdn_is_exclusive_to_matched_native_s25_and_s26_ultra() {
+    fn host_pdn_is_exclusive_to_matched_native_s25_s25_ultra_and_s26_ultra() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
             device: "pa3q".into(),
@@ -1419,6 +1419,15 @@ mod tests {
         assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, false, false));
         assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, true, true));
         assert!(!native_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25", &facts, true, false));
+
+        facts.model = "SM-S931B".into();
+        facts.device = "pa1q".into();
+        assert!(native_pdn_allowed("galaxy-s25", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25", &facts, false, false));
+        assert!(!native_pdn_allowed("galaxy-s25", &facts, true, true));
+        assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25-plus", &facts, true, false));
 
         facts.model = "SM-S948B".into();
         facts.device = "m3q".into();
