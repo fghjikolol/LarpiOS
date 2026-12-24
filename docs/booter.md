@@ -3615,9 +3615,9 @@ profile's iKernel takeover and hardware Metal checks. Both advertise
 `engine=ikernel metal=required` in `--host-info`. Preflight rejects an
 incompatible engine or missing GPU host before stopping Android.
 
-For [native packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
+For [S25, S25 Ultra and S26 Ultra packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
 xnuhost checks the live Android properties and selected profile before passing
-`ONEIOS_S25_PDN=1` to iKernel. In addition to the matched S25 Ultra and S26 Ultra,
+`ONEIOS_S25_PDN=1` to iKernel. In addition to the matched base S25, S25 Ultra and S26 Ultra,
 the flag covers the S23 Ultra, [S24 Ultra](cellular.md#s24-ultra-packet-data-in-ikernel)
 and named or automatic REDMAGIC NX809J sessions with explicit `native-cellular=1`.
 The S24 Ultra requires the `galaxy-s24-ultra` profile and live `SM-S928*` / `e3q` /

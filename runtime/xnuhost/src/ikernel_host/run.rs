@@ -470,7 +470,7 @@ fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled:
         return false;
     }
     match profile {
-        "galaxy-s25-ultra" | "galaxy-s26-ultra" => crate::session::native_cellular_host(profile, facts),
+        "galaxy-s25" | "galaxy-s25-ultra" | "galaxy-s26-ultra" => crate::session::native_cellular_host(profile, facts),
         // #642: the inherited rmnet link had no DNS. Bind the actual data SIM
         // via WDS instead of treating a leftover Android bearer as its uplink.
         "auto" | "redmagic-11-pro-plus" => {
@@ -1664,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn host_pdn_checks_matched_native_s25_and_s26_ultra() {
+    fn host_pdn_checks_matched_native_s25_s25_ultra_and_s26_ultra() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
             device: "pa3q".into(),
@@ -1675,6 +1675,15 @@ mod tests {
         assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, false, false));
         assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, true, true));
         assert!(!native_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25", &facts, true, false));
+
+        facts.model = "SM-S931B".into();
+        facts.device = "pa1q".into();
+        assert!(native_pdn_allowed("galaxy-s25", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25", &facts, false, false));
+        assert!(!native_pdn_allowed("galaxy-s25", &facts, true, true));
+        assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25-plus", &facts, true, false));
 
         facts.model = "SM-S948B".into();
         facts.device = "m3q".into();
