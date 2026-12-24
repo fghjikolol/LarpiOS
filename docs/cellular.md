@@ -723,6 +723,7 @@ cellular data in Settings.
 
 The fallback requires iKernel Takeover, an enabled native modem bridge and a
 matching physical phone and profile: SM-S938 / pa3q / SM8750 for S25 Ultra,
+SM-S931 / pa1q / SM8750 for the [base S25](#base-galaxy-s25-on-request),
 or SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
 `s26-cellular=1`; explicit `native-cellular=0` wins. Simulation, hosted XNU,
 `wifi=cell`, other profiles and disabled native cellular leave the fallback
@@ -857,3 +858,29 @@ off and on, then run `oneios-tool phone return`. Check for
 link and routing state with the baseline, verify One UI has reattached on the
 same SIM and load a fresh page over Android mobile data with Wi-Fi still off.
 Session exit alone does not demonstrate working data.
+
+### Base Galaxy S25 on request
+
+The base S25 (SM-S931, pa1q, SM8750) has the S25 Ultra's chip and rmnet layout. Until
+2026-12-24, `native-cellular=1` on it started the iKernel modem bridge without the
+[packet data fallback](#native-packet-data-on-s25-ultra-and-s26-ultra), and the hosted engine refused the
+phone. Both now accept the matched hardware.
+
+It is off unless `native-cellular=1` is set. The Ultra's automatic choice in the hosted engine
+does not apply. That the base model's modem accepts the same WDS binding (endpoint 4,
+interface 1, mux 8 on `rmnet_data7`) is inferred from the shared chip.
+Host-tested only, **not booted**. No registration, data, SMS or call has been
+observed on this model. Do not use it for emergency or otherwise critical calls.
+
+1. In One UI, use an ordinary active SIM and confirm that mobile data works with Wi-Fi off.
+2. Set `native-cellular=1`. With iOS stopped, run `oneios-tool phone ikernel sync-v54`, which
+   restores CommCenter and the call services and records the modem firmware version.
+3. With two active SIMs, set `ONEIOS_CELL_SLOT` or choose the data line in iOS. The worker
+   does not guess.
+4. Start iOS and check in this order: `native Preboot manifest ready`, `CommCenter using
+   Android-managed firmware (live QMI)`, `opens qmux1`, `pdn: PDN up on rmnet_data7`. The
+   first one missing names the step that failed.
+5. Load a page with Wi-Fi off. Return to One UI and confirm that its mobile data and an
+   ordinary call still work.
+
+To revert, set `native-cellular=0`, sync again and start a new session.
