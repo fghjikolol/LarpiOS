@@ -283,6 +283,13 @@ impl Payload {
         }
         let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
         let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+        // Both settings change launchd's jobs. A root that was prepared without them is not current.
+        if native_cellular {
+            stamp.push_str(":cellular");
+        }
+        if jailbreak && stage.join(format!("ikernel-root/private{UICACHE}")).is_file() {
+            stamp.push_str(":uicache");
+        }
         Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch, jailbreak, nativemetal, synthesized_sums })
     }
 
@@ -932,6 +939,36 @@ mod tests {
         stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true).unwrap();
         assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
         assert!(!updated.join(CAM_ORIG).exists());
+    }
+
+    #[test]
+    fn turning_on_cellular_or_the_jailbreak_updates_a_prepared_root() {
+        let (stage, _guard) = super::super::tests::fixture();
+        legacy_kit(&stage);
+        let root = stage.join("ikernel-root");
+        fs::create_dir(&root).unwrap();
+        let load = |config: &str| Payload::load(&stage, config, "SM-S931B", "24B156").unwrap();
+        let plain = load("");
+        member(&root, STAMP, plain.stamp.as_bytes());
+        for (src, rel, mode) in &plain.files {
+            member(&root, rel, &fs::read(src).unwrap());
+            fs::set_permissions(root.join(rel), Permissions::from_mode(*mode)).unwrap();
+        }
+        member(&root, NATIVEMETAL_PUBLISH, b"");
+        assert!(load("native-cellular=0\nikernel-jailbreak=1\n").current(&root).unwrap());
+        let cellular = load("native-cellular=1\n");
+        assert!(!cellular.current(&root).unwrap());
+        member(&root, STAMP, cellular.stamp.as_bytes());
+        assert!(cellular.current(&root).unwrap());
+        assert!(!plain.current(&root).unwrap());
+
+        member(&root, &format!("private{UICACHE}"), b"#!/bin/sh");
+        member(&root, STAMP, plain.stamp.as_bytes());
+        assert!(load("").current(&root).unwrap());
+        assert!(!load("ikernel-jailbreak=1\n").current(&root).unwrap());
+        member(&root, "private/var/jb/.oneios_jb_enabled", b"1");
+        assert!(!load("").current(&root).unwrap());
+        assert!(load("ikernel-jailbreak=0\n").current(&root).unwrap());
     }
 
     #[test]
