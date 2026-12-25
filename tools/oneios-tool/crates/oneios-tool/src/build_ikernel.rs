@@ -1397,16 +1397,15 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     }
 }
 
-fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
-    job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
-    let store_dir = ctx.root.join("out/userland/store");
+fn build_ipa_tool(root: &Path) -> Result<PathBuf> {
+    let store_dir = root.join("out/userland/store");
     fs::create_dir_all(&store_dir).map_err(|e| format!("mkdir {}: {e}", store_dir.display()))?;
     let ipa_tool = store_dir.join("oneios-ipa");
-    let store = ctx.root.join("userland/store");
-    let clang = ctx.root.join("scripts/ios/ios-clang");
+    let store = root.join("userland/store");
+    let clang = root.join("scripts/ios/ios-clang");
     let mut compile = Command::new(&clang);
     compile
-        .current_dir(&ctx.root)
+        .current_dir(root)
         .args(["-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iuserland/store"])
         .arg(store.join("oneios_codesign_core.c"))
         .arg(store.join("oneios_adhocsign.m"))
@@ -1428,8 +1427,20 @@ fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     if !status.success() {
         return Err(format!("ldid failed to sign oneios-ipa: {status}"));
     }
-    let mut opts = crate::jailbreak::BuildOptions::default();
-    opts.oneios_ipa = Some(ipa_tool);
+    Ok(ipa_tool)
+}
+
+fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
+    // A Linux host without the iPhoneOS SDK can use the helper that a Mac built and signed.
+    let ipa_tool = match std::env::var_os("ONEIOS_IPA") {
+        Some(path) => PathBuf::from(path),
+        None => build_ipa_tool(&ctx.root)?,
+    };
+    if !ipa_tool.is_file() {
+        return Err(format!("no oneios-ipa at {}", ipa_tool.display()));
+    }
+    let opts = crate::jailbreak::BuildOptions { oneios_ipa: Some(ipa_tool), ..Default::default() };
     let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;
     let dir = ctx.root.join(crate::jailbreak::CACHE_REL_DIR);
     Ok(vec![dir.join(&manifest.archive_name), dir.join("manifest.json"), dir.join("manifest.txt")])
