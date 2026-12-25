@@ -27,7 +27,7 @@ ready() {
     [ -f "$CONF" ] && [ -d "$ROOT/private/var" ] || die "no prepared iKernel iOS on this phone"
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
-        0.1.117-s25.[1-9]*) ;;
+        0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*) ;;
         *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.117-s25.1 in the OneOS app first." ;;
     esac
 }
