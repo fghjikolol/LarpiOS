@@ -279,6 +279,18 @@ pub enum Command {
         #[arg(long)]
         archive: PathBuf,
     },
+    /// On the phone, with iOS stopped: install, turn off or report the rootless jailbreak (used by the OneOS app).
+    JailbreakLocal {
+        /// This phone's OneiOS stage
+        #[arg(long, value_name = "STAGE")]
+        local: PathBuf,
+        /// Install this `jb.tar.gz` and turn the jailbreak on
+        #[arg(long, value_name = "FILE", conflicts_with = "off")]
+        archive: Option<PathBuf>,
+        /// Turn it off. The installed packages stay on the phone
+        #[arg(long)]
+        off: bool,
+    },
     /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
     /// boot-time uicache job registers it on the next guest start).
     InstallGuestApp {
@@ -2504,6 +2516,18 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         let change = if *auto { Some(0) } else { gib.map(|n| n.get()) };
         return prepare_v54::storage::local(stage, change, *json).map(|_| 0);
     }
+    if let Command::JailbreakLocal { local, archive, off } = &command {
+        use prepare_v54::jailbreak::{self, Action};
+        if serial.is_some() {
+            bail!("jailbreak-local works on the phone itself, without --serial");
+        }
+        let action = match archive {
+            Some(file) => Action::Install(file),
+            None if *off => Action::Off,
+            None => Action::Status,
+        };
+        return jailbreak::local(local, &action).map(|_| 0);
+    }
     if let Command::TransitionEvidence { path } = &command {
         return transitions::evidence::report(path).map(|_| 0);
     }
@@ -2596,6 +2620,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
         Command::Stage { dir, .. } => stage(&adb, &dir).map(|_| 0),
+        Command::JailbreakLocal { .. } => unreachable!("on-device jailbreak handled before connecting to adb"),
         Command::InstallJailbreak { archive } => install_jailbreak(&adb, &archive).map(|_| 0),
         Command::InstallGuestApp { app } => install_guest_app(&adb, &app).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),

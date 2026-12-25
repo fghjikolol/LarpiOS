@@ -57,6 +57,19 @@ oneios-tool phone ikernel jailbreak enable-tweaks
 oneios-tool phone ikernel jailbreak safe-mode-reset
 ```
 
+On the phone itself, with iOS stopped, the staged runtime's tool does the same without a PC. The OneOS app's
+**Sileo and .ipa installs** option runs it:
+
+```sh
+T=/data/local/tmp/oneios/runtime/bin/oneios-tool
+$T phone ikernel jailbreak-local --local /data/local/tmp/oneios                       # installed=0|1, enabled=0|1
+$T phone ikernel jailbreak-local --local /data/local/tmp/oneios --archive jb.tar.gz   # install and turn on
+$T phone ikernel jailbreak-local --local /data/local/tmp/oneios --off                 # turn off, keep the files
+```
+
+It unpacks beside `/var/jb`, checks the required programs, then renames. A damaged archive, a `/var/jb` without
+OneiOS's marker or a failed launchd update leaves the phone as it was. **Host-tested only, not booted.**
+
 The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`) enforces:
 
 - POSIX ustar, PAX (`x`/`g`), and GNU LongName (`L`/`K`) support
