@@ -695,6 +695,17 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         line: false,
         ..text(
+            conf("cell-slot", Kind::Choice(&["auto", "1", "2"]), "auto", None),
+            "Cellular",
+            "Data SIM",
+            "The SIM slot that native cellular uses for mobile data. With two active SIMs, choose 1 or 2: auto starts \
+             data only when a single SIM is ready (the S26 Ultra follows the choice made in iOS).",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
             conf("s26-cellular", BOOL, "0", None),
             "Cellular",
             "Galaxy S26 Ultra: native cellular",

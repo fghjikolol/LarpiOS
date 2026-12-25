@@ -717,6 +717,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cell-iradio",
     "native-cellular",
     "s26-cellular",
+    "cell-slot",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -1028,6 +1029,8 @@ pub struct Config {
     pub native_cellular: Option<bool>,
     /// Explicit session opt-in for the SM-S948B native baseband experiment.
     pub s26_cellular: bool,
+    /// The SIM slot of the native modem's data call: 1 or 2, or 0 to need one unambiguous card.
+    pub cell_slot: u8,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1530,6 +1533,7 @@ impl Config {
             cell_iradio: None,
             native_cellular: None,
             s26_cellular: false,
+            cell_slot: 0,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1843,6 +1847,14 @@ impl Config {
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
             "s26-cellular" => self.s26_cellular = flag(value)?,
+            "cell-slot" => {
+                self.cell_slot = match value {
+                    "auto" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    _ => return Err(SetError::BadValue),
+                }
+            }
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2420,6 +2432,7 @@ impl Config {
         take!(self, image, "cell-iradio", cell_iradio);
         take!(self, image, "native-cellular", native_cellular);
         take!(self, image, "s26-cellular", s26_cellular);
+        take!(self, image, "cell-slot", cell_slot);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -3305,7 +3318,8 @@ impl Config {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
-            | "s26-cellular" => self.given(key) || image.given(key),
+            | "s26-cellular"
+            | "cell-slot" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -3471,6 +3485,7 @@ fn device_key(key: &str) -> bool {
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
             | "s26-cellular"
+            | "cell-slot"
             | "touch-rotate"
             | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
@@ -4198,6 +4213,13 @@ impl Config {
             "ikernel-hdr" => on(self.ikernel.hdr),
             "native-cellular" => on(self.native_cellular.unwrap_or(false)),
             "s26-cellular" => on(self.s26_cellular),
+            "cell-slot" => {
+                if self.cell_slot == 0 {
+                    "auto".to_string()
+                } else {
+                    self.cell_slot.to_string()
+                }
+            }
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),
