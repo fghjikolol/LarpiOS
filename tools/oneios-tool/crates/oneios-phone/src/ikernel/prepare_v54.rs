@@ -2,6 +2,7 @@
 //! deliberately independent of the standalone developer root (ikernel/root).
 
 pub(in crate::ikernel) mod guest;
+pub(super) mod jailbreak;
 mod repair;
 pub(super) mod storage;
 pub(super) mod upgrade;
