@@ -519,6 +519,10 @@ With the socket present, the runtime also clears stale XML launchd disable entri
 [The sync-v54 launchd policy](https://github.com/akshaynexus/OneiOS/commit/4804d11673fefc96d55f6fcc1b729e7bbc288fd2)
 keeps the CallKit listeners on demand. Binary disable plists are left untouched.
 
+The app's iKernel repair and `prepare-v54 --repair` notice a later change of `native-cellular`
+or `s26-cellular` and restore or prune CommCenter's jobs. Before, an already prepared root with
+the same runtime was reported ready and left unchanged, so only `sync-v54` applied the switch.
+
 Host checks passed with `cd runtime/ikernel && cargo test --locked` (248 tests) and
 `cd runtime && cargo test --locked -p xnuhost -p onebridges --lib baseband` (18 tests),
 each from the repository root. `oneios-tool build ikernel rust --out out/bb33/arm64`
