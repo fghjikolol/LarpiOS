@@ -1,0 +1,73 @@
+# Tests and builds the OneOS app with the jailbreak option, as a test APK. This makes no release.
+name: s25 app
+on:
+  push:
+    branches: ['s25-app*']
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_PACKAGES_USER: ${{ github.actor }}
+      GH_PACKAGES_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the app counts commits for its version
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+      - name: Android SDK platform 37
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mksh
+      - name: Root script tests of the jailbreak option
+        working-directory: app-android
+        run: ./gradlew --console=plain :core:root:testDebugUnitTest --tests '*OneiosScriptTest.jailbreak*'
+      - name: Guest app
+        run: scripts/build-guest-manager.sh --debug
+      - name: APK
+        working-directory: app-android
+        run: ./gradlew --parallel --console=plain assembleFullDebug
+      - name: Name it
+        run: |
+          set -euo pipefail
+          src=app-android/app/build/outputs/apk/full/debug/app-full-debug.apk
+          v=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$src" | sed -n "1s/.* versionName='\([^']*\)'.*/\1/p")
+          mkdir -p "$RUNNER_TEMP/apk"
+          cp "$src" "$RUNNER_TEMP/apk/OneOS-$v-jailbreak-test.apk"
+          cd "$RUNNER_TEMP/apk"; sha256sum ./*.apk | tee SHA256SUMS
+          echo "::notice::$(cat SHA256SUMS)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oneos-app-jailbreak
+          path: ${{ runner.temp }}/apk/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Every app test
+        working-directory: app-android
+        run: ./gradlew --parallel --console=plain --continue test
+      - name: Failed tests
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as E
+          for f in glob.glob("app-android/**/test-results/**/*.xml", recursive=True):
+              for c in E.parse(f).iter("testcase"):
+                  for x in c.findall("failure"):
+                      print("::error::" + c.get("classname") + "." + c.get("name") + ": " + (x.get("message") or "")[:900].replace("\n", " | "))
+          PY
