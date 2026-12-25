@@ -17,6 +17,7 @@ import com.fahadali.oneos.core.model.OneiosKind
 import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.core.model.Units
+import com.fahadali.oneos.core.root.Jailbreak
 import com.fahadali.oneos.core.root.OneiosCorefp
 import com.fahadali.oneos.core.root.OneiosFlow
 import com.fahadali.oneos.core.root.OneiosRoot
@@ -35,6 +36,7 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
     private var kind: OneiosKind =
         if (saved?.getString(KEY_KIND) == OneiosKind.RUNTIME.word) OneiosKind.RUNTIME else OneiosKind.IMAGE
     private var kernelcache: Boolean = saved?.getBoolean(KEY_KERNELCACHE) == true
+    private var jailbreak: Boolean = saved?.getBoolean(KEY_JAILBREAK) == true
 
     private val launcher: ActivityResultLauncher<Array<String>> =
         a.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -43,7 +45,11 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
                     OneiosErrors.busy(a, step())
                     return@registerForActivityResult
                 }
-                if (kernelcache) OneiosJob.importKernelcache(a, uri) else OneiosJob.importFile(a, kind, uri)
+                when {
+                    jailbreak -> OneiosJob.installJailbreak(a, uri)
+                    kernelcache -> OneiosJob.importKernelcache(a, uri)
+                    else -> OneiosJob.importFile(a, kind, uri)
+                }
                 OneiosActions.showProgress(a)
             }
         }
@@ -51,6 +57,7 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
     fun save(out: Bundle) {
         out.putString(KEY_KIND, kind.word)
         out.putBoolean(KEY_KERNELCACHE, kernelcache)
+        out.putBoolean(KEY_JAILBREAK, jailbreak)
     }
 
     fun pick(what: OneiosKind) {
@@ -58,6 +65,7 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
             if (what == OneiosKind.RUNTIME) R.string.oneios_running_import_runtime else R.string.oneios_running_import_image)
         kind = what
         kernelcache = false
+        jailbreak = false
         launch(arrayOf("application/zstd", "application/octet-stream", "*/*"))
     }
 
@@ -65,10 +73,20 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
     fun pickKernelcache() {
         if (OneiosJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_running_stage_kb)
         kernelcache = true
+        jailbreak = false
         launch(arrayOf("application/octet-stream", "*/*"))
     }
 
+    /** The jailbreak archive, `oneios-jailbreak-….tar.gz` (any file: root's tool checks what is in it). */
+    fun pickJailbreak() {
+        if (OneiosJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_running_jailbreak)
+        kernelcache = false
+        jailbreak = true
+        launch(arrayOf("application/gzip", "application/x-gzip", "application/octet-stream", "*/*"))
+    }
+
     private fun step(): Int = when {
+        jailbreak -> R.string.oneios_running_jailbreak
         kernelcache -> R.string.oneios_running_stage_kb
         kind == OneiosKind.RUNTIME -> R.string.oneios_running_import_runtime
         else -> R.string.oneios_running_import_image
@@ -85,6 +103,7 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
     private companion object {
         const val KEY_KIND = "oneios_pick_kind"
         const val KEY_KERNELCACHE = "oneios_pick_kernelcache"
+        const val KEY_JAILBREAK = "oneios_pick_jailbreak"
     }
 }
 
@@ -522,6 +541,20 @@ internal object OneiosActions {
             .setPositiveButton(R.string.oneios_old_ios_run) { _, _ -> OneiosJob.removeOldIos(a) }.show()
     }
 
+    /**
+     * Sileo and .ipa installs ([OneiosJob.installJailbreak]): asked first, with what it means, then the picker. OneOS
+     * neither ships nor downloads the archive. A second install only updates OneiOS's own files.
+     */
+    fun askJailbreak(a: AppCompatActivity, picker: OneiosPicker, now: Jailbreak) {
+        if (!OneiosJob.canStart() || OneiosToolJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_running_jailbreak)
+        val d = AlertDialog.Builder(a).setTitle(R.string.oneios_jailbreak)
+            .setMessage(if (now == Jailbreak.NONE) R.string.oneios_jailbreak_about else R.string.oneios_jailbreak_again)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_jailbreak_pick) { _, _ -> picker.pickJailbreak() }
+        if (now == Jailbreak.ON) d.setNeutralButton(R.string.oneios_jailbreak_off_run) { _, _ -> OneiosJob.jailbreakOff(a) }
+        d.show()
+    }
+
     /** The kept kernel set becomes the image's again (root's `restore kernel`, with its own receipt). */
     fun confirmRestoreKernel(a: AppCompatActivity) {
         AlertDialog.Builder(a).setTitle(R.string.oneios_kernel_restore).setMessage(R.string.oneios_kernel_restore_line)
@@ -585,6 +618,7 @@ internal object OneiosActions {
         when (job) {
             OneiosFlow.Job.CHECK -> R.string.oneios_running_check
             OneiosFlow.Job.REPAIR_IKERNEL -> R.string.oneios_running_repair_ikernel
+            OneiosFlow.Job.JAILBREAK -> R.string.oneios_running_jailbreak
             OneiosFlow.Job.UPDATE_IKERNEL -> R.string.oneios_running_update_ikernel
             OneiosFlow.Job.REMOVE_OLD_IOS -> R.string.oneios_running_old_ios
             OneiosFlow.Job.PREPARE_MACOS -> R.string.oneios_macos_prepare_running

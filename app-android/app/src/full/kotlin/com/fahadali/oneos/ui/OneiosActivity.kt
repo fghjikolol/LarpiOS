@@ -22,6 +22,7 @@ import com.fahadali.oneos.core.model.OneiosMessage
 import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.core.model.OneiosUpdates
+import com.fahadali.oneos.core.root.Jailbreak
 import com.fahadali.oneos.core.root.OneiosFlow
 import com.fahadali.oneos.core.root.OneiosStatus
 import com.fahadali.oneos.core.root.OneiosSteps
@@ -164,7 +165,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
     ).joinToString(" · ")
 
     private fun showsStandaloneProgress(s: OneiosJob.State): Boolean = when (s.job) {
-        OneiosFlow.Job.CHECK, OneiosFlow.Job.REPAIR_IKERNEL, OneiosFlow.Job.UPDATE_IKERNEL,
+        OneiosFlow.Job.CHECK, OneiosFlow.Job.REPAIR_IKERNEL, OneiosFlow.Job.JAILBREAK, OneiosFlow.Job.UPDATE_IKERNEL,
         OneiosFlow.Job.REMOVE_OLD_IOS, OneiosFlow.Job.PREPARE_MACOS, OneiosFlow.Job.GUNYAH_PREPARE,
         OneiosFlow.Job.GUNYAH_RESET, OneiosFlow.Job.CLEAN_STORAGE -> true
         null -> s.waitingFor != null
@@ -383,6 +384,21 @@ class OneiosActivity : EdgeToEdgeActivity() {
                 state, getString(R.string.oneios_old_ios), getString(R.string.oneios_old_ios_line), chevron = true,
                 enabled = idle && !toolBusy && !st.sessionOpen && !st.sessionReturning && !OneiosConfJob.state.busy,
             ) { OneiosActions.confirmRemoveOldIos(this) }
+        }
+        val jailbreak = st?.jailbreak
+        if (st != null && jailbreak != null && st.engine == OneiosEngine.IKERNEL && st.guestOs != OneiosStatus.GUEST_OS_MACOS) {
+            PrebootCards.row(
+                state, getString(R.string.oneios_jailbreak),
+                getString(
+                    when (jailbreak) {
+                        Jailbreak.ON -> R.string.oneios_jailbreak_on_line
+                        Jailbreak.OFF -> R.string.oneios_jailbreak_off_line
+                        Jailbreak.NONE -> R.string.oneios_jailbreak_none_line
+                    },
+                ),
+                chevron = true,
+                enabled = idle && !toolBusy && !st.sessionOpen && !st.sessionReturning && !OneiosConfJob.state.busy,
+            ) { OneiosActions.askJailbreak(this, picker, jailbreak) }
         }
         val imageLabel = if (st?.nativeVersion != null && st.image?.build != st.nativeBuild) {
             R.string.oneios_hosted_image

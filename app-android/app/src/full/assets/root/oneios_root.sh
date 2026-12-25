@@ -86,6 +86,11 @@
 #                               Refuses with no fallback or during a session.
 #   repair-ikernel
 #     Restore supported cache files with the verified runtime tool, then verify; never start a session.
+#   jailbreak-install <bytes> <sha256>
+#     Take the rootless jailbreak archive (Sileo, OneInstaller) on stdin and let the verified runtime tool check it, put
+#     it at /var/jb of the staged iOS and turn it on. Installed packages stay. Refuses during a session.
+#   jailbreak-off
+#     Turn it off with the same tool. Its files stay.
 #   update-ikernel
 #     Download, migrate and verify native iOS 27.3. Switching is a separate user action.
 #     With no native iOS yet, it first makes the 24B156 one from the staged image.
@@ -236,6 +241,8 @@ EXIT_USAGE=3
 EXIT_FAILED=4
 # One file of a runtime package or an image set: 16 GiB at most.
 RECEIVE_MAX=17179869184
+# The jailbreak archive is about 40 MB.
+JAILBREAK_MAX=536870912
 SCRIPT_MAX=1048576
 
 say() { echo "$*"; }
@@ -616,6 +623,7 @@ do_status() {
     if gunyah_leftovers; then say "@@RESULT gunyah-files 1"; fi
     st=$(cat "$STAGE/control/state" 2>/dev/null)
     if session_open; then say "@@RESULT session open ${st:-running}"; else say "@@RESULT session none ${st:-never}"; fi
+    if mine "$STAGE/ikernel-root"; then say "@@RESULT jailbreak $(jailbreak_state)"; fi
     if ! session_open && mine "$STAGE/ikernel-root" && [ -f "$STAGE/ikernel-root/.system-volume" ] &&
         mine "$STAGE/runtime/bin" && (tool_check) >/dev/null 2>&1; then
         # Report the installed native iKernel build on every engine so the app can show version mismatches
@@ -2276,6 +2284,66 @@ do_repair_ikernel() {
     say "@@OK repair-ikernel"
 }
 
+# none, off or on: whether the staged iOS has the rootless jailbreak. Reads files only (status runs it).
+jailbreak_state() {
+    js_jb="$STAGE/ikernel-root/private/var/jb"
+    [ ! -L "$js_jb" ] && [ -f "$js_jb/.oneios_jb_enabled" ] && [ -f "$js_jb/usr/bin/dpkg" ] || { echo none; return 0; }
+    js=1
+    for cf in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do
+        [ -f "$cf" ] && [ ! -L "$cf" ] && mine "$cf" || continue
+        js_v=$(sed -n 's/^[[:space:]]*ikernel-jailbreak=\([^[:space:]]*\)[[:space:]]*$/\1/p' "$cf" | tail -n 1)
+        case "$js_v" in 1|yes|true) js=1 ;; 0|no|false) js=0 ;; esac
+    done
+    [ "$js" = 1 ] && echo on || echo off
+}
+
+# The checks both verbs share, then the tool's jailbreak-local with the rest of the arguments.
+jailbreak_ready() {
+    stage_ok
+    session_open && refuse "an iOS session is running: return to One UI first"
+    require_unmounted_stage
+    [ "$(conf_engine_read)" = ikernel ] || refuse "The jailbreak needs iKernel: select it as the runtime engine first."
+    mine "$STAGE/ikernel-root" || refuse "Prepare iOS on iKernel first."
+    mine "$STAGE/runtime/bin" && runtime_bin_present bin/oneios-tool || refuse "Update the OneiOS runtime first."
+    tool_check
+    "$TOOL_BIN" phone ikernel jailbreak-local --help </dev/null >/dev/null 2>&1 ||
+        refuse "Update the OneiOS runtime first: this one cannot install a jailbreak on the phone."
+}
+jailbreak_run() { # <the tool's last line> <arguments>
+    jr_want=$1
+    shift
+    jr_log=$("$TOOL_BIN" phone ikernel jailbreak-local --local "$STAGE" "$@" </dev/null 2>&1)
+    jr_code=$?
+    rm -f "$STAGE/jailbreak.tar.gz"
+    if [ "$jr_code" != 0 ] || [ "$(printf '%s\n' "$jr_log" | sed '/^$/d' | tail -n 1)" != "$jr_want" ]; then
+        jr_why=$(ikernel_reason "$jr_log")
+        printf '@@REFUSED Jailbreak: %s\n' "${jr_why:-no answer (exit $jr_code)}"
+        exit "$EXIT_REFUSED"
+    fi
+}
+
+do_jailbreak_install() {
+    [ $# -eq 2 ] || usage "jailbreak-install <bytes> <sha256>"
+    is_dec "$1" && [ "$1" -ge 1 ] || usage "jailbreak-install: size '$1'"
+    awk -v b="$1" -v m="$JAILBREAK_MAX" 'BEGIN { exit !(b + 0 <= m + 0) }' || refuse "the jailbreak file is too large"
+    is_hex64 "$2" || usage "jailbreak-install: SHA-256"
+    jailbreak_ready
+    say "@@STEP Copying the jailbreak…"
+    [ ! -L "$STAGE/jailbreak.tar.gz" ] || refuse "$STAGE/jailbreak.tar.gz is a link"
+    take "$STAGE/jailbreak.tar.gz" "$1" "$2" 0600
+    say "@@STEP Installing Sileo and updating iOS…"
+    jailbreak_run "jailbreak ready" --archive "$STAGE/jailbreak.tar.gz"
+    say "@@OK jailbreak-install"
+}
+
+do_jailbreak_off() {
+    [ $# -eq 0 ] || usage "jailbreak-off"
+    jailbreak_ready
+    say "@@STEP Turning the jailbreak off…"
+    jailbreak_run "jailbreak off" --off
+    say "@@OK jailbreak-off"
+}
+
 macos_prepare_progress() {
     while IFS= read -r pm_line; do
         case "$pm_line" in
@@ -3500,6 +3568,8 @@ case "$verb" in
     finish) do_finish "$@" ;;
     restore) do_restore_kernel "$@" ;;
     repair-ikernel) do_repair_ikernel "$@" ;;
+    jailbreak-install) do_jailbreak_install "$@" ;;
+    jailbreak-off) do_jailbreak_off "$@" ;;
     update-ikernel) do_update_ikernel "$@" ;;
     remove-old-ios) do_remove_old_ios "$@" ;;
     prepare-macos) do_prepare_macos "$@" ;;
@@ -3525,5 +3595,5 @@ case "$verb" in
     sapd-place) do_sapd_place "$@" ;;
     sapd-kit) do_sapd_kit "$@" ;;
     corefetch) do_corefetch "$@" ;;
-    *) usage "oneios_root.sh status|begin|receive|script|kbinput|kbcache|kbclean|finish|restore|repair-ikernel|update-ikernel|remove-old-ios|prepare-macos|ikernel-storage|storage|gunyah-prepare|gunyah-reset|switch|return|remove|check|uncheck|checkfile|logs|switchlog|logfile|tool|untool|conf|corefp-place|patches|addon-merge|sapd-place|sapd-kit|corefetch" ;;
+    *) usage "oneios_root.sh status|begin|receive|script|kbinput|kbcache|kbclean|finish|restore|repair-ikernel|jailbreak-install|jailbreak-off|update-ikernel|remove-old-ios|prepare-macos|ikernel-storage|storage|gunyah-prepare|gunyah-reset|switch|return|remove|check|uncheck|checkfile|logs|switchlog|logfile|tool|untool|conf|corefp-place|patches|addon-merge|sapd-place|sapd-kit|corefetch" ;;
 esac

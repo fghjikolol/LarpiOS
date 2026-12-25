@@ -44,6 +44,11 @@ object OneiosRoot {
         SCRIPT("script", Stdin.DATA),
         FINISH("finish", Stdin.NONE),
         REPAIR_IKERNEL("repair-ikernel", Stdin.NONE),
+        /** The rootless jailbreak archive (Sileo, OneInstaller), checked and installed by the staged runtime's tool. */
+        JAILBREAK_INSTALL("jailbreak-install", Stdin.DATA),
+
+        /** Turned off again. Its files and packages stay on the phone. */
+        JAILBREAK_OFF("jailbreak-off", Stdin.NONE),
         UPDATE_IKERNEL("update-ikernel", Stdin.NONE),
 
         /** The iOS copy the 27.3 update replaced, deleted once 27.3 is installed and whole. */
@@ -215,7 +220,9 @@ object OneiosRoot {
                 p += "status takes only an optional ikernel-metal"
             }
             Verb.REMOVE, Verb.RETURN, Verb.LOGS, Verb.UNTOOL, Verb.KBCLEAN,
-            Verb.REPAIR_IKERNEL, Verb.UPDATE_IKERNEL, Verb.REMOVE_OLD_IOS, Verb.GUNYAH_PREPARE, Verb.GUNYAH_RESET -> need(0)
+            Verb.REPAIR_IKERNEL, Verb.UPDATE_IKERNEL, Verb.REMOVE_OLD_IOS, Verb.GUNYAH_PREPARE, Verb.GUNYAH_RESET,
+            Verb.JAILBREAK_OFF -> need(0)
+            Verb.JAILBREAK_INSTALL -> { need(2); arg(0, DEC, "a size"); arg(1, HEX64, "a SHA-256") }
             Verb.PREPARE_MACOS -> {
                 if (args.size > 1) p += "prepare-macos takes at most 1 argument, got ${args.size}"
                 args.getOrNull(0)?.let {
@@ -465,6 +472,9 @@ exec @SH@ "$F" "$@"
 """
 }
 
+/** Whether the staged iOS has the rootless jailbreak (`/var/jb`), and whether the next session uses it. */
+enum class Jailbreak(val word: String) { NONE("none"), OFF("off"), ON("on") }
+
 /**
  * What `status` printed (`@@RESULT` lines of oneios_root.sh): what is staged,
  * whether a session is open, how the last one returned, and whether a switch
@@ -516,6 +526,8 @@ data class OneiosStatus(
     val nativeCompanionMissing: Boolean = false,
     /** The iOS copy the 27.3 update replaced is still on the phone. */
     val nativeOldCopy: Boolean = false,
+    /** The rootless jailbreak of the staged iOS. Null: no native iOS, or an older root script that did not say. */
+    val jailbreak: Jailbreak? = null,
     /** Root confirmed the Gunyah device, runtime and guest files. Older status output leaves this false. */
     val gunyahReady: Boolean = false,
     /** The phone has /dev/gunyah. Null: the staged root script is older and did not say. */
@@ -599,6 +611,7 @@ data class OneiosStatus(
                 nativeBuild = native?.takeIf { it in setOf("24B156", "24C69", "unprepared", "runtime") },
                 nativeCompanionMissing = "native-companion missing" in results,
                 nativeOldCopy = "native-old 1" in results,
+                jailbreak = Jailbreak.entries.firstOrNull { "jailbreak ${it.word}" in results },
             )
             for (line in results) {
                 val w = line.trim().split(' ')

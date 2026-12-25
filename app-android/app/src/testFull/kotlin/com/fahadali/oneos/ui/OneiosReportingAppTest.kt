@@ -32,6 +32,7 @@ class OneiosReportingAppTest {
         assertEquals(OneiosUpgrade.Kind.GUNYAH, OneiosUpgradeReports.kind(OneiosFlow.Job.GUNYAH_PREPARE))
         assertEquals(OneiosUpgrade.Kind.GUNYAH, OneiosUpgradeReports.kind(OneiosFlow.Job.GUNYAH_RESET))
         assertEquals(OneiosUpgrade.Kind.IKERNEL, OneiosUpgradeReports.kind(OneiosFlow.Job.REPAIR_IKERNEL))
+        assertEquals(OneiosUpgrade.Kind.IKERNEL, OneiosUpgradeReports.kind(OneiosFlow.Job.JAILBREAK))
         assertEquals(OneiosUpgrade.Kind.SWITCH, OneiosUpgradeReports.kind(OneiosFlow.Job.SWITCH))
         assertEquals(OneiosUpgrade.Kind.NATIVE, OneiosUpgradeReports.kind(OneiosFlow.Job.UPDATE_IKERNEL))
         assertEquals(OneiosUpgrade.Kind.RUNTIME, OneiosUpgradeReports.kind(OneiosFlow.Job.DOWNLOAD_RUNTIME))

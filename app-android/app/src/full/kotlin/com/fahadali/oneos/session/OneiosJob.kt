@@ -142,6 +142,9 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
 
     private class Failed(message: String) : IOException(message)
 
+    /** Root's limit too (oneios_root.sh, JAILBREAK_MAX). */
+    private const val JAILBREAK_MAX = 512L shl 20
+
     /** The jobs that still run on a GPU [OneiosGpu] refuses: they read, return to One UI or remove, never stage. */
     private val GPU_UNSUPPORTED_ALLOWED = setOf(
         OneiosFlow.Job.CHECK, OneiosFlow.Job.PATCHES, OneiosFlow.Job.RETURN, OneiosFlow.Job.REMOVE,
@@ -933,6 +936,62 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             )
             "iKernel files verified."
         }
+
+    /** The rootless jailbreak from a file the user has. Root's tool checks the archive before anything changes. */
+    fun installJailbreak(ctx: Context, uri: Uri) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.JAILBREAK, ctx.getString(R.string.oneios_jailbreak_reading)) { app ->
+            upgrade?.step(Stage.PREPARE, label = app.getString(R.string.oneios_jailbreak_reading))
+            val file = File(app.cacheDir, "oneios-jailbreak.tar.gz")
+            try {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                val input = app.contentResolver.openInputStream(uri) ?: throw Failed("the picked file cannot be opened")
+                input.use { from ->
+                    file.outputStream().use { to ->
+                        val buf = ByteArray(1 shl 20)
+                        while (true) {
+                            val n = from.read(buf)
+                            if (n < 0) break
+                            if (cancelled) throw Failed("stopped")
+                            total += n
+                            if (total > JAILBREAK_MAX) throw Failed(app.getString(R.string.oneios_jailbreak_not_it))
+                            to.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                        }
+                    }
+                }
+                val gzip = file.inputStream().use { it.read() == 0x1f && it.read() == 0x8b }
+                if (!gzip) throw Failed(app.getString(R.string.oneios_jailbreak_not_it))
+                val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                jailbreak(app, OneiosRoot.Verb.JAILBREAK_INSTALL, listOf(total.toString(), sha), RootShell.Feed { o -> file.inputStream().use { it.copyTo(o) } })
+            } finally {
+                file.delete()
+            }
+            app.getString(R.string.oneios_jailbreak_installed)
+        }
+
+    /** Off for the next session. Sileo's packages stay on the phone. */
+    fun jailbreakOff(ctx: Context) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.JAILBREAK, ctx.getString(R.string.oneios_jailbreak_off_running)) { app ->
+            upgrade?.step(Stage.PREPARE, label = app.getString(R.string.oneios_jailbreak_off_running))
+            jailbreak(app, OneiosRoot.Verb.JAILBREAK_OFF, emptyList(), null)
+            app.getString(R.string.oneios_jailbreak_off_done)
+        }
+
+    private fun jailbreak(app: Context, verb: OneiosRoot.Verb, args: List<String>, data: RootShell.Feed?) {
+        must(
+            root(
+                app, verb, args, data,
+                silenceMs = 30 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
+                onLine = { reply ->
+                    reply.steps.lastOrNull()?.takeIf { it != state.message }?.let { label ->
+                        upgrade?.noteLine(label)
+                        say(label)
+                    }
+                },
+            ),
+        )
+    }
 
     /** Prepare the separate experimental macOS root (`$STAGE/ikernel-macos-root`) in One UI. Never touches iOS. */
     fun prepareMacos(ctx: Context, ipsw: String? = null) =

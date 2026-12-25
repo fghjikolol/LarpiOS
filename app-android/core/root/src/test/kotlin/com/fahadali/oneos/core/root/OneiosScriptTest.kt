@@ -2155,6 +2155,79 @@ class OneiosScriptTest {
     }
 
     @Test
+    fun jailbreakUsesOnlyTheStagedToolAndReportsItsState() = each { f ->
+        val install = OneiosRoot.Verb.JAILBREAK_INSTALL
+        val off = OneiosRoot.Verb.JAILBREAK_OFF
+        val archive = ByteArray(5000) { (it * 7).toByte() }
+        val args = listOf(archive.size.toString(), Hashes.sha256(archive))
+        assertTrue(OneiosRoot.problems(install, listOf("/custom")).isNotEmpty())
+        assertTrue(OneiosRoot.problems(off, listOf("now")).isNotEmpty())
+        val tool = """
+            [ "${'$'}1 ${'$'}2 ${'$'}3" = "phone ikernel jailbreak-local" ] || exit 91
+            [ "${'$'}4" != --help ] || { [ "${'$'}MODE" != old ]; exit; }
+            [ "${'$'}4" = --local ] || exit 92
+            jb="${'$'}5/ikernel-root/private/var/jb"
+            case "${'$'}6" in
+                --archive)
+                    [ "${'$'}7" = "${'$'}5/jailbreak.tar.gz" ] || exit 93
+                    cp "${'$'}7" "${'$'}5/seen"
+                    [ "${'$'}MODE" != broken ] || { echo "error: not a OneiOS jailbreak archive" >&2; echo "@@OK forged" >&2; exit 1; }
+                    mkdir -p "${'$'}jb/usr/bin"
+                    : > "${'$'}jb/.oneios_jb_enabled"; : > "${'$'}jb/usr/bin/dpkg"
+                    printf 'engine=ikernel\nikernel-jailbreak=1\n' > "${'$'}5/config/xnuhost.conf"
+                    echo "Unpacking the jailbreak"; echo "jailbreak ready" ;;
+                --off)
+                    printf 'engine=ikernel\nikernel-jailbreak=0\n' > "${'$'}5/config/xnuhost.conf"
+                    [ "${'$'}MODE" != silent ] || exit 0
+                    echo "jailbreak off" ;;
+                *) exit 94 ;;
+            esac
+        """.trimIndent()
+        runtimeWith(f, mapOf("ikernel" to "exit 0", "ikernel-gpuhost" to "exit 0", "oneios-tool" to tool))
+        assertOk(f.image())
+        File(f.stage, "config").mkdirs()
+        val conf = File(f.stage, "config/xnuhost.conf").apply { writeText("engine=xnu\n") }
+        val seen = File(f.stage, "seen")
+        val copy = File(f.stage, "jailbreak.tar.gz")
+        fun state() = f.verb(OneiosRoot.Verb.STATUS).status.jailbreak
+
+        assertNull(state())
+        assertRefused(f.verb(install, args, archive), "needs iKernel")
+        conf.writeText("engine=ikernel\n")
+        assertRefused(f.verb(install, args, archive), "Prepare iOS on iKernel first")
+        File(f.stage, "ikernel-root").mkdirs()
+        assertEquals(Jailbreak.NONE, state())
+        f.control.mkdirs()
+        File(f.control, "boot").writeText("boot-1\n")
+        val session = File(f.control, "state").apply { writeText("running\n") }
+        assertRefused(f.verb(install, args, archive), "return to One UI first")
+        assertRefused(f.verb(off), "return to One UI first")
+        session.writeText("returned\n")
+        assertRefused(f.verb(install, args, archive, env = mapOf("MODE" to "old")), "Update the OneiOS runtime first")
+        assertRefused(f.verb(install, listOf(args[0], "0".repeat(64)), archive), "did not arrive intact")
+        assertFalse(seen.exists())
+
+        val broken = f.verb(install, args, archive, env = mapOf("MODE" to "broken"))
+        assertRefused(broken, "Jailbreak: error: not a OneiOS jailbreak archive")
+        assertNull(broken.reply.ok)
+        assertFalse(copy.exists())
+        assertEquals(Jailbreak.NONE, state())
+
+        val done = f.verb(install, args, archive)
+        assertOk(done)
+        assertEquals(2, done.reply.steps.size)
+        assertTrue(archive.contentEquals(seen.readBytes()))
+        assertFalse(copy.exists())
+        assertEquals(Jailbreak.ON, state())
+
+        assertRefused(f.verb(off, env = mapOf("MODE" to "silent")), "no answer (exit 0)")
+        assertOk(f.verb(off))
+        assertEquals(Jailbreak.OFF, state())
+        File(f.stage, "runtime/bin/oneios-tool").appendText("# tamper\n")
+        assertRefused(f.verb(install, args, archive), "bin/oneios-tool is not the file that was staged")
+    }
+
+    @Test
     fun confEngineAndSwitchSupportNativeIkernelAndClearHostedRamCaps() = each { f ->
         confStage(f)
         val live = File(f.stage, "config/xnuhost.conf")
