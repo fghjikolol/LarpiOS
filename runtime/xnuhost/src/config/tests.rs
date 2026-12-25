@@ -4359,6 +4359,19 @@ fn base_s25_native_cellular_is_only_on_request() {
 }
 
 #[test]
+fn cell_slot_is_automatic_or_one_of_two() {
+    let mut config = Config::new();
+    assert_eq!((config.cell_slot, config.switch_value("cell-slot").as_deref()), (0, Some("auto")));
+    args(&mut config, &["--set", "cell-slot=2"]).unwrap();
+    assert_eq!((config.cell_slot, config.switch_value("cell-slot").as_deref()), (2, Some("2")));
+    for bad in ["0", "3", "", "slot1"] {
+        assert!(config.set("cell-slot", bad).is_err(), "{bad}");
+    }
+    config.set("cell-slot", "auto").unwrap();
+    assert_eq!(config.cell_slot, 0);
+}
+
+#[test]
 fn s26_cellular_is_explicit_and_master_off_wins() {
     let mut config = Config::new();
     assert!(!config.s26_cellular);

@@ -1039,6 +1039,8 @@ pub struct BasebandConfig {
     pdn_scratch: Option<String>,
     /// iOS root for the S26 CommCenter data-SIM preference reader.
     slot_preferences_root: Option<String>,
+    /// `cell-slot=`: 1 or 2, or 0 for automatic. `ONEIOS_CELL_SLOT` wins.
+    data_slot: u8,
     /// Optional explicit IMEI override (never logged; passed to guest only when explicitly configured).
     pub imei: Option<String>,
     /// Optional explicit baseband firmware version override (falls back to `getprop gsm.version.baseband`).
@@ -1052,6 +1054,7 @@ impl BasebandConfig {
             simulated,
             pdn_scratch: None,
             slot_preferences_root: None,
+            data_slot: 0,
             imei: None,
             baseband_version: None,
         }
@@ -1194,6 +1197,16 @@ impl Default for NativeSession {
 fn normalize_baseband_version(raw: &str) -> String {
     raw.split(',').map(str::trim).find(|part| !part.is_empty()).unwrap_or("").to_owned()
 }
+/// The data line's physical slot: the environment's `1` or `2`, else the setting's, else 0 (one unambiguous card).
+fn explicit_data_slot(env: Option<&str>, setting: u8) -> u8 {
+    match env {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ if setting <= 2 => setting,
+        _ => 0,
+    }
+}
+
 fn selected_data_slot(active: u8, explicit: u8, synced: bool, requested: u8) -> u8 {
     if synced {
         if explicit != 0 {
@@ -1235,17 +1248,19 @@ impl Drop for SlotMonitor {
 impl NativeBasebandBackend {
     pub fn new(cfg: BasebandConfig) -> Self {
         let mut session = NativeSession::default();
+        let explicit = explicit_data_slot(std::env::var("ONEIOS_CELL_SLOT").ok().as_deref(), cfg.data_slot);
         if cfg.pdn_scratch.is_some() {
-            session.explicit_data_slot = match std::env::var("ONEIOS_CELL_SLOT").as_deref() {
-                Ok("1") => 1,
-                Ok("2") => 2,
-                _ => 0,
-            };
-            session.active_data_slot = session.explicit_data_slot;
+            session.explicit_data_slot = explicit;
+            session.active_data_slot = explicit;
+            if explicit != 0 {
+                logi!("ikernel: baseband: mobile data uses SIM slot {explicit}");
+            } else if cfg.slot_preferences_root.is_none() {
+                logi!("ikernel: baseband: no data SIM set; with two active SIMs set cell-slot=1 or cell-slot=2");
+            }
         }
         let session = Arc::new(Mutex::new(session));
         let slot_monitor = cfg.slot_preferences_root.as_ref().and_then(|root| {
-            if std::env::var("ONEIOS_CELL_SLOT").as_deref().is_ok_and(|v| v == "1" || v == "2") {
+            if explicit != 0 {
                 return None;
             }
             match start_slot_monitor(root, Arc::clone(&session)) {
@@ -1653,7 +1668,7 @@ impl BasebandServer {
     /// Returns `None` cleanly if QRTR is unavailable.
     #[cfg(test)]
     pub fn start(socket_path: String, simulated: bool) -> Option<Self> {
-        Self::start_configured(socket_path, simulated, None, None)
+        Self::start_configured(socket_path, simulated, None, None, 0)
     }
 
     pub(super) fn start_configured(
@@ -1661,11 +1676,13 @@ impl BasebandServer {
         simulated: bool,
         scratch: Option<String>,
         slot_preferences_root: Option<String>,
+        data_slot: u8,
     ) -> Option<Self> {
         let mut cfg = BasebandConfig::new(socket_path, simulated);
         if !simulated {
             cfg.pdn_scratch = scratch;
             cfg.slot_preferences_root = slot_preferences_root;
+            cfg.data_slot = data_slot;
         }
         if !simulated {
             match probe_qrtr() {
@@ -2309,6 +2326,17 @@ mod tests {
 
     #[test]
     fn s26_preference_sync_respects_override_without_changing_s25_request_selection() {
+        for (env, setting, slot) in [
+            (None, 0, 0),
+            (None, 2, 2),
+            (Some("1"), 2, 1),
+            (Some("2"), 0, 2),
+            (Some(""), 1, 1),
+            (Some("3"), 0, 0),
+            (None, 3, 0),
+        ] {
+            assert_eq!(explicit_data_slot(env, setting), slot, "{env:?} {setting}");
+        }
         assert_eq!(selected_data_slot(2, 0, true, 1), 2);
         assert_eq!(selected_data_slot(2, 1, true, 2), 1);
         assert_eq!(selected_data_slot(2, 0, false, 1), 1);
