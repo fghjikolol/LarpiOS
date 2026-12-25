@@ -1,0 +1,255 @@
+# Builds the three programs that the S25 branch changes (xnuhost, ikernel, oneios-tool) on Linux, and the jailbreak
+# archive with Sileo and OneInstaller, whose iOS parts need a Mac. This makes no release.
+name: s25 test build
+on:
+  push:
+    branches: ['s25-*']
+permissions:
+  contents: read
+concurrency:
+  group: s25-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up the NDK and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Use the compiler of the official 0.1.117
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none --no-self-update
+          rustc +1.100.1 -vV | grep 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf' > /dev/null
+          echo RUSTUP_TOOLCHAIN=1.100.1 >> "$GITHUB_ENV"
+      - name: Build oneios-tool
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          echo "ONEIOS_TOOL=$PWD/tools/oneios-tool/target/release/oneios-tool" >> "$GITHUB_ENV"
+      - name: Packet data tests
+        run: sh runtime/tests/pdn.sh
+      - name: Pinned references
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Build ikernel
+        run: '"$ONEIOS_TOOL" build ikernel rust'
+      - name: Build xnuhost and its tools
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          mkdir -p "$RUNNER_TEMP/stage"
+          "$ONEIOS_TOOL" build --progress off runtime "$RUNNER_TEMP/stage"
+      - name: Setup tests
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- prepare_v54 jailbreak
+      - name: Build oneios-tool for the phone
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" ONEIOS_VERSION=0.1.117
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android30-clang" AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android30-clang"
+          cargo build --release --locked --target aarch64-linux-android -p oneios-tool --manifest-path tools/oneios-tool/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/s25"
+          "$bin/llvm-strip" --strip-all -o "$RUNNER_TEMP/s25/oneios-tool" \
+            tools/oneios-tool/target/aarch64-linux-android/release/oneios-tool
+      - name: Collect
+        run: |
+          set -euo pipefail
+          dst="$RUNNER_TEMP/s25"
+          mkdir -p "$dst"
+          find "$RUNNER_TEMP/stage" -type f -name xnuhost -exec cp {} "$dst/xnuhost" \;
+          find out -type f -name ikernel -path '*android*' -exec cp {} "$dst/ikernel" \;
+          [ -s "$dst/ikernel" ] || find out -type f -name ikernel -size +500k -exec cp {} "$dst/ikernel" \;
+          test -s "$dst/xnuhost" && test -s "$dst/ikernel" && test -s "$dst/oneios-tool"
+          file "$dst/xnuhost" "$dst/ikernel" "$dst/oneios-tool"
+          "$ONEIOS_TOOL" switches --json > "$dst/switches.json"
+          git rev-parse HEAD > "$dst/commit"
+          (cd "$dst" && sha256sum xnuhost ikernel oneios-tool > SHA256SUMS && cat SHA256SUMS)
+      - name: Name the compiler
+        run: |
+          set -euo pipefail
+          for f in xnuhost ikernel oneios-tool; do
+            found=$(grep -aoE 'rustc/[0-9a-f]{40}' "$RUNNER_TEMP/s25/$f" | sort -u | tr '\n' ' ')
+            echo "::notice::$f: $found"
+            [ "$found" = 'rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf ' ]
+          done
+      - name: Check that Android can load them
+        run: sh runtime/package/elf-check.sh "$RUNNER_TEMP/s25/xnuhost" "$RUNNER_TEMP/s25/ikernel" "$RUNNER_TEMP/s25/oneios-tool"
+      - name: Put them into the official 0.1.117 package
+        env:
+          VERSION: 0.1.117-s25.2
+        run: |
+          set -euo pipefail
+          name=oneios-runtime-0.1.117-arm64.tar.zst
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name" \
+            "https://github.com/akshaynexus/OneiOS/releases/download/v0.1.117/$name"
+          mkdir -p "$RUNNER_TEMP/package"
+          out="oneios-runtime-$VERSION-arm64.tar.zst"
+          python3 .github/scripts/s25-package.py "$RUNNER_TEMP/$name" "$RUNNER_TEMP/s25" "$VERSION" "$GITHUB_SHA" \
+            "$RUNNER_TEMP/package/$out"
+          (cd "$RUNNER_TEMP/package" && sha256sum "$out" > "$out.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oneios-runtime-s25
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s25-programs
+          path: ${{ runner.temp }}/s25/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep the Linux oneios-tool for the jailbreak archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-oneios-tool
+          path: tools/oneios-tool/target/release/oneios-tool
+          if-no-files-found: error
+          retention-days: 1
+
+  ios-parts:
+    # GitHub had no free arm64 Mac. Everything here targets iOS 26, so the iOS 26.5 SDK will do.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      # The commit that upstream's userland/OneInstaller names (2.1.3).
+      ONEINSTALLER: 1bf2ea14a98905c7c20e1d1fe9bb5f2ed19a8303
+      THEOS: ${{ github.workspace }}/../theos
+      IOS_MIN: '26.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Xcode and ldid
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/ldid" \
+            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_$(uname -m)"
+          chmod +x "$RUNNER_TEMP/bin/ldid"
+          shasum -a 256 "$RUNNER_TEMP/bin/ldid"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Theos
+        timeout-minutes: 10
+        run: git clone --quiet --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+      - name: The iOS 16.5 SDK with private frameworks
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          git -C "$RUNNER_TEMP/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          rm -rf "$THEOS/sdks/iPhoneOS16.5.sdk"
+          mkdir -p "$THEOS/sdks"
+          mv "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+      - name: Headers
+        run: |
+          set -euo pipefail
+          # The makefiles look for libarchive's headers where Homebrew puts them. iOS has the library itself.
+          inc="$(brew --prefix)/opt/libarchive/include"
+          if [ ! -f "$inc/archive.h" ]; then
+            git clone --quiet --depth 1 --branch v3.7.7 https://github.com/libarchive/libarchive.git "$RUNNER_TEMP/libarchive"
+            sudo mkdir -p "$inc"
+            sudo cp "$RUNNER_TEMP/libarchive/libarchive/archive.h" "$RUNNER_TEMP/libarchive/libarchive/archive_entry.h" "$inc/"
+          fi
+          ls "$(brew --prefix)/opt" | grep -E 'openssl|pkg' || true
+          command -v pkg-config
+      - name: Build oneios-ipa
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ios"
+          scripts/ios/ios-clang -O2 -Wall -Wextra -Werror -fobjc-arc -Iuserland/store \
+            userland/store/oneios_codesign_core.c userland/store/oneios_adhocsign.m \
+            userland/store/oneios_ipainstall.m userland/store/oneios_ipa.m \
+            -framework Foundation -lz -o "$RUNNER_TEMP/ios/oneios-ipa"
+          ldid -Suserland/store/oneios-ipa.entitlements -Icom.oneios.ipa "$RUNNER_TEMP/ios/oneios-ipa"
+          file "$RUNNER_TEMP/ios/oneios-ipa"
+      - name: Build OneInstaller
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          if command -v gmake; then make() { gmake "$@"; }; fi
+          src="$RUNNER_TEMP/OneInstaller"
+          git init --quiet "$src"
+          git -C "$src" fetch --quiet --depth 1 https://github.com/denis0001-dev/OneInstaller.git "$ONEINSTALLER"
+          git -C "$src" checkout --quiet FETCH_HEAD
+          cd "$src"
+          # The rootless half of its own Makefile.
+          make -C RootHelper TARGET=iphone:clang:26.5:14.0 DEBUG=0 TROLLSTORE_LITE=1 THEOS_PACKAGE_SCHEME=rootless
+          cp RootHelper/.theos/obj/trollstorehelper_lite TrollStoreLite/Resources/trollstorehelper
+          make -C TrollStoreLite stage TARGET=iphone:clang:26.5:26.0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          app=$(find TrollStoreLite/.theos/_ -type d -name TrollStoreLite.app | head -n 1)
+          test -n "$app"
+          cp -R "$app" "$RUNNER_TEMP/ios/OneInstaller.app"
+          for f in TrollStoreLite trollstorehelper; do
+            file "$RUNNER_TEMP/ios/OneInstaller.app/$f"
+            ldid -e "$RUNNER_TEMP/ios/OneInstaller.app/$f" | grep platform-application > /dev/null
+          done
+          tar -czf "$RUNNER_TEMP/ios-parts.tar.gz" -C "$RUNNER_TEMP/ios" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-parts
+          path: ${{ runner.temp }}/ios-parts.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  jailbreak:
+    needs: [build, ios-parts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/parts
+      - name: Assemble
+        run: |
+          set -euo pipefail
+          parts="$RUNNER_TEMP/parts"
+          mkdir -p "$RUNNER_TEMP/ios" "$RUNNER_TEMP/kit"
+          tar -xzf "$parts/ios-parts/ios-parts.tar.gz" -C "$RUNNER_TEMP/ios"
+          chmod +x "$parts/linux-oneios-tool/oneios-tool"
+          ONEIOS_IPA="$RUNNER_TEMP/ios/oneios-ipa" "$parts/linux-oneios-tool/oneios-tool" build ikernel jailbreak
+          cat out/ikernel-cache/jailbreak/manifest.txt
+          python3 .github/scripts/s25-bootstrap.py out/ikernel-cache/jailbreak/jb.tar.gz "$RUNNER_TEMP/ios/OneInstaller.app" \
+            "$RUNNER_TEMP/kit/oneios-jailbreak-s25.tar.gz"
+          # What jailbreak-local (the app's option) asks of an archive, checked on the real one.
+          python3 - "$RUNNER_TEMP/kit/oneios-jailbreak-s25.tar.gz" <<'PY'
+          import posixpath, sys, tarfile
+          with tarfile.open(sys.argv[1]) as t:
+              m = {posixpath.normpath(x.name): x for x in t.getmembers()}
+          links = {n for n, x in m.items() if x.issym()}
+          assert len(m) < 100_000 and sum(x.size for x in m.values()) < 2 << 30
+          for n, x in m.items():
+              assert x.isfile() or x.isdir() or x.issym() or x.islnk(), n
+              assert not n.startswith("/") and ".." not in n.split("/"), n
+              up = posixpath.dirname(n)
+              while up:
+                  assert up not in links, f"{n} is under the link {up}"
+                  up = posixpath.dirname(up)
+          for n in ("usr/bin/dpkg", "usr/bin/apt-get", "usr/bin/uicache", "usr/bin/oneios-ipa", "usr/bin/ldid",
+                    "Applications/Sileo.app/Sileo", "Applications/OneInstaller.app/TrollStoreLite"):
+              x = m[n]
+              while x.issym():
+                  to = x.linkname.removeprefix("/var/jb/")
+                  x = m[posixpath.normpath(to if to != x.linkname else posixpath.join(posixpath.dirname(x.name), to))]
+              assert x.isfile() and x.mode & 0o111, n
+          print("::notice::archive:", len(m), "entries, setuid:", [n for n, x in m.items() if x.mode & 0o6000])
+          PY
+          (cd "$RUNNER_TEMP/kit" && sha256sum oneios-jailbreak-s25.tar.gz > oneios-jailbreak-s25.tar.gz.sha256)
+          cp .github/s25/* "$RUNNER_TEMP/kit/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oneios-jailbreak-s25
+          path: ${{ runner.temp }}/kit/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
