@@ -1201,6 +1201,9 @@ pub struct ThermalConfig {
     pub case_first: bool,
     /// Model or board identifies a Galaxy S25 Ultra.
     pub s25_ultra: bool,
+    /// The phone's row sets the SoC rule itself (`ONEIOS_THERMAL_SOC_TRIPS`, `_SAMPLES`), which would read as a user's
+    /// override in [`Self::fast_soc`]: pace background work by SoC all the same, on the ordinary sampling interval.
+    pub pace_background: bool,
     /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
     pub takeover: bool,
     /// Mandatory 55 °C battery safeguard in Android takeover (default ON; never disabled in device defaults).
@@ -1232,6 +1235,7 @@ impl std::fmt::Debug for ThermalConfig {
         f.debug_struct("ThermalConfig")
             .field("case_first", &self.case_first)
             .field("s25_ultra", &self.s25_ultra)
+            .field("pace_background", &self.pace_background)
             .field("takeover", &self.takeover)
             .field("battery_safeguard", &self.battery_safeguard)
             .field("on_return", &self.on_return.is_some())
@@ -1251,6 +1255,7 @@ impl Default for ThermalConfig {
         Self {
             case_first: false,
             s25_ultra: false,
+            pace_background: false,
             takeover: false,
             battery_safeguard: true,
             on_return: None,
@@ -1275,6 +1280,11 @@ impl ThermalConfig {
             && ["ONEIOS_THERMAL_SOC", "ONEIOS_THERMAL_SOC_SAMPLES", "ONEIOS_THERMAL_SOC_TRIPS"]
                 .iter()
                 .all(|key| std::env::var_os(key).is_none())
+    }
+
+    /// Whether background work is paced by the SoC's temperature.
+    fn paced(&self) -> bool {
+        self.fast_soc() || (self.pace_background && self.bg_backoff)
     }
 }
 
@@ -1404,11 +1414,11 @@ impl ThermalAlsLink {
             let mut bg_cb = None;
             let mut fast_bg_cb = None;
             if let Some(bg) = cfg.bg_backoff.then(|| BgThermalBackoff::new_live(battery_latched.clone())).flatten() {
-                let fast = cfg.fast_soc();
-                let (sample, task) = bg_worker(bg, cfg.s25_ultra, fast);
+                let paced = cfg.paced();
+                let (sample, task) = bg_worker(bg, cfg.s25_ultra, paced);
                 bg_backoff = Some(task);
                 sample(&init);
-                if fast {
+                if paced {
                     fast_bg_cb = Some(sample);
                 } else {
                     bg_cb = Some(sample);
