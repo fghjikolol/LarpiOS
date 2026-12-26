@@ -171,8 +171,11 @@ iauth_on() {
     loads_tweaks || die "runtime $(version) cannot load iauth. Install oneios-runtime-0.1.120.1-s25.7 in the OneOS app first."
     [ -f "$1" ] || die "no iauth package at $1"
     if [ ! -x "$JB/usr/bin/dpkg" ] || [ ! -f "$JB/.oneios_jb_enabled" ]; then
-        [ -n "${2:-}" ] || die "the jailbreak is not installed. Run s25-jailbreak-on.bat first."
-        jailbreak_files "$2"
+        # From 0.1.120.1-s25.8 the runtime brings Sileo itself.
+        sileo="$D/runtime/jailbreak/jb.tar.gz"
+        [ -f "$sileo" ] || sileo="${2:-}"
+        [ -f "$sileo" ] || die "the jailbreak is not installed. Run s25-jailbreak-on.bat first."
+        jailbreak_files "$sileo"
     fi
     "$TOOL" phone ikernel jailbreak-local --local "$D" --package "$1" < /dev/null || die "iauth could not be installed. Nothing else was changed."
     # Safe Mode is left by a crash of the Home Screen. A new installation starts without it.

@@ -3,6 +3,8 @@
 Every other file stays byte for byte.
 
   s25-package.py OFFICIAL.tar.zst NEW_DIR VERSION COMMIT OUT.tar.zst
+
+NEW_DIR/jb.tar.gz (Sileo) is added as jailbreak/jb.tar.gz.
 """
 import hashlib, io, json, re, struct, subprocess, sys, tarfile, zlib
 
@@ -11,6 +13,7 @@ SWAP = ("bin/xnuhost", "bin/ikernel", "bin/oneios-tool")
 ADDONS = ("kernel/gpuaddon", "kernel/24A446/gpuaddon", "kernel/24C69/gpuaddon")
 SHIM = "addons/liboneios-appleid.dylib"
 SCRIPT = "scripts/oneios_switch.sh"  # the case steps
+JAILBREAK = "jailbreak/jb.tar.gz"  # new in the package
 CATALOG = "lib/switches.json"  # what the app's Switches screen shows
 
 
@@ -109,8 +112,8 @@ def main():
     before, after = (json.loads(b) for b in (old[CATALOG][1], body))
     added = [s for s in after["switches"] if s not in before["switches"]]
     print("::notice::settings added or changed:", json.dumps(added))
-    ours = ('"cell-slot"', '"s25-case-cpu-cap"')
-    assert len(added) == 2 and all(any(k in json.dumps(s) for s in added) for k in ours), "not only our two settings"
+    ours = ('"cell-slot"', '"s25-case-cpu-cap"', '"ikernel-jailbreak"', '"ikernel-tweaks"')
+    assert len(added) == 4 and all(any(k in json.dumps(s) for s in added) for k in ours), "not only our settings"
     kept = [s for s in before["switches"] if '"s25-case-cpu-cap"' not in json.dumps(s)]
     assert [s for s in after["switches"] if s not in added] == kept, "another setting changed"
     fresh[CATALOG] = body
@@ -134,6 +137,12 @@ def main():
         if f["path"] in fresh:
             body = fresh[f["path"]]
             f["size"], f["sha256"] = len(body), hashlib.sha256(body).hexdigest()
+    sileo = open(f"{new_dir}/jb.tar.gz", "rb").read()
+    assert sileo[:2] == b"\x1f\x8b" and JAILBREAK not in old and 20 << 20 < len(sileo) < 80 << 20, "not the jailbreak archive"
+    fresh[JAILBREAK] = sileo
+    manifest["files"].append({**{k: v for k, v in manifest["files"][0].items() if k == "mode"},
+                              "path": JAILBREAK, "size": len(sileo), "sha256": hashlib.sha256(sileo).hexdigest(), "mode": "0644"})
+    manifest["files"].sort(key=lambda f: f["path"])
     manifest["version"] = version
     manifest["git"] = {"commit": commit, "dirty": False}
     fresh["runtime.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
@@ -144,12 +153,16 @@ def main():
             if body is not None:
                 member.size = len(body)
             tar.addfile(member, None if body is None else io.BytesIO(body))
+        extra = tarfile.TarInfo(JAILBREAK)
+        extra.mode, extra.size, extra.mtime = 0o644, len(sileo), members[0][0].mtime
+        tar.addfile(extra, io.BytesIO(sileo))
     subprocess.run(["zstd", "-q", "-f", "-19", "--long=27", "-T0", "-o", out], input=packed.getvalue(), check=True)
     result, files = check(unpack(out))
-    changed = sorted(p for p in files if files[p][1] != old[p][1])
-    assert changed == sorted([*SWAP, CATALOG, SCRIPT, *ADDONS, *(a + ".cdhashes" for a in ADDONS), "runtime.json"]) and len(files) == len(old), changed
+    assert set(files) - set(old) == {JAILBREAK}
+    changed = sorted(p for p in old if files[p][1] != old[p][1])
+    assert changed == sorted([*SWAP, CATALOG, SCRIPT, *ADDONS, *(a + ".cdhashes" for a in ADDONS), "runtime.json"]) and len(files) == len(old) + 1, changed
     digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
-    print(f"::notice::{out.rsplit('/', 1)[-1]} {result['version']}: {len(files)} files, changed {changed}, sha256 {digest}")
+    print(f"::notice::{out.rsplit('/', 1)[-1]} {result['version']}: {len(files)} files, changed {changed}, added {JAILBREAK} ({len(sileo)} bytes), sha256 {digest}")
 
 
 main()
