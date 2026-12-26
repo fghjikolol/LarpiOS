@@ -59,6 +59,17 @@ pub(super) fn start(config: &Config) -> Option<Session> {
     }
 }
 
+/// Whether packages under `/var/jb` and their tweaks count in this session: the same answer as `ikernel`'s
+/// (`jailbreak.rs`, `resolve_gates`), from the settings or else the markers in the root.
+fn package_gates(settings: &super::options::Settings, root: &Path) -> (bool, bool) {
+    let marker = |name: &str| root.join("private/var/jb").join(name).exists();
+    let on = |key: &str, value: bool, name: &str| value || (!settings.was_set(key) && marker(name));
+    let jailbreak = on("ikernel-jailbreak", settings.jailbreak, ".oneios_jb_enabled");
+    // run.rs gives ikernel an explicit 0 unless the settings turn the jailbreak on.
+    let tweaks = settings.jailbreak && on("ikernel-tweaks", settings.tweaks, ".oneios_tweaks_enabled");
+    (jailbreak, jailbreak && tweaks)
+}
+
 fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let image = Path::new(&config.image);
     let runtime = Path::new(&config.runtime);
@@ -88,6 +99,8 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     if let Some(kit) = &kit {
         cmd.arg("--kit").arg(kit);
     }
+    let (jailbreak, tweaks) = package_gates(&config.ikernel, &root);
+    cmd.args(["--jailbreak", if jailbreak { "1" } else { "0" }, "--tweaks", if tweaks { "1" } else { "0" }]);
     let result = cmd.output()?;
     if !result.status.success() {
         return Err(io::Error::other(format!("{} {}", result.status, String::from_utf8_lossy(&result.stderr).trim())));

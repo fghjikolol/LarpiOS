@@ -511,6 +511,8 @@ pub fn csops(_c: &mut Ctx, a: &[u64], with_audit_token: bool) -> Sys {
             // Keep the validated entitlement flags. Foundation distinguishes
             // third-party archives by CS_PLATFORM_BINARY, even without a team.
             let flags = CS_BASE | if validation_category(gpath) == 1 { CS_PLATFORM_BINARY } else { 0 };
+            let own_tweaks = target_pid == proc::self_pid() && crate::jailbreak::is_running_tweaks();
+            let flags = crate::jailbreak::cs_status_flags(flags, own_tweaks);
             if usize_ >= 4 {
                 put(&flags.to_ne_bytes(), 0);
             }

@@ -401,6 +401,7 @@ struct Table {
     sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
     sched_readback_logged: AtomicU32, // 1 once UI sched nice/uclamp readback has been logged
     transfers: Transfers,            // shared disk/network I/O counters
+    tweaks: crate::jailbreak::Shared, // crashes with tweaks loaded, for Safe Mode
     procs: [Proc; kMaxProcs],        // a slot stays taken until the process is reaped
 }
 
@@ -1023,6 +1024,52 @@ fn classify_service_dylibs(
     0
 }
 
+fn monotonic_ns() -> i64 {
+    // SAFETY: plain clock read into a local.
+    unsafe {
+        let mut ts: libc::timespec = core::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    }
+}
+
+/// iauth replaces OneiOS's Apple Account and catalog shims, but has nothing in place of the activation one, which
+/// answers MobileGestalt inside mobileactivationd.
+fn keep_shims(shims: &[&'static [u8]], iauth: bool, out: &mut [&'static [u8]; 3]) -> usize {
+    let mut n = 0;
+    for &shim in shims.iter().filter(|&&s| !iauth || s == kActivationDylibPath.to_bytes()) {
+        out[n] = shim;
+        n += 1;
+    }
+    n
+}
+
+/// The libraries to add to `program` (OneiOS's shims, then a tweak injector) and how it runs with tweaks.
+fn inserted_dylibs(program: &CStr, guest_envp: u64, out: &mut [&'static [u8]; 3]) -> (usize, crate::jailbreak::Tweaks) {
+    let t = table_ptr();
+    let tweaks = if t.is_null() {
+        crate::jailbreak::Tweaks::default()
+    } else {
+        // SAFETY: guest_envp is the guest's NULL-terminated environment; the table lives for the whole session.
+        unsafe {
+            let envp = guest_envp as *mut *mut c_char;
+            let safe = [&b"_SafeMode="[..], &b"_MSSafeMode="[..]]
+                .iter()
+                .any(|key| find_env_value(envp, key).is_some_and(|v| CStr::from_ptr(v).to_bytes() == b"1"));
+            crate::jailbreak::tweaks_for(program.to_bytes(), safe, &(*t).tweaks, monotonic_ns())
+        }
+    };
+    let mut shims: [&'static [u8]; 2] = [b"", b""];
+    let found = service_dylibs(program, &mut shims);
+    let mut n = keep_shims(&shims[..found], tweaks.replaces_shims, out);
+    if let Some(injector) = tweaks.injector {
+        out[n] = injector.as_bytes();
+        n += 1;
+        logf!("ikernel: jailbreak: tweaks go into %s", program.as_ptr());
+    }
+    (n, tweaks)
+}
+
 fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
@@ -1288,6 +1335,11 @@ pub fn init_first(pid: i32) {
         HAVE_ACTIVATION.store(guest_regular_file_exists(kActivationDylibPath), Ordering::Relaxed);
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
+    }
+    if pid == 1 {
+        if let Some(n) = crate::jailbreak::load(std::path::Path::new(path::root().to_str().unwrap_or(""))) {
+            logf!("ikernel: jailbreak: tweaks on; %zu system services named by them", n);
+        }
     }
     crate::bsd_fs::revision::init();
     let t = shm::make::<Table>(1);
@@ -1921,6 +1973,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
     trap::reset_sync_after_fork();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
+    crate::jailbreak::enter(crate::jailbreak::Tweaks::default());
     enter_image(cbuf(&path_copy), argv_in, envp.as_ptr(), true);
 }
 
@@ -2110,6 +2163,11 @@ pub fn on_exit(status: c_int) {
     if EXIT_OWNER.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire).is_err() {
         stay_if_ending();
         return;
+    }
+    let t = table_ptr();
+    if !t.is_null() && crate::jailbreak::is_running_tweaks() {
+        // SAFETY: the shared table lives for the whole session; its counters are atomic.
+        crate::jailbreak::on_exit(status, unsafe { &(*t).tweaks }, monotonic_ns());
     }
     release_task(status);
     // Drain last, after cleanup that can need process-local locks held by siblings.
@@ -3030,12 +3088,14 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let mut dylib_slots: [&'static [u8]; 3] = [b"", b"", b""];
+    let (ndylibs, tweaks) = inserted_dylibs(effective_gpath, a[4], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_env_strings(a[4], &added[..nadded], inserts) };
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.first() == Some(&kUltraIslandDylibPath.to_bytes())
+        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
+    {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3419,6 +3479,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
+    crate::jailbreak::enter(tweaks);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
 
@@ -3551,12 +3612,14 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let mut dylib_slots: [&'static [u8]; 3] = [b"", b"", b""];
+    let (ndylibs, tweaks) = inserted_dylibs(effective_gpath, a[2], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_env_strings(a[2], &added[..nadded], inserts) };
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.first() == Some(&kUltraIslandDylibPath.to_bytes())
+        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
+    {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3577,6 +3640,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     trap::reset_sync_after_fork();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
+    crate::jailbreak::enter(tweaks);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
 }
 
@@ -5495,6 +5559,18 @@ pub(crate) mod tests {
         let value = &entry[kDyldInsertPrefix.len()..entry.len() - 1];
         assert!(value.starts_with(b"/a.dylib:"));
         assert_eq!(merge_dyld_insert_entry(value, kMescalDylibPath.to_bytes()), entry);
+    }
+
+    #[test]
+    fn iauth_leaves_only_the_activation_shim_in_its_services() {
+        let shims = [kMescalDylibPath.to_bytes(), kAppleIdDylibPath.to_bytes()];
+        let mut out: [&'static [u8]; 3] = [b""; 3];
+        assert_eq!(keep_shims(&shims, false, &mut out), 2);
+        assert_eq!(out[..2], shims);
+        assert_eq!(keep_shims(&shims, true, &mut out), 0);
+        let shims = [kActivationDylibPath.to_bytes(), kAppleIdDylibPath.to_bytes()];
+        assert_eq!(keep_shims(&shims, true, &mut out), 1);
+        assert_eq!(out[0], shims[0]);
     }
 
     #[test]

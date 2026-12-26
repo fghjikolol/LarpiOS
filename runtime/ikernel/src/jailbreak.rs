@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Environment gate enabling rootless `/var/jb` jailbreak features (`"1"` = on, `"0"` = force off).
 pub const ENV_JAILBREAK: &str = "ONEIOS_IKERNEL_JAILBREAK";
@@ -757,6 +758,149 @@ pub fn decode_darwin_timeval_pair(raw: &[u8; 32]) -> Result<[(i64, i32); 2], ()>
     Ok([(sec0, usec0), (sec1, usec1)])
 }
 
+/// The system services that tweaks name in their `Filter`/`Executables`, one a line, listed before the boot by
+/// `oneios-tool sapd native` (`packages.rs`): `ikernel` has no reader of property lists. A second word, `auth`, marks a
+/// service that iauth serves: OneiOS's own Apple Account shims stay out of it, since both replace the same methods.
+pub const TWEAK_DAEMONS: &str = "/private/var/oneios/native-sapd/tweak-daemons";
+/// As many as `packages.rs` lists, of names as long as it allows.
+pub const TWEAK_DAEMONS_MAX: usize = 64;
+/// A service that crashed this often with tweaks starts without them until the next boot, as launchd would otherwise
+/// start it, and it would crash, for ever (iDroid `kTweakDaemonCrashes`).
+pub const TWEAK_DAEMON_CRASHES: u8 = 3;
+
+/// What every process of the session shares: SpringBoard's Safe Mode and each named service's crashes.
+#[repr(C)]
+pub struct Shared {
+    pub springboard: SafeModeState,
+    daemon_crashes: [AtomicU8; TWEAK_DAEMONS_MAX],
+}
+
+impl Shared {
+    pub const fn new() -> Self {
+        const ZERO: AtomicU8 = AtomicU8::new(0);
+        Self { springboard: SafeModeState::new(), daemon_crashes: [ZERO; TWEAK_DAEMONS_MAX] }
+    }
+}
+
+/// Read once by the first process, before any fork. Absent while tweaks are off: a spawn then costs one load.
+struct Loader {
+    root: PathBuf,
+    daemons: Vec<(String, bool)>,
+}
+
+static LOADER: OnceLock<Loader> = OnceLock::new();
+/// What this process runs with a tweak injector: 0 nothing, 1 SpringBoard, 2 an app, 3 and up a service's index + 3.
+static RUNNING: AtomicU8 = AtomicU8::new(0);
+const RUNS_SPRINGBOARD: u8 = 1;
+const RUNS_APP: u8 = 2;
+const RUNS_DAEMON: u8 = 3;
+
+fn parse_tweak_daemons(text: &str) -> Vec<(String, bool)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_ascii_whitespace();
+            let name = words.next()?;
+            (!name.contains('/') && name != "launchd").then(|| (name.to_owned(), words.next() == Some("auth")))
+        })
+        .take(TWEAK_DAEMONS_MAX)
+        .collect()
+}
+
+/// Reads the session's gates and the named services (the first process only). Returns how many are named.
+pub fn load(root: &Path) -> Option<usize> {
+    if !JailbreakGates::resolve_current(root).tweaks_enabled {
+        return None;
+    }
+    let text = resolve_guest_path(root, TWEAK_DAEMONS).and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+    let daemons = parse_tweak_daemons(&text);
+    let count = daemons.len();
+    LOADER.set(Loader { root: root.to_owned(), daemons }).ok().map(|()| count)
+}
+
+/// How one program starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tweaks {
+    pub injector: Option<&'static str>,
+    /// iauth's hooks take the place of OneiOS's Apple Account shims here.
+    pub replaces_shims: bool,
+    runs: u8,
+}
+
+/// Whether, and with what, `exe` is started. `safe_env`: its environment asks for Safe Mode.
+pub fn tweaks_for(exe: &[u8], safe_env: bool, shared: &Shared, now_ns: i64) -> Tweaks {
+    let Some(loader) = LOADER.get() else { return Tweaks::default() };
+    let Ok(exe) = core::str::from_utf8(exe) else { return Tweaks::default() };
+    plan(loader, exe, safe_env, shared, now_ns)
+}
+
+fn plan(loader: &Loader, exe: &str, safe_env: bool, shared: &Shared, now_ns: i64) -> Tweaks {
+    let none = Tweaks::default();
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    let system = ["/System/", "/Applications/", "/usr/", "/private/preboot/Cryptexes/OS/"];
+    let daemon = loader
+        .daemons
+        .iter()
+        .position(|(name, _)| name == base)
+        .filter(|_| system.iter().any(|p| exe.starts_with(p)))
+        .filter(|&i| shared.daemon_crashes[i].load(Ordering::Acquire) < TWEAK_DAEMON_CRASHES);
+    if safe_env || (daemon.is_none() && !is_tweak_target(exe)) {
+        return none;
+    }
+    let root = loader.root.as_path();
+    if ELLEKIT_SAFE_MODE_MARKERS.iter().any(|m| guest_path_exists(root, m)) {
+        return none;
+    }
+    let Some(injector) = ELLEKIT_INJECTORS.iter().copied().find(|p| guest_file_exists(root, p)) else { return none };
+    if !TWEAK_DIRS.iter().any(|dir| guest_dir_has_dylib(root, dir)) {
+        return none;
+    }
+    if exe == SPRINGBOARD_PATH {
+        if let SafeModeDecision::SuppressTweaks { log_line, .. } =
+            on_springboard_exec(&shared.springboard, root, now_ns, true)
+        {
+            if let Ok(line) = std::ffi::CString::new(log_line) {
+                logf!("%s", line.as_ptr());
+            }
+            return none;
+        }
+        return Tweaks { injector: Some(injector), replaces_shims: false, runs: RUNS_SPRINGBOARD };
+    }
+    Tweaks {
+        injector: Some(injector),
+        replaces_shims: daemon.is_some_and(|i| loader.daemons[i].1),
+        runs: daemon.map_or(RUNS_APP, |i| RUNS_DAEMON + i as u8),
+    }
+}
+
+/// This process enters a program that was started with `tweaks`.
+pub fn enter(tweaks: Tweaks) {
+    RUNNING.store(tweaks.runs, Ordering::Release);
+}
+
+/// Whether this process runs with a managed injector.
+pub fn is_running_tweaks() -> bool {
+    RUNNING.load(Ordering::Acquire) != 0
+}
+
+/// Counts this process's crash against what it ran. `wait_status` has Darwin's signal numbers.
+pub fn on_exit(wait_status: i32, shared: &Shared, now_ns: i64) {
+    let runs = RUNNING.load(Ordering::Acquire);
+    if runs == RUNS_SPRINGBOARD {
+        on_springboard_crash(&shared.springboard, SPRINGBOARD_PATH, true, wait_status, now_ns);
+    } else if runs >= RUNS_DAEMON && is_crash_signal(wait_status & 0x7f) {
+        let i = usize::from(runs - RUNS_DAEMON);
+        let n = shared.daemon_crashes[i].fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let name = LOADER.get().and_then(|l| l.daemons.get(i)).map_or("a service", |d| d.0.as_str());
+        if let Ok(line) = std::ffi::CString::new(format!(
+            "ikernel: jailbreak: {name} crashed on signal {} with tweaks ({n}/{TWEAK_DAEMON_CRASHES}){}",
+            wait_status & 0x7f,
+            if n == TWEAK_DAEMON_CRASHES { "; it starts without them until the next boot" } else { "" },
+        )) {
+            logf!("%s", line.as_ptr());
+        }
+    }
+}
+
 /// Resolves a guest path under `root`, mapping `/var/...` to `<root>/private/var/...` when
 /// `<root>/private/var` exists (matching Darwin's `/var -> private/var` layout) and rejecting `..`.
 pub fn resolve_guest_path(root: &Path, guest_path: &str) -> Option<PathBuf> {
@@ -852,6 +996,48 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn tweaks_reach_the_services_they_name_and_a_crashing_one_starts_without() {
+        let root = TempRoot::new("services");
+        let loader = Loader {
+            root: root.0.clone(),
+            daemons: parse_tweak_daemons("akd auth\nlocationd\n\n/bad/name\nlaunchd auth\naccountsd auth\n"),
+        };
+        assert_eq!(loader.daemons.len(), 3);
+        let shared = Shared::new();
+        let akd = "/System/Library/PrivateFrameworks/AuthKit.framework/akd";
+        let now = |exe: &str| plan(&loader, exe, false, &shared, 1);
+        assert_eq!(now(akd), Tweaks::default(), "no injector is installed");
+        root.write("private/var/jb/usr/lib/TweakInject.dylib", b"x");
+        assert_eq!(now(akd), Tweaks::default(), "no tweak is installed");
+        root.write("private/var/jb/usr/lib/TweakInject/AuthCompat.dylib", b"x");
+
+        let injector = Some("/var/jb/usr/lib/TweakInject.dylib");
+        assert_eq!(now(akd), Tweaks { injector, replaces_shims: true, runs: RUNS_DAEMON });
+        assert_eq!(now("/usr/libexec/locationd"), Tweaks { injector, replaces_shims: false, runs: RUNS_DAEMON + 1 });
+        assert_eq!(
+            now("/Applications/Preferences.app/Preferences"),
+            Tweaks { injector, replaces_shims: false, runs: 2 }
+        );
+        assert_eq!(now(SPRINGBOARD_PATH).runs, RUNS_SPRINGBOARD);
+        // Neither a service that no tweak names, nor another program with a service's name.
+        assert_eq!(now("/usr/libexec/backboardd"), Tweaks::default());
+        assert_eq!(now("/var/containers/akd"), Tweaks::default());
+        assert_eq!(plan(&loader, akd, true, &shared, 1), Tweaks::default(), "_SafeMode=1");
+
+        shared.daemon_crashes[0].store(TWEAK_DAEMON_CRASHES, Ordering::Release);
+        assert_eq!(now(akd), Tweaks::default());
+        assert_eq!(now("/usr/libexec/locationd").injector, injector, "only the one that crashed");
+
+        for _ in 0..2 {
+            assert_eq!(now(SPRINGBOARD_PATH).injector, injector);
+            on_springboard_crash(&shared.springboard, SPRINGBOARD_PATH, true, 11, 2);
+        }
+        assert_eq!(now(SPRINGBOARD_PATH), Tweaks::default(), "Safe Mode");
+        assert!(root.0.join("private/var/jb/.oneios_safe_mode").is_file());
+        assert_eq!(now("/usr/libexec/locationd"), Tweaks::default(), "Safe Mode is for everything");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
+use super::packages::{self, Gates};
 use super::{
     kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, AOSKIT_ZLIB_REL,
     APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAY_ADDON_PATH, FAIRPLAY_DYLIB, LOCATION_ADDON_PATH,
@@ -26,6 +27,8 @@ const OVERLAY: &str = "overlay/userland/sapd";
 const CACHE: &str = "System/Library/xpc/launchd.plist";
 const TRUST: &str = "overlay/userland/owner-trust.json";
 const BIN_LIMIT: u64 = 16 << 20;
+/// Read by `ikernel` before the first process (`jailbreak.rs`).
+const TWEAK_DAEMONS: &str = "payload/tweak-daemons";
 
 // The on-device Anisette/ADI provider (Stream A), staged beside sapd-ios and started on 127.0.0.1:6969.
 const ANISETTE_DAEMON: &str = kit::ANISETTE_DAEMON;
@@ -104,8 +107,8 @@ fn daemon_job(label: &str, program: &str, log: &str, env: &[(&str, &str)]) -> P 
     job
 }
 
-fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool) -> Result<Option<Vec<u8>>> {
-    if !include_sapd && !include_anisette {
+fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool, gates: Gates) -> Result<Option<Vec<u8>>> {
+    if !include_sapd && !include_anisette && !gates.jailbreak {
         return Ok(None);
     }
     let version = document(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
@@ -154,6 +157,7 @@ fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool) -> Res
         );
         added = true;
     }
+    added |= packages::add_jobs(root, gates, jobs, disabled_doc.as_ref()) != 0;
     if !added {
         return Ok(None);
     }
@@ -263,7 +267,7 @@ fn prepare(
     kit_dir: Option<&Path>,
     assets: &[kit::Asset],
 ) -> Result<&'static str> {
-    prepare_with_runtime(image, root, out, kit_dir, None, assets)
+    prepare_with_runtime(image, root, out, kit_dir, None, Gates::default(), assets)
 }
 
 fn prepare_with_runtime(
@@ -272,6 +276,7 @@ fn prepare_with_runtime(
     out: &Path,
     kit_dir: Option<&Path>,
     runtime_dir: Option<&Path>,
+    gates: Gates,
     assets: &[kit::Asset],
 ) -> Result<&'static str> {
     let mut wanted = BTreeMap::from([(SAPD_DAEMON.to_owned(), BIN_LIMIT), (MESCAL_DYLIB.to_owned(), BIN_LIMIT)]);
@@ -428,7 +433,9 @@ fn prepare_with_runtime(
     let _ = supplement_from_runtime(image, runtime_dir, &mut payload)?;
     let has_sapd = payload.contains_key(SAPD_DAEMON);
     let has_anisette = payload.contains_key(ANISETTE_DAEMON);
-    let Some(cache) = session_cache(root, has_sapd, has_anisette)? else {
+    // iauth's service answers on the same port. Ours would lose the race for it, or iauth's would.
+    let anisette_runs = has_anisette && !packages::iauth(root, gates);
+    let Some(cache) = session_cache(root, has_sapd, anisette_runs, gates)? else {
         return Ok("off (unsupported root or existing job policy)");
     };
     // The caller mounts only after a successful ready response. Never activate a previous session on error. Remove any
@@ -461,6 +468,11 @@ fn prepare_with_runtime(
         let mode =
             if rel == SAPD_DAEMON || rel == MESCAL_DYLIB || optional_is_executable(&rel) { 0o755 } else { 0o644 };
         install(out, &format!("payload/{rel}"), &data, mode)?;
+    }
+    match packages::tweak_daemons(root, gates) {
+        Some(list) => install(out, TWEAK_DAEMONS, list.as_bytes(), 0o644)?,
+        None if out.join(TWEAK_DAEMONS).try_exists()? => fs::remove_file(out.join(TWEAK_DAEMONS))?,
+        None => {}
     }
     install(out, "launchd.plist", &cache, 0o644)?;
     Ok(source)
@@ -496,6 +508,7 @@ fn install(out: &Path, rel: &str, data: &[u8], mode: u32) -> Result<()> {
 
 pub fn main(args: &[String]) -> i32 {
     let (mut image, mut root, mut out, mut kit_dir, mut runtime_dir) = (None, None, None, None, None);
+    let mut gates = Gates::default();
     let mut i = 0;
     while i < args.len() {
         let Some(value) = args.get(i + 1) else { return usage() };
@@ -505,12 +518,14 @@ pub fn main(args: &[String]) -> i32 {
             "--out" => out = Some(Path::new(value)),
             "--kit" => kit_dir = Some(Path::new(value)),
             "--runtime" => runtime_dir = Some(Path::new(value)),
+            "--jailbreak" => gates.jailbreak = value == "1",
+            "--tweaks" => gates.tweaks = value == "1",
             _ => return usage(),
         }
         i += 2;
     }
     let (Some(image), Some(root), Some(out)) = (image, root, out) else { return usage() };
-    match prepare_with_runtime(image, root, out, kit_dir, runtime_dir, &kit::ASSETS) {
+    match prepare_with_runtime(image, root, out, kit_dir, runtime_dir, gates, &kit::ASSETS) {
         Ok(state) => {
             println!("sapd-native: {state}");
             0
@@ -524,7 +539,7 @@ pub fn main(args: &[String]) -> i32 {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR] [--runtime RUNTIME_DIR]"
+        "usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR] [--runtime RUNTIME_DIR] [--jailbreak 0|1] [--tweaks 0|1]"
     );
     2
 }
@@ -625,6 +640,44 @@ mod tests {
         fs::write(dir.join(TRUST), b"{}").unwrap();
         assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap_err().to_string().contains("digest mismatch"));
         assert!(!out.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn iauth_replaces_oneioss_anisette_service_only_while_tweaks_are_on() {
+        let (dir, mut files) = fixture("iauth");
+        files.push((ANISETTE_ADDON_PATH.into(), 0o755, files[2].2.clone()));
+        fs::write(dir.join("kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
+        let jb = dir.join("private/var/jb");
+        for (rel, body) in [
+            ("usr/libexec/idroid-anisetted", "x"),
+            ("usr/lib/TweakInject.dylib", "x"),
+            ("usr/lib/TweakInject/AuthCompat.dylib", "x"),
+            (
+                "usr/lib/TweakInject/AuthCompat.plist",
+                "<plist><dict><key>Filter</key><dict><key>Executables</key><array><string>akd</string></array></dict></dict></plist>",
+            ),
+            (
+                "Library/LaunchDaemons/dev.idroid.ext.anisetted.plist",
+                "<plist><dict><key>Label</key><string>dev.idroid.ext.anisetted</string><key>Program</key><string>/var/jb/usr/libexec/idroid-anisetted</string></dict></plist>",
+            ),
+        ] {
+            fs::create_dir_all(jb.join(rel).parent().unwrap()).unwrap();
+            fs::write(jb.join(rel), body).unwrap();
+        }
+        let out = dir.join("out");
+        let labels = |gates| {
+            assert!(prepare_with_runtime(&dir, &dir, &out, None, None, gates, &[ASSET]).unwrap().starts_with("ready"));
+            let cache = document(&out.join("launchd.plist")).unwrap();
+            let jobs = cache.get("LaunchDaemons").unwrap();
+            let mut l: Vec<String> =
+                jobs.items().iter().filter_map(|(_, j)| Some(j.get("Label")?.as_str()?.to_owned())).collect();
+            l.sort();
+            (l, fs::read_to_string(out.join(TWEAK_DAEMONS)).ok())
+        };
+        let on = Gates { jailbreak: true, tweaks: true };
+        assert_eq!(labels(on), (vec!["dev.idroid.ext.anisetted".into(), LABEL.into()], Some("akd auth\n".into())));
+        assert_eq!(labels(Gates::default()), (vec![ANISETTE_LABEL.into(), LABEL.into()], None));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -812,7 +865,8 @@ mod tests {
 
         let out = dir.join("out");
         assert_eq!(
-            prepare_with_runtime(&dir, &dir, &out, Some(&kit_dir), Some(&runtime_dir), &[ASSET]).unwrap(),
+            prepare_with_runtime(&dir, &dir, &out, Some(&kit_dir), Some(&runtime_dir), Gates::default(), &[ASSET])
+                .unwrap(),
             "ready (staged kit)"
         );
         assert!(out.join("payload/oneios-anisetted").is_file());
@@ -842,7 +896,8 @@ mod tests {
         let out = dir.join("out-image");
         assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (image add-on)");
         assert_eq!(staged(&out), old);
-        let state = prepare_with_runtime(&dir, &dir, &out, None, Some(&runtime_dir), &[ASSET]).unwrap();
+        let state =
+            prepare_with_runtime(&dir, &dir, &out, None, Some(&runtime_dir), Gates::default(), &[ASSET]).unwrap();
         assert_eq!((state, staged(&out)), ("ready (image add-on)", fixed.clone()));
         // The daemon is not in this runtime, so the image's stays.
         assert!(out.join("payload/oneios-anisetted").is_file());
@@ -859,7 +914,9 @@ mod tests {
         fs::write(kit_dir.join(ANISETTE_DAEMON), &newer).unwrap();
         fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
         let out = dir.join("out-kit");
-        let state = prepare_with_runtime(&dir, &dir, &out, Some(&kit_dir), Some(&runtime_dir), &[ASSET]).unwrap();
+        let state =
+            prepare_with_runtime(&dir, &dir, &out, Some(&kit_dir), Some(&runtime_dir), Gates::default(), &[ASSET])
+                .unwrap();
         assert_eq!((state, staged(&out)), ("ready (staged kit)", fixed));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -879,7 +936,7 @@ mod tests {
 
         let out = dir.join("out");
         assert_eq!(
-            prepare_with_runtime(&dir, &dir, &out, None, Some(&runtime_dir), &[ASSET]).unwrap(),
+            prepare_with_runtime(&dir, &dir, &out, None, Some(&runtime_dir), Gates::default(), &[ASSET]).unwrap(),
             "ready (runtime anisette)"
         );
         assert!(out.join("payload/oneios-anisetted").is_file());
