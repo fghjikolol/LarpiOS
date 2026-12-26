@@ -2951,6 +2951,65 @@ NSDictionary *oneios_signin_anisette_headers(void)
     return oneios_fetch_anisette_headers();
 }
 
+NSDictionary *oneios_signin_gsa_identity(void)
+{
+    static NSDictionary *cached;
+    static int64_t cached_until_ms;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    NSDictionary *have = oneios_monotonic_ms() < cached_until_ms ? cached : nil;
+    os_unfair_lock_unlock(&lock);
+    if (have != nil)
+        return have;
+    NSString *base = oneios_anisette_base_url();
+    NSDictionary *d = base != nil ? oneios_provider_get_json([base stringByAppendingString:@"/"]) : nil;
+    id client = d[@"X-Redwood-GSA-Client-Info"];
+    id device = d[@"X-Redwood-GSA-Device-Id"];
+    id user = d[@"X-Apple-I-MD-LU"];
+    if (![client isKindOfClass:[NSString class]] || [(NSString *)client length] == 0 ||
+        ![device isKindOfClass:[NSString class]] || [(NSString *)device length] == 0)
+        return nil;
+    have = @{@"client": client, @"device": device, @"user": [user isKindOfClass:[NSString class]] ? user : @""};
+    os_unfair_lock_lock(&lock);
+    cached = have;
+    cached_until_ms = oneios_monotonic_ms() + 60000LL;
+    os_unfair_lock_unlock(&lock);
+    return have;
+}
+
+NSData *oneios_signin_nac_signature(NSData *body)
+{
+    /* oneios-anisetted passes /absinthe-sign on to sapd and refuses at once for 5 s after a failure. */
+    static int64_t dead_until_ms;
+    NSString *base = oneios_anisette_base_url();
+    const char *urlc = [base stringByAppendingString:@"/absinthe-sign"].UTF8String;
+    char host[64] = "";
+    char path[512] = "";
+    uint16_t port = 0u;
+    if (urlc == NULL || !oneios_anisette_is_loopback_url(urlc) ||
+        !oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, path, sizeof(path)))
+        return nil;
+    if (oneios_monotonic_ms() < __atomic_load_n(&dead_until_ms, __ATOMIC_RELAXED))
+        return nil;
+    BOOL is_main = oneios_is_main_thread();
+    for (int attempt = 0; attempt < (is_main ? 1 : 4); attempt++) {
+        if (attempt > 0)
+            usleep(5500000);
+        long status = 0;
+        NSData *sig = oneios_loopback_http_request(port, path, @"POST", @{@"Content-Type": @"application/octet-stream"},
+                                                   body ?: [NSData data], is_main ? 80 : 1000, is_main ? 250 : 40000,
+                                                   16384u, &status, NULL);
+        if (status == 200 && sig.length > 0)
+            return sig;
+        if (status != 503)
+            break;
+    }
+    if (!is_main)
+        __atomic_store_n(&dead_until_ms, oneios_monotonic_ms() + 30000LL, __ATOMIC_RELAXED);
+    os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: no iCloud (NAC) signature from sapd: is the SAPD kit complete?");
+    return nil;
+}
+
 id oneios_signin_build_baa(NSDictionary *hdrs)
 {
     return oneios_build_ak_baa_attestation_data(hdrs);

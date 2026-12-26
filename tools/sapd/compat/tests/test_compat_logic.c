@@ -215,6 +215,31 @@ static void test_store_download_decisions(void)
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 0, 1, "STDQ") == 0);
 }
 
+static void test_icloud_login(void)
+{
+    const char *const with[] = {"Preferences", "appleaccountd", "accountsd", "ind", "familycircled"};
+    for (size_t i = 0; i < sizeof(with) / sizeof(with[0]); i++)
+        assert(oneios_appleid_wants_icloud_login_c(with[i]));
+    assert(!oneios_appleid_wants_icloud_login_c("akd") && !oneios_appleid_wants_icloud_login_c("AppStore") &&
+           !oneios_appleid_wants_icloud_login_c("") && !oneios_appleid_wants_icloud_login_c(NULL));
+
+    assert(oneios_host_is_gsa_c("gsa.apple.com") && oneios_host_is_gsa_c("GSAS.apple.com"));
+    assert(!oneios_host_is_gsa_c("gsa.apple.com.example.org") && !oneios_host_is_gsa_c("apple.com") &&
+           !oneios_host_is_gsa_c(NULL));
+    assert(oneios_host_is_icloud_c("icloud.com") && oneios_host_is_icloud_c("p52-setup.icloud.com") &&
+           oneios_host_is_icloud_c("setup.icloud.com.cn"));
+    assert(!oneios_host_is_icloud_c("noticloud.com") && !oneios_host_is_icloud_c("icloud.com.example.org") &&
+           !oneios_host_is_icloud_c("") && !oneios_host_is_icloud_c(NULL));
+
+    assert(oneios_is_icloud_token_exchange_c("setup.icloud.com", "/setup/signin/v2/login"));
+    assert(oneios_is_icloud_token_exchange_c("setup.icloud.com", "/setup/iosbuddy/loginDelegates"));
+    assert(oneios_is_icloud_token_exchange_c("setup.icloud.com.cn", "/setup/account/loginOrCreateAccount"));
+    assert(!oneios_is_icloud_token_exchange_c("setup.icloud.com", "/setup/get_account_settings"));
+    assert(!oneios_is_icloud_token_exchange_c("p52-setup.icloud.com", "/setup/signin/v2/login"));
+    assert(!oneios_is_icloud_token_exchange_c(NULL, "/setup/signin/v2/login") &&
+           !oneios_is_icloud_token_exchange_c("setup.icloud.com", NULL));
+}
+
 static void test_absinthe_bag_json(void)
 {
     const char *json = kOneiOSAbsintheRequestsJson;
@@ -317,6 +342,7 @@ int main(void)
     test_os_version_helpers();
     test_store_download_decisions();
     test_absinthe_bag_json();
+    test_icloud_login();
     puts("test_compat_logic: ok");
     return 0;
 }

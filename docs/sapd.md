@@ -272,6 +272,18 @@ engine through `oneios_nac_engine_create_id` (`corefp/nac_uc_api.c`); a field th
 the engine default. A no-provisioning build still constructs (identity falls back to the default). The log
 line `sapd[nac]: per-device identity bound (uuid=… serial=…)` records it.
 
+### Who asks for the iCloud signature
+
+`setup.icloud.com` refuses a login without `X-MMe-Nas-Qualify` (HTTP 400, `x-apple-reason-code: 3005`). In Settings,
+`accountsd`, `appleaccountd`, `ind` and `familycircled`, `liboneios-appleid.dylib` answers `AAURLSessionContext` and
+`AAAbsintheSigner` (and `AKAbsintheSigner` in AuthKit) with sapd's signature, over `oneios-anisetted`'s
+`/absinthe-sign`. It waits while the engine warms up. Without a signature the header is left out. The same shim puts
+one device identity, the one the Anisette data belongs to, on the GrandSlam and iCloud requests, and lets sign-out
+finish without `backupd` and Find My. The hooks are ported from `tiann/iauth@88c16e9` (GPL-3.0-or-later,
+`tools/sapd/compat/OneiOSSignInCompat.mm`). iCloud Drive stays off in `accountsd`: `bird` needs file ACLs, which
+iKernel does not keep. `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns all of it off. **Compiled and host-tested only, not
+booted.** iauth itself reports it working on iDroid.
+
 ### The no-Mac arm64 AppleAccount source (`src/ipsw.rs`, `nac_fetch.rs`, `corefp/nac_arm64.cpp`)
 
 `tiann/iauth`'s standalone `idroid-nacd` proves iCloud NAC can be signed on the phone with **zero Mac and no

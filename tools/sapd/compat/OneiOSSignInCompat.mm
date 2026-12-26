@@ -3,7 +3,8 @@
 // Vendored from tiann/iauth@88c16e9be61b92914ad474b30f35a6ed5fa58670 (GPL-3.0-or-later); adapted for OneiOS.
 //
 // iOS-27 clean sign-in / sign-out compatibility hooks, ported from iauth's src/auth_compat.mm
-// (the AuthKit/BAA, CDP, IDSSignInController, AppleAccount sign-out and MobileActivation parts).
+// (the AuthKit/BAA, CDP, IDSSignInController, iCloud NAC and identity, AppleAccount sign-out and
+// MobileActivation parts).
 // On a hosted-XNU phone with no Apple SEP, no hardware APNs registration and missing cloud/backup
 // daemons, iOS otherwise stalls Apple-ID sign-in for ~180 s (IDSSignInController), loops cdpd
 // repair, blocks sign-out on absent dataclass daemons, and refuses AppleAccount removal
@@ -20,11 +21,16 @@
 #if defined(__APPLE__) && defined(__OBJC__)
 
 #import "OneiOSSignInCompat.h"
+#include "OneiOSCompatLogic.h"
 
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <os/log.h>
 #import <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
 
 #define SIGNIN_LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "OneiOSSignInCompat: " fmt, ##__VA_ARGS__)
 
@@ -33,7 +39,11 @@ namespace {
 // Standard self/_cmd prefix tables for the ABI check.
 const char *const kArgs0[] = {"@", ":"};
 const char *const kArgs1Obj[] = {"@", ":", "@"};
+const char *const kArgs2Obj[] = {"@", ":", "@", "@"};
+const char *const kArgs4Obj[] = {"@", ":", "@", "@", "@", "@"};
+const char *const kArgs8Obj[] = {"@", ":", "@", "@", "@", "@", "@", "@", "@", "@"};
 const char *const kArgs3Obj[] = {"@", ":", "@", "@", "@"};              // obj, obj, completion
+const char *const kArgsChange[] = {"@", ":", "@", "INT", "@", "@"};       // account, change type, store, old account
 const char *const kArgsCtxForceComp[] = {"@", ":", "@", "BOOL", "@"};   // ctx, forceFetch, completion
 const char *const kArgsCanRemove[] = {"@", ":", "@", "@", "^@"};        // account, store, NSError**
 const char *const kArgsSignInCred[] = {"@", ":", "@", "@", "INT", "BOOL", "@"};
@@ -380,6 +390,435 @@ void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
   });
 }
 
+// --- iCloud sign-in: the NAC signature and one device identity --------------------------------
+// setup.icloud.com refuses a login without X-MMe-Nas-Qualify (HTTP 400, x-apple-reason-code 3005). Apple's own
+// signer needs hardware that this iPhone does not have, so sapd signs on the phone.
+
+NSString *str_or_nil(id v) {
+  return [v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0 ? (NSString *)v : nil;
+}
+
+bool url_is_gsa(NSURL *u) {
+  return [u.scheme.lowercaseString isEqualToString:@"https"] && oneios_host_is_gsa_c(u.host.UTF8String);
+}
+bool url_is_icloud(NSURL *u) {
+  return [u.scheme.lowercaseString isEqualToString:@"https"] && oneios_host_is_icloud_c(u.host.UTF8String);
+}
+bool wants_icloud(void) {
+  static bool wants = oneios_appleid_wants_icloud_login_c(getprogname()) != 0;
+  return wants;
+}
+bool url_wants_identity(NSURL *u) { return url_is_gsa(u) || (wants_icloud() && url_is_icloud(u)); }
+
+// NSDictionary keys are case sensitive and header names are not.
+void set_ci(NSMutableDictionary *d, NSString *key, id val) {
+  for (id k in d.allKeys) {
+    if ([k isKindOfClass:[NSString class]] && [(NSString *)k caseInsensitiveCompare:key] == NSOrderedSame)
+      [d removeObjectForKey:k];
+  }
+  d[key] = val;
+}
+id get_ci(NSDictionary *d, NSString *key) {
+  for (id k in d) {
+    if ([k isKindOfClass:[NSString class]] && [(NSString *)k caseInsensitiveCompare:key] == NSOrderedSame) return d[k];
+  }
+  return nil;
+}
+
+NSArray<NSString *> *md_keys(void) {
+  return @[ @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU" ];
+}
+
+void apply_identity(NSMutableURLRequest *req) {
+  if (!url_wants_identity(req.URL)) return;
+  NSDictionary *who = oneios_signin_gsa_identity();
+  if (!who) return;
+  NSString *device = who[@"device"];
+  [req setValue:who[@"client"] forHTTPHeaderField:@"X-MMe-Client-Info"];
+  [req setValue:device forHTTPHeaderField:@"X-Mme-Device-Id"];
+  [req setValue:device forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+  if (url_is_icloud(req.URL)) {
+    [req setValue:device forHTTPHeaderField:@"Device-UDID"];
+    [req setValue:device forHTTPHeaderField:@"X-Apple-Device-Id"];
+    if ([req valueForHTTPHeaderField:@"X-Client-UDID"]) [req setValue:device forHTTPHeaderField:@"X-Client-UDID"];
+  }
+  if (str_or_nil(who[@"user"])) [req setValue:who[@"user"] forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+}
+
+void apply_anisette_and_identity(id obj) {
+  if (![obj isKindOfClass:[NSMutableURLRequest class]]) return;
+  NSMutableURLRequest *req = (NSMutableURLRequest *)obj;
+  if (!url_is_gsa(req.URL) && !url_is_icloud(req.URL)) return;
+  NSDictionary *hdrs = oneios_signin_anisette_headers();
+  if (!hdrs) return;
+  for (NSString *k in md_keys()) {
+    if (str_or_nil(hdrs[k])) [req setValue:hdrs[k] forHTTPHeaderField:k];
+  }
+  apply_identity(req);
+}
+
+typedef void (*void_fn)(id, SEL);
+typedef void (*void_obj_fn)(id, SEL, id);
+typedef void (*void_obj_block_fn)(id, SEL, id, id);
+typedef id (*id_fn)(id, SEL);
+
+// Each hook's original and its "installed" flag.
+#define SIGNIN_SLOT(name) \
+  IMP g_orig_##name = nullptr; \
+  BOOL g_h_##name = NO
+
+SIGNIN_SLOT(add_anisette);
+void hook_add_anisette(id self, SEL _cmd) {
+  NSDictionary *hdrs = [self isKindOfClass:[NSMutableURLRequest class]] ? oneios_signin_anisette_headers() : nil;
+  if (!hdrs) {
+    auto orig = reinterpret_cast<void_fn>(g_orig_add_anisette);
+    if (orig) orig(self, _cmd);
+    return;
+  }
+  NSMutableURLRequest *req = (NSMutableURLRequest *)self;
+  for (NSString *k in hdrs) {
+    if (!is_internal_key(k) && str_or_nil(hdrs[k])) [req setValue:hdrs[k] forHTTPHeaderField:k];
+  }
+  apply_identity(req);
+}
+
+SIGNIN_SLOT(add_attest);
+void hook_add_attest(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<void_fn>(g_orig_add_attest);
+  if (orig) orig(self, _cmd);
+  apply_anisette_and_identity(self);
+}
+
+SIGNIN_SLOT(add_client_info);
+void hook_add_client_info(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<void_fn>(g_orig_add_client_info);
+  if (orig) orig(self, _cmd);
+  if (![self isKindOfClass:[NSMutableURLRequest class]] || !url_wants_identity([(NSURLRequest *)self URL])) return;
+  NSString *client = oneios_signin_gsa_identity()[@"client"];
+  if (client) [(NSMutableURLRequest *)self setValue:client forHTTPHeaderField:@"X-MMe-Client-Info"];
+}
+
+SIGNIN_SLOT(add_udid);
+void hook_add_udid(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<void_fn>(g_orig_add_udid);
+  if (orig) orig(self, _cmd);
+  if ([self isKindOfClass:[NSMutableURLRequest class]]) apply_identity((NSMutableURLRequest *)self);
+}
+
+SIGNIN_SLOT(add_prov_udid);
+void hook_add_prov_udid(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<void_fn>(g_orig_add_prov_udid);
+  if (orig) orig(self, _cmd);
+  if ([self isKindOfClass:[NSMutableURLRequest class]]) apply_identity((NSMutableURLRequest *)self);
+}
+
+SIGNIN_SLOT(aa_devid);
+void hook_aa_devid(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<void_fn>(g_orig_aa_devid);
+  if (orig) orig(self, _cmd);
+  if ([self isKindOfClass:[NSMutableURLRequest class]]) apply_identity((NSMutableURLRequest *)self);
+}
+
+SIGNIN_SLOT(srl_sign);
+void hook_srl_sign(id self, SEL _cmd, id req) {
+  auto orig = reinterpret_cast<void_obj_fn>(g_orig_srl_sign);
+  if (orig) orig(self, _cmd, req);
+  apply_anisette_and_identity(req);
+}
+
+SIGNIN_SLOT(srl_sign_block);
+void hook_srl_sign_block(id self, SEL _cmd, id req, void (^completion)(BOOL, NSError *)) {
+  auto orig = reinterpret_cast<void_obj_block_fn>(g_orig_srl_sign_block);
+  if (!orig) return;
+  void (^cb)(BOOL, NSError *) = [completion copy];
+  orig(self, _cmd, req, ^(BOOL ok, NSError *err) {
+    if (ok) apply_anisette_and_identity(req);
+    if (cb) cb(ok, err);
+  });
+}
+
+SIGNIN_SLOT(srl_common);
+void hook_srl_common(id self, SEL _cmd, id req) {
+  auto orig = reinterpret_cast<void_obj_fn>(g_orig_srl_common);
+  if (orig) orig(self, _cmd, req);
+  apply_anisette_and_identity(req);
+}
+
+SIGNIN_SLOT(rui_load);
+void hook_rui_load(id self, SEL _cmd, id req) {
+  apply_anisette_and_identity(req);
+  auto orig = reinterpret_cast<void_obj_fn>(g_orig_rui_load);
+  if (orig) orig(self, _cmd, req);
+}
+
+SIGNIN_SLOT(rui_load_main);
+void hook_rui_load_main(id self, SEL _cmd, id req) {
+  apply_anisette_and_identity(req);
+  auto orig = reinterpret_cast<void_obj_fn>(g_orig_rui_load_main);
+  if (orig) orig(self, _cmd, req);
+}
+
+// akd's GrandSlam session: the same identity in the headers and in the signed "cpd" part of the body.
+typedef id (*aias_fn)(id, SEL, id, id, id, id, id, id, id, id);
+SIGNIN_SLOT(aias);
+id hook_aias(id self, SEL _cmd, id url, id data, id client, id proxied, id companion, id team, id clientID, id headers) {
+  auto orig = reinterpret_cast<aias_fn>(g_orig_aias);
+  if (!orig) return nil;
+  NSDictionary *who = nil;
+  NSDictionary *hdrs = nil;
+  if ([url isKindOfClass:[NSURL class]] && url_is_gsa((NSURL *)url)) {
+    who = oneios_signin_gsa_identity();
+    hdrs = who ? oneios_signin_anisette_headers() : nil;
+  }
+  if (!who || !hdrs) return orig(self, _cmd, url, data, client, proxied, companion, team, clientID, headers);
+  NSMutableDictionary *h = [headers isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)headers mutableCopy]
+                                                                        : [NSMutableDictionary dictionary];
+  set_ci(h, @"X-MMe-Client-Info", who[@"client"]);
+  set_ci(h, @"X-Mme-Device-Id", who[@"device"]);
+  if (get_ci(h, @"X-Apple-I-Provisioning-Device-Id")) set_ci(h, @"X-Apple-I-Provisioning-Device-Id", who[@"device"]);
+  for (NSString *k in md_keys()) {
+    if (str_or_nil(hdrs[k])) set_ci(h, k, hdrs[k]);
+  }
+  id body = data;
+  id cpd = [data isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)data)[@"cpd"] : nil;
+  if ([cpd isKindOfClass:[NSDictionary class]]) {
+    NSMutableDictionary *c = [(NSDictionary *)cpd mutableCopy];
+    set_ci(c, @"X-Mme-Device-Id", who[@"device"]);
+    if (get_ci(c, @"X-MMe-Client-Info")) set_ci(c, @"X-MMe-Client-Info", who[@"client"]);
+    if (get_ci(c, @"X-Apple-I-Provisioning-Device-Id")) set_ci(c, @"X-Apple-I-Provisioning-Device-Id", who[@"device"]);
+    for (NSString *k in md_keys()) {
+      if (!str_or_nil(hdrs[k])) continue;
+      bool number = [k isEqualToString:@"X-Apple-I-MD-RINFO"] && [get_ci(c, k) isKindOfClass:[NSNumber class]];
+      set_ci(c, k, number ? (id) @((unsigned long long)parse_u64_obj(hdrs[k])) : (id)hdrs[k]);
+    }
+    NSMutableDictionary *m = [(NSDictionary *)data mutableCopy];
+    m[@"cpd"] = [c copy];
+    body = [m copy];
+  }
+  return orig(self, _cmd, url, body, who[@"client"], proxied, companion, team, clientID, [h copy]);
+}
+
+// akd waits 30 s for a push token that never comes without APNs. Answer nil until there is a connection with one.
+SIGNIN_SLOT(aps_token);
+__thread int t_in_aps_probe = 0;
+id hook_aps_token(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<id_fn>(g_orig_aps_token);
+  Ivar qi = class_getInstanceVariable(object_getClass(self), "_pushServiceQueue");
+  Ivar ci = class_getInstanceVariable(object_getClass(self), "_apsConnection");
+  id queue = qi ? object_getIvar(self, qi) : nil;
+  if (t_in_aps_probe > 0 || !ci || !queue) return orig ? orig(self, _cmd) : nil;
+  __block bool ready = false;
+  void (^probe)(void) = ^{
+    id conn = object_getIvar(self, ci);
+    SEL sel = sel_registerName("publicToken");
+    ready = conn && [conn respondsToSelector:sel] && ((id (*)(id, SEL))objc_msgSend)(conn, sel) != nil;
+  };
+  t_in_aps_probe++;
+  const char *here = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+  const char *there = dispatch_queue_get_label((dispatch_queue_t)queue);
+  if (here && there && there[0] && !strcmp(here, there))
+    probe();
+  else
+    dispatch_sync((dispatch_queue_t)queue, probe);
+  t_in_aps_probe--;
+  return ready && orig ? orig(self, _cmd) : nil;
+}
+
+// Without a signature the header is left out: Apple's local signer only yields an error value that Apple refuses.
+SIGNIN_SLOT(ak_nac);
+id hook_ak_nac(id, SEL, id req) {
+  NSData *body = [req isKindOfClass:[NSURLRequest class]] ? [(NSURLRequest *)req HTTPBody] : nil;
+  return [oneios_signin_nac_signature(body) base64EncodedStringWithOptions:0];
+}
+
+void nac_async(NSData *body, void (^done)(NSData *)) {
+  NSData *copy = [body isKindOfClass:[NSData class]] ? [body copy] : [NSData data];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      NSData *sig = oneios_signin_nac_signature(copy);
+      SIGNIN_LOG("iCloud signature for %lu bytes: %lu bytes", (unsigned long)copy.length, (unsigned long)sig.length);
+      done(sig);
+    }
+  });
+}
+
+SIGNIN_SLOT(ak_nac_block);
+void hook_ak_nac_block(id, SEL, id req, void (^completion)(NSString *, NSError *)) {
+  if (!completion) return;
+  void (^cb)(NSString *, NSError *) = [completion copy];
+  nac_async([req isKindOfClass:[NSURLRequest class]] ? [(NSURLRequest *)req HTTPBody] : nil,
+            ^(NSData *sig) { cb([sig base64EncodedStringWithOptions:0], nil); });
+}
+
+SIGNIN_SLOT(aa_nac);
+void hook_aa_nac(id, SEL, id data, void (^completion)(NSData *, NSError *)) {
+  if (!completion) return;
+  void (^cb)(NSData *, NSError *) = [completion copy];
+  nac_async(data, ^(NSData *sig) { cb(sig, nil); });
+}
+
+SIGNIN_SLOT(aa_nac_headers);
+void hook_aa_nac_headers(id, SEL, id data, id, void (^completion)(NSDictionary *, NSError *)) {
+  if (!completion) return;
+  void (^cb)(NSDictionary *, NSError *) = [completion copy];
+  nac_async(data, ^(NSData *sig) {
+    cb(sig ? @{@"X-MMe-Nas-Qualify" : [sig base64EncodedStringWithOptions:0]} : nil, nil);
+  });
+}
+
+SIGNIN_SLOT(aa_prov_info);
+id hook_aa_prov_info(id self, SEL _cmd) {
+  Ivar dsid = class_getInstanceVariable(object_getClass(self), "_dsid");
+  if (dsid && object_getIvar(self, dsid) == nil) return nil;
+  NSDictionary *hdrs = oneios_signin_anisette_headers();
+  NSString *mid = str_or_nil(hdrs[@"X-Apple-I-MD-M"]);
+  NSString *otp = str_or_nil(hdrs[@"X-Apple-I-MD"]);
+  if (mid && otp) return @{@"mid_data" : mid, @"otp_data" : otp};
+  auto orig = reinterpret_cast<id_fn>(g_orig_aa_prov_info);
+  return orig ? orig(self, _cmd) : nil;
+}
+
+SIGNIN_SLOT(aa_request);
+id hook_aa_request(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<id_fn>(g_orig_aa_request);
+  id req = orig ? orig(self, _cmd) : nil;
+  if (![req isKindOfClass:[NSURLRequest class]] || !url_is_icloud([(NSURLRequest *)req URL])) return req;
+  NSMutableURLRequest *m = [req isKindOfClass:[NSMutableURLRequest class]] ? req : [req mutableCopy];
+  apply_identity(m);
+  return m;
+}
+
+id align_token_exchange(id req) {
+  if (![req isKindOfClass:[NSURLRequest class]]) return req;
+  NSURL *u = [(NSURLRequest *)req URL];
+  if (!url_is_icloud(u) || !oneios_is_icloud_token_exchange_c(u.host.UTF8String, u.path.UTF8String)) return req;
+  NSMutableURLRequest *m = [req isKindOfClass:[NSMutableURLRequest class]] ? req : [req mutableCopy];
+  apply_identity(m);
+  NSDictionary *hdrs = oneios_signin_anisette_headers();
+  NSString *mid = str_or_nil(hdrs[@"X-Apple-I-MD-M"]);
+  NSString *otp = str_or_nil(hdrs[@"X-Apple-I-MD"]);
+  if (mid && otp) {
+    [m setValue:otp forHTTPHeaderField:@"X-Apple-MD"];
+    [m setValue:mid forHTTPHeaderField:@"X-Apple-MD-M"];
+  }
+  return m;
+}
+
+SIGNIN_SLOT(aa_delegates);
+id hook_aa_delegates(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<id_fn>(g_orig_aa_delegates);
+  return align_token_exchange(orig ? orig(self, _cmd) : nil);
+}
+
+SIGNIN_SLOT(aa_login);
+id hook_aa_login(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<id_fn>(g_orig_aa_login);
+  return align_token_exchange(orig ? orig(self, _cmd) : nil);
+}
+
+// The retry after a 401 or 409 builds its headers again.
+typedef void (*aa_retry_fn)(id, SEL, id, id, id, id);
+SIGNIN_SLOT(aa_retry);
+void hook_aa_retry(id self, SEL _cmd, id session, id task, id response, void (^completion)(BOOL, NSDictionary *)) {
+  auto orig = reinterpret_cast<aa_retry_fn>(g_orig_aa_retry);
+  if (!orig) return;
+  NSURLRequest *req = [task isKindOfClass:[NSURLSessionTask class]]
+                          ? ([(NSURLSessionTask *)task currentRequest] ?: [(NSURLSessionTask *)task originalRequest])
+                          : nil;
+  if (!completion || !url_is_icloud(req.URL)) {
+    orig(self, _cmd, session, task, response, completion);
+    return;
+  }
+  BOOL udid = [req valueForHTTPHeaderField:@"X-Client-UDID"] != nil;
+  void (^cb)(BOOL, NSDictionary *) = [completion copy];
+  orig(self, _cmd, session, task, response, ^(BOOL retry, NSDictionary *headers) {
+    NSDictionary *who = retry ? oneios_signin_gsa_identity() : nil;
+    if (!who) {
+      cb(retry, headers);
+      return;
+    }
+    NSMutableDictionary *m =
+        [headers isKindOfClass:[NSDictionary class]] ? [headers mutableCopy] : [NSMutableDictionary dictionary];
+    set_ci(m, @"X-MMe-Client-Info", who[@"client"]);
+    for (NSString *k in @[ @"X-Mme-Device-Id", @"Device-UDID", @"X-Apple-I-Provisioning-Device-Id", @"X-Apple-Device-Id" ])
+      set_ci(m, k, who[@"device"]);
+    if (udid) set_ci(m, @"X-Client-UDID", who[@"device"]);
+    if (str_or_nil(who[@"user"])) set_ci(m, @"X-Apple-I-MD-LU", who[@"user"]);
+    cb(retry, [m copy]);
+  });
+}
+
+// --- Sign-out checks that never get an answer --------------------------------------------------
+// Without backupd "restoring from iCloud" stays unknown (AAError -12), and without a Secure Enclave so does the
+// state of Find My (AAError -11). This iPhone has no Activation Lock.
+
+SIGNIN_SLOT(restore_done);
+void hook_restore_done(id, SEL, void (^completion)(BOOL)) {
+  if (completion) completion(YES);
+}
+SIGNIN_SLOT(restore_done_conv);
+void hook_restore_done_conv(id, SEL, void (^completion)(BOOL)) {
+  if (completion) completion(YES);
+}
+SIGNIN_SLOT(locator_known);
+BOOL hook_locator_known(id, SEL) { return YES; }
+SIGNIN_SLOT(locator_enabled);
+BOOL hook_locator_enabled(id, SEL) { return NO; }
+
+// bird (iCloud Drive) ends while it makes its file provider domain, because iKernel keeps no file ACLs, and accountsd
+// waits for it on every change of the account. Leave that one plugin out until iKernel keeps ACLs.
+SIGNIN_SLOT(br_will);
+BOOL hook_br_will(id, SEL, id, int, id, id) { return NO; }
+SIGNIN_SLOT(br_did);
+void hook_br_did(id, SEL, id, int, id, id) {}
+
+// Background daemons that cannot work here must not make accountsd renew the Apple Account again and again.
+typedef void (*acd_renew_fn)(id, SEL, id, id, id);
+SIGNIN_SLOT(acd_renew);
+void hook_acd_renew(id self, SEL _cmd, id account, id options, id completion) {
+  auto orig = reinterpret_cast<acd_renew_fn>(g_orig_acd_renew);
+  static int64_t last_ok_s;
+  NSString *type = acct_type_ident(account);
+  id parent = [account respondsToSelector:sel_registerName("parentAccount")]
+                  ? ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"))
+                  : nil;
+  NSArray *ours = @[
+    @"com.apple.account.AppleAccount", @"com.apple.account.CloudKit", @"com.apple.account.DeviceLocator",
+    @"com.apple.account.FindMyFriends"
+  ];
+  if (!orig || (![ours containsObject:type ?: @""] && ![acct_type_ident(parent) isEqualToString:ours[0]])) {
+    if (orig) orig(self, _cmd, account, options, completion);
+    return;
+  }
+  id client = [self respondsToSelector:sel_registerName("client")]
+                  ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("client"))
+                  : nil;
+  NSString *who = [client respondsToSelector:sel_registerName("bundleID")]
+                      ? str_or_nil(((id (*)(id, SEL))objc_msgSend)(client, sel_registerName("bundleID")))
+                      : nil;
+  if (!who && [client respondsToSelector:sel_registerName("name")])
+    who = str_or_nil(((id (*)(id, SEL))objc_msgSend)(client, sel_registerName("name")));
+  bool find_my = [who containsString:@"findmy"] || [who containsString:@"searchpartyd"];
+  bool person = [who containsString:@"Preferences"] || [who containsString:@"Setup"] || [who containsString:@"PurpleBuddy"];
+  int64_t now = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000000LL;
+  int64_t last = __atomic_load_n(&last_ok_s, __ATOMIC_RELAXED);
+  void (^cb)(NSNumber *, NSError *) = [completion copy];
+  if (find_my || (!person && last != 0 && now - last < 300)) {
+    if (cb) cb(@1, nil);  // ACAccountCredentialRenewResultRejected: the client backs off
+    return;
+  }
+  if (!person && [options isKindOfClass:[NSDictionary class]] && ((NSDictionary *)options)[@"ShouldForce"]) {
+    NSMutableDictionary *m = [(NSDictionary *)options mutableCopy];
+    [m removeObjectForKey:@"ShouldForce"];  // accountsd's own rate limit applies again
+    options = m;
+  }
+  orig(self, _cmd, account, options, ^(NSNumber *result, NSError *err) {
+    if ([result respondsToSelector:@selector(longValue)] && [result longValue] == 0 && !err)
+      __atomic_store_n(&last_ok_s, now, __ATOMIC_RELAXED);
+    if (cb) cb(result, err);
+  });
+}
+
 // --- registration helpers --------------------------------------------------------------------
 
 // Instance-method replacement through OneiOS's ABI check.
@@ -501,6 +940,57 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
     reg(mad, "getActivationStateWithCompletionBlock:", "v", kArgs1Obj, 3,
         reinterpret_cast<IMP>(hook_mad_get_state), &g_orig_mad_get_state, &g_h_mad_get_state,
         @"-[MobileActivationDaemon getActivationStateWithCompletionBlock:]", &firstError);
+
+#define REG(cls, sel, ret, args, name) \
+  reg(cls, sel, ret, args, sizeof(args) / sizeof((args)[0]), reinterpret_cast<IMP>(hook_##name), &g_orig_##name, \
+      &g_h_##name, @"" #name, &firstError)
+    // One device identity on every sign-in request.
+    Class mreq = objc_getClass("NSMutableURLRequest");
+    REG(mreq, "ak_addAnisetteHeaders", "v", kArgs0, add_anisette);
+    REG(mreq, "ak_addAttestationDataHeaders", "v", kArgs0, add_attest);
+    REG(mreq, "ak_addClientInfoHeader", "v", kArgs0, add_client_info);
+    REG(mreq, "ak_addDeviceUDIDHeader", "v", kArgs0, add_udid);
+    REG(mreq, "ak_addProvisioningUDIDHeader", "v", kArgs0, add_prov_udid);
+    Class srl = objc_getClass("AKAppleIDServerResourceLoadDelegate");
+    REG(srl, "signRequest:", "v", kArgs1Obj, srl_sign);
+    REG(srl, "signRequest:withCompletionHandler:", "v", kArgs2Obj, srl_sign_block);
+    REG(srl, "signRequestWithCommonHeaders:", "v", kArgs1Obj, srl_common);
+    Class rui = objc_getClass("RUIHTTPRequest");
+    REG(rui, "loadRequest:", "v", kArgs1Obj, rui_load);
+    REG(rui, "_loadRequestMain:", "v", kArgs1Obj, rui_load_main);
+    Class aks = objc_getClass("AKAbsintheSigner");
+    REG(aks, "signatureForURLRequest:", "@", kArgs1Obj, ak_nac);
+    REG(aks, "signatureForURLRequest:completionHandler:", "v", kArgs2Obj, ak_nac_block);
+    if (!strcmp(getprogname(), "akd")) {
+      REG(objc_getClass("AIASSession"),
+          "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:"
+          "additionalHeaders:",
+          "@", kArgs8Obj, aias);
+      REG(objc_getClass("AKAppleIDPushHelperService"), "_publicAPSToken", "@", kArgs0, aps_token);
+    }
+    if (wants_icloud()) {
+      REG(mreq, "aa_addDeviceIDHeader", "v", kArgs0, aa_devid);
+      REG(objc_getClass("AADeviceProvisioningSession"), "deviceProvisioningInfo", "@", kArgs0, aa_prov_info);
+      Class ctx = objc_getClass("AAURLSessionContext");
+      REG(ctx, "_additionalAbsintheHeadersForData:withFlowID:completion:", "v", kArgs3Obj, aa_nac_headers);
+      REG(ctx, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", "v", kArgs4Obj, aa_retry);
+      REG(objc_getClass("AAAbsintheSigner"), "signatureForData:completion:", "v", kArgs2Obj, aa_nac);
+      REG(objc_getClass("AARequest"), "urlRequest", "@", kArgs0, aa_request);
+      REG(objc_getClass("AALoginDelegatesRequest"), "urlRequest", "@", kArgs0, aa_delegates);
+      REG(objc_getClass("AALoginAccountRequest"), "urlRequest", "@", kArgs0, aa_login);
+      REG(objc_getClass("AAUISignOutFlowControllerDelegate"), "_completedRestoreFromiCloud:", "v", kArgs1Obj,
+          restore_done);
+      REG(objc_getClass("AAUIAccountConversionSignOutFlowControllerDelegate"), "_completedRestoreFromiCloud:", "v",
+          kArgs1Obj, restore_done_conv);
+      Class dls = objc_getClass("AAUIDeviceLocatorService");
+      REG(dls, "isStateKnown", "BOOL", kArgs0, locator_known);
+      REG(dls, "isEnabled", "BOOL", kArgs0, locator_enabled);
+    }
+    Class br = objc_getClass("BRAccountNotificationPlugin");
+    REG(br, "account:willChangeWithType:inStore:oldAccount:", "BOOL", kArgsChange, br_will);
+    REG(br, "account:didChangeWithType:inStore:oldAccount:", "v", kArgsChange, br_did);
+    REG(objc_getClass("ACDAccountStore"), "renewCredentialsForAccount:options:completion:", "v", kArgs3Obj, acd_renew);
+#undef REG
   }
   if (error && firstError) *error = firstError;
   return firstError == nil;
@@ -513,7 +1003,7 @@ void oneios_signin_compat_reset_for_test(void) {
                    &g_h_cdpd_should_auth_repair, &g_h_cdpd_should_silent, &g_h_cdpd_allow_enroll, &g_h_ids_timeout,
                    &g_h_ids_cred, &g_h_ids_user, &g_h_acd_can_remove, &g_h_aa_better_signout,
                    &g_h_aaui_signout_redesign, &g_h_aaui_so_dataclass, &g_h_mad_should_hactivate,
-                   &g_h_mad_get_state};
+                   &g_h_mad_get_state, &g_h_add_anisette, &g_h_add_attest, &g_h_add_client_info, &g_h_add_udid, &g_h_add_prov_udid, &g_h_aa_devid, &g_h_srl_sign, &g_h_srl_sign_block, &g_h_srl_common, &g_h_rui_load, &g_h_rui_load_main, &g_h_aias, &g_h_aps_token, &g_h_ak_nac, &g_h_ak_nac_block, &g_h_aa_nac, &g_h_aa_nac_headers, &g_h_aa_prov_info, &g_h_aa_request, &g_h_aa_delegates, &g_h_aa_login, &g_h_aa_retry, &g_h_restore_done, &g_h_restore_done_conv, &g_h_locator_known, &g_h_locator_enabled, &g_h_acd_renew, &g_h_br_will, &g_h_br_did};
   for (BOOL *f : flags) *f = NO;
 }
 

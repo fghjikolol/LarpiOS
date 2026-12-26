@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -87,6 +88,47 @@ static inline int oneios_appleid_wants_signin_compat_c(const char *progname)
            !strcmp(progname, "appleaccountd") || !strcmp(progname, "cdpd") ||
            !strcmp(progname, "mobileactivationd") || !strcmp(progname, "identityservicesd") ||
            !strcmp(progname, "Preferences");
+}
+
+/*
+ * Processes that make iCloud account requests (setup.icloud.com): they need the X-MMe-Nas-Qualify
+ * signature and the same device identity as the Anisette data. The same five as in iauth.
+ */
+static inline int oneios_appleid_wants_icloud_login_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "Preferences") || !strcmp(progname, "appleaccountd") ||
+           !strcmp(progname, "accountsd") || !strcmp(progname, "ind") || !strcmp(progname, "familycircled");
+}
+
+/* Hosts of the Apple Account sign-in (GrandSlam). */
+static inline int oneios_host_is_gsa_c(const char *host)
+{
+    return host && (!strcasecmp(host, "gsa.apple.com") || !strcasecmp(host, "gsas.apple.com") ||
+                    !strcasecmp(host, "idmsa.apple.com"));
+}
+
+/* icloud.com, icloud.com.cn and their subdomains, and nothing that only ends in the same letters. */
+static inline int oneios_host_is_icloud_c(const char *host)
+{
+    static const char *const kRoots[] = {"icloud.com", "icloud.com.cn"};
+    size_t n = host ? strlen(host) : 0u;
+    for (size_t i = 0; i < sizeof(kRoots) / sizeof(kRoots[0]); i++) {
+        size_t r = strlen(kRoots[i]);
+        if (n >= r && !strcasecmp(host + (n - r), kRoots[i]) && (n == r || host[n - r - 1u] == '.'))
+            return 1;
+    }
+    return 0;
+}
+
+/* The requests that trade the Apple Account token for iCloud tokens. */
+static inline int oneios_is_icloud_token_exchange_c(const char *host, const char *path)
+{
+    if (!host || !path || (strcasecmp(host, "setup.icloud.com") && strcasecmp(host, "setup.icloud.com.cn")))
+        return 0;
+    return !strncmp(path, "/setup/iosbuddy/loginDelegates", 30) || !strncmp(path, "/setup/signin/v2/login", 22) ||
+           !strncmp(path, "/setup/account/loginOrCreateAccount", 35);
 }
 
 /*
