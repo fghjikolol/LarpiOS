@@ -32,6 +32,15 @@ BOOL oneios_signin_replace_method(Class target, const char *selectorName, const 
 BOOL oneios_signin_anisette_available(void);
 /* The current Type-1 GrandSlam Anisette headers from the provider, or nil. */
 NSDictionary *oneios_signin_anisette_headers(void);
+/* An AKAnisetteData from Anisette headers, or nil. */
+id oneios_signin_build_anisette(NSDictionary *hdrs);
+/* Register the device with Apple again (at most every 15 s) and return the new headers, or nil. */
+NSDictionary *oneios_signin_reprovision(void);
+/* The device identity that the Anisette data belongs to, as {client, device, user}, or nil. */
+NSDictionary *oneios_signin_gsa_identity(void);
+/* sapd's Absinthe/NAC signature of an iCloud request body (X-MMe-Nas-Qualify), or nil. Takes up to 25 s,
+ * so call it off the main thread; on the main thread it tries once, briefly. */
+NSData *oneios_signin_nac_signature(NSData *body);
 /* Build an AKBAAAttestationData (with setClientOrHostExcludesBAA:YES) from Anisette headers, or nil. */
 id oneios_signin_build_baa(NSDictionary *hdrs);
 
