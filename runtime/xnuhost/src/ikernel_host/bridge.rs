@@ -73,6 +73,8 @@ pub struct Paths {
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
     pub s25_ultra: bool,
+    /// Background work is paced by the SoC although the phone's row sets the SoC rule (the base S25).
+    pub pace_background: bool,
     /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
     pub takeover: bool,
     /// Optional return callback for the mandatory 55 °C battery safeguard (standalone GSI falls back to SIGTERM).
@@ -153,6 +155,7 @@ impl Default for Paths {
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
             s25_ultra: false,
+            pace_background: false,
             takeover: false,
             on_return: None,
             touch_wake: WakePolicy::Disabled,
@@ -535,6 +538,7 @@ impl Bridge {
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
+            pace_background: self.paths.pace_background,
             takeover: self.paths.takeover,
             battery_safeguard: true,
             on_return: self.paths.on_return.as_ref().map(|h| h.0.clone()),

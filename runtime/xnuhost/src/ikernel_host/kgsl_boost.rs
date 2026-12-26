@@ -16,7 +16,7 @@
 //!   xnuhost keeps the capability and mirrors each descendant thread's tier from its nice (ikernel sets nice -8 for
 //!   backboardd/SpringBoard and its display threads, -4 for apps, within `RLIMIT_NICE`): `uclamp.min` 768 / 512 while
 //!   active, original minima on demotion, critical heat, idle, display off and stop. SCHED_OTHER only, KEEP_POLICY.
-//!   `IKERNEL_UI_UCLAMP=0` in xnuhost's environment turns it off.
+//!   `IKERNEL_UI_UCLAMP=0` in xnuhost's environment turns it off; `=<ui>,<app>` gives other minima than 768 and 512.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -272,7 +272,9 @@ impl FloorProfile {
 /// Uses peak `idx 0` (e.g. ~1000 MHz on S24 Ultra's Adreno 750) while cool/nominal (`ThermalTier::Full`), always
 /// respecting KGSL's kernel `thermal_pwrlevel` ceiling and stepping down smoothly at `Warm`/`Hot`/`Critical`
 /// temperatures and restoring One UI's original floor on idle, display-off, and exit.
-fn pick_interactive_level(freqs_hz: &[u64]) -> Option<InteractiveLevel> {
+/// `floor_pct` (100 on every phone but the base S25) lowers that to the slowest clock at or above this share of the top.
+/// It is a floor: KGSL's governor still goes to the top when a frame needs it.
+fn pick_interactive_level(freqs_hz: &[u64], floor_pct: u64) -> Option<InteractiveLevel> {
     let &top_hz = freqs_hz.first()?;
     if top_hz == 0 {
         return None;
@@ -284,7 +286,24 @@ fn pick_interactive_level(freqs_hz: &[u64]) -> Option<InteractiveLevel> {
     if top_hz <= bottom_hz {
         return None;
     }
-    Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: top_hz })
+    let want = top_hz / 100 * floor_pct.min(100);
+    let idx = freqs_hz.iter().take_while(|&&hz| hz >= want).count().saturating_sub(1);
+    Some(InteractiveLevel { pwrlevel_idx: idx, freq_hz: freqs_hz[idx] })
+}
+
+/// `ONEIOS_GPU_FLOOR_PCT` (40..=100): the burst floor as a share of the GPU's top clock; anything else is 100.
+fn parse_floor_pct(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|p| (40..=100).contains(p)).unwrap_or(100)
+}
+
+/// `IKERNEL_UI_UCLAMP`: `0` off (None), `<ui>,<app>` the two `uclamp.min` targets, anything else the defaults.
+fn parse_ui_uclamp(value: Option<&str>) -> Option<(u32, u32)> {
+    let value = value.unwrap_or("").trim();
+    if value == "0" {
+        return None;
+    }
+    let pair = value.split_once(',').and_then(|(ui, app)| Some((ui.trim().parse().ok()?, app.trim().parse().ok()?)));
+    Some(pair.filter(|&(ui, app)| ui <= 1024 && 0 < app && app <= ui).unwrap_or((UI_UCLAMP, APP_UCLAMP)))
 }
 
 /// Favors `xh-ik-kgsl` under normal CFS (`SCHED_OTHER`, `uclamp.min = 512`, 1 ns timer slack, never realtime) so
@@ -1207,7 +1226,8 @@ impl Drop for KgslBoost {
 fn probe_kgsl() -> Option<(FloorProfile, InteractiveLevel, bool)> {
     let freqs_raw = xh_core::fs::read_bytes(FREQS_PATH, 4096).ok()?;
     let freqs = parse_frequencies(&String::from_utf8_lossy(&freqs_raw));
-    let floor = pick_interactive_level(&freqs)?;
+    let floor_pct = parse_floor_pct(std::env::var("ONEIOS_GPU_FLOOR_PCT").ok().as_deref());
+    let floor = pick_interactive_level(&freqs, floor_pct)?;
     let raw = xh_core::fs::read_bytes(MIN_PWRLEVEL_PATH, 31).ok()?;
     let orig_idx = String::from_utf8_lossy(&raw).trim().parse::<usize>().ok()?;
     if orig_idx <= floor.pwrlevel_idx {
@@ -1641,33 +1661,27 @@ impl UiBoostLevel {
         }
     }
 
+    /// The `uclamp.min` of this level for a thread whose full one is `base`.
     fn scale(self, base: u32) -> u32 {
+        let ui = base >= UI_UCLAMP;
         match self {
             Self::Off => 0,
             Self::Full => base,
             Self::Warm => {
-                if base >= UI_UCLAMP {
+                if ui {
                     640
                 } else {
                     448
                 }
             }
             Self::Hot => {
-                if base >= UI_UCLAMP {
+                if ui {
                     512
                 } else {
                     320
                 }
             }
         }
-    }
-
-    fn ui_cap(self) -> u32 {
-        self.scale(UI_UCLAMP)
-    }
-
-    fn app_cap(self) -> u32 {
-        self.scale(APP_UCLAMP)
     }
 }
 
@@ -1695,6 +1709,8 @@ struct UiScan {
 /// `CAP_SYS_NICE`; the ikernel tree does not, so its own request fails), and lose it at idle, display off and stop.
 pub struct UiClamp {
     ops: Box<dyn SchedOps>,
+    /// The most a UI and an app thread get (768 and 512; the base S25's row lowers both).
+    most: (u32, u32),
     last_scan_ns: AtomicU64,
     st: Mutex<UiState>,
 }
@@ -1702,17 +1718,28 @@ pub struct UiClamp {
 impl UiClamp {
     /// None with `IKERNEL_UI_UCLAMP=0`.
     fn start() -> Option<UiClamp> {
-        if std::env::var_os("IKERNEL_UI_UCLAMP").is_some_and(|v| v == "0") {
+        let Some(most) = parse_ui_uclamp(std::env::var("IKERNEL_UI_UCLAMP").ok().as_deref()) else {
             logi!("ikernel: ui uclamp: off (IKERNEL_UI_UCLAMP=0)");
             return None;
-        }
+        };
         // SAFETY: getpid has no preconditions.
         let root = unsafe { libc::getpid() };
-        Some(Self::with_ops(Box::new(KernelSched { root, cache: Mutex::default() })))
+        let ops = Box::new(KernelSched { root, cache: Mutex::default() });
+        Some(UiClamp { most, ..Self::with_ops(ops) })
     }
 
     fn with_ops(ops: Box<dyn SchedOps>) -> UiClamp {
-        UiClamp { ops, last_scan_ns: AtomicU64::new(0), st: Mutex::new(UiState::default()) }
+        UiClamp {
+            ops,
+            most: (UI_UCLAMP, APP_UCLAMP),
+            last_scan_ns: AtomicU64::new(0),
+            st: Mutex::new(UiState::default()),
+        }
+    }
+
+    /// The `uclamp.min` at `level` for a thread of tier `base` ([`UI_UCLAMP`] or [`APP_UCLAMP`]).
+    fn target(&self, level: UiBoostLevel, base: u32) -> u32 {
+        level.scale(base).min(if base >= UI_UCLAMP { self.most.0 } else { self.most.1 })
     }
 
     /// While on, a refresh is due every five seconds (cheap check from the event paths).
@@ -1759,8 +1786,8 @@ impl UiClamp {
         let report = first && (st.last_log_ns == 0 || now_ns.saturating_sub(st.last_log_ns) >= UI_LOG_NS);
         let mut first_display_us = None;
         let mut scan = UiScan::default();
-        let ui_target = level.ui_cap();
-        let app_target = level.app_cap();
+        let ui_target = self.target(level, UI_UCLAMP);
+        let app_target = self.target(level, APP_UCLAMP);
         let result = self.ops.visit_threads(now_ns, &mut |t| {
             if t.policy != SCHED_OTHER {
                 return ControlFlow::Continue(());
@@ -1773,7 +1800,7 @@ impl UiClamp {
             // QoS may decrease within a single long interaction. Reconcile both directions on the same
             // event-driven refresh rather than leaving a demoted thread boosted until display-off.
             // Never request uclamp.min > uclamp.max (Linux returns EINVAL when boot pace or bg backoff caps uclamp.max).
-            let hint = ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm).map(|b| level.scale(b));
+            let hint = ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm).map(|b| self.target(level, b));
             let want = original.max(hint.unwrap_or(0)).min(t.util_max);
             if t.util_min == want {
                 return ControlFlow::Continue(());
@@ -2213,21 +2240,55 @@ mod tests {
             231_000_000,
         ];
         assert_eq!(
-            pick_interactive_level(&s24_freqs),
+            pick_interactive_level(&s24_freqs, 100),
             Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 1_000_000_000 })
         );
 
         let mid_gpu = [700_000_000, 630_000_000, 520_000_000, 200_000_000];
-        assert_eq!(pick_interactive_level(&mid_gpu), Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 700_000_000 }));
+        assert_eq!(
+            pick_interactive_level(&mid_gpu, 100),
+            Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 700_000_000 })
+        );
 
         // Single-entry table picks idx 0; empty, zero, or non-descending returns None.
         assert_eq!(
-            pick_interactive_level(&[900_000_000]),
+            pick_interactive_level(&[900_000_000], 100),
             Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 900_000_000 })
         );
-        assert_eq!(pick_interactive_level(&[]), None);
-        assert_eq!(pick_interactive_level(&[0, 0]), None);
-        assert_eq!(pick_interactive_level(&[231_000_000, 903_000_000]), None);
+        assert_eq!(pick_interactive_level(&[], 100), None);
+        assert_eq!(pick_interactive_level(&[0, 0], 100), None);
+        assert_eq!(pick_interactive_level(&[231_000_000, 903_000_000], 100), None);
+    }
+
+    #[test]
+    fn a_phone_can_ask_for_a_lower_gpu_floor_and_smaller_cpu_minima() {
+        // An Adreno 830's shape: 15 steps, 1200 to 160 MHz.
+        let s25: Vec<u64> = [1200, 1100, 1050, 967, 900, 832, 734, 660, 607, 525, 443, 389, 342, 222, 160]
+            .map(|m| m * 1_000_000)
+            .to_vec();
+        let pick = |pct| pick_interactive_level(&s25, pct).unwrap();
+        assert_eq!((pick(100).pwrlevel_idx, pick(100).freq_hz), (0, 1_200_000_000));
+        assert_eq!((pick(75).pwrlevel_idx, pick(75).freq_hz), (4, 900_000_000));
+        // Never under the share asked for, and the warm and hot steps never above the floor.
+        assert_eq!(pick(80).freq_hz, 967_000_000);
+        let floors = FloorProfile::from_freqs(&s25, 14, pick(75).pwrlevel_idx);
+        assert!(floors.boost_idx <= floors.warm_idx && floors.warm_idx <= floors.hot_idx && floors.hot_idx < 14);
+
+        assert_eq!(
+            [Some("75"), Some(" 40 "), Some("39"), Some("101"), Some("x"), None].map(parse_floor_pct),
+            [75, 40, 100, 100, 100, 100]
+        );
+        assert_eq!(parse_ui_uclamp(Some("0")), None);
+        assert_eq!(parse_ui_uclamp(Some("600,400")), Some((600, 400)));
+        for bad in [None, Some(""), Some("1"), Some("400,600"), Some("600,0"), Some("2000,400"), Some("a,b")] {
+            assert_eq!(parse_ui_uclamp(bad), Some((768, 512)), "{bad:?}");
+        }
+        let ui = UiClamp { most: (600, 400), ..mock_ui(vec![], None).0 };
+        use UiBoostLevel::{Full, Hot, Off, Warm};
+        assert_eq!(
+            [Full, Warm, Hot, Off].map(|l| (ui.target(l, UI_UCLAMP), ui.target(l, APP_UCLAMP))),
+            [(600, 400), (600, 400), (512, 320), (0, 0)]
+        );
     }
 
     #[test]
