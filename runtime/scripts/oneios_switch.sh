@@ -1437,8 +1437,10 @@ takeover_checks() {
 # readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
 # The earlier decision not to use case temperature for the takeover CPU cap was based on hosted-session temperatures;
 # the explicit case cap here is reversible and independent from the cell cap.
-# The measured base S25 uses its own opt-in lrp policy (45/47 C, 80/60 %); other phones keep the existing policy.
-# Only scaling_max_freq of the policies clocks_save saved (and the S26 GPU max-clock nodes) is written, never above
+# The base S25 (SM-S931B with lrp) has its own steps, on unless s25-case-cpu-cap=0: 42/44/46 C at 85/70/55 % of the CPU
+# policies and of the GPU's top clock (docs/s25.md: One UI holds this phone under 45 C, at half its peak speed
+# at worst; the services that did so are stopped in a takeover). Other phones keep the steps above and their GPU.
+# Only scaling_max_freq of the policies clocks_save saved (and the S25's and S26's GPU max-clock nodes) is written, never above
 # the top clocks_tops wrote, never under cpuinfo_min_freq; never scaling_min_freq, a thermal node or /sys/power.
 CAP_EVERY=2
 CAP_CELL_LIMIT=550
@@ -1453,14 +1455,25 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
 }
 cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
     cl_b=$(($1 + $2))
-    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
+    if [ "$CASE_POLICY" = s25-lrp ]; then
+        if [ "$cl_b" -ge 460 ]; then LV=3
+        elif [ "$cl_b" -ge 440 ]; then LV=2
+        elif [ "$cl_b" -ge 420 ]; then LV=1
+        else LV=0; fi
+        return 0
+    fi
+    if [ "$cl_b" -ge 500 ]; then LV=3
     elif [ $cl_b -ge 470 ]; then LV=2
     elif [ $cl_b -ge 450 ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { # choose the stricter percentage, battery wins ties
     case "$BATTERY_LEVEL" in 0) BPCT=100 ;; 1) BPCT=80 ;; *) BPCT=60 ;; esac
-    case "$CASE_LEVEL:$CASE_POLICY" in 0:*) CPCT=100 ;; 1:*) CPCT=80 ;; 2:s25-lrp) CPCT=60 ;; 2:*) CPCT=65 ;; *) CPCT=50 ;; esac
+    case "$CASE_LEVEL:$CASE_POLICY" in
+        0:*) CPCT=100 ;;
+        1:s25-lrp) CPCT=85 ;; 2:s25-lrp) CPCT=70 ;; *:s25-lrp) CPCT=55 ;;
+        1:*) CPCT=80 ;; 2:*) CPCT=65 ;; *) CPCT=50 ;;
+    esac
     PCT=$BPCT LEVEL=$BATTERY_LEVEL CAP_SOURCE=battery
     if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
     if [ "${SOC_ON:-0}" = 1 ] && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
@@ -1469,6 +1482,11 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     if [ "${BOOT_PACE_ON:-0}" = 1 ] && [ "${BOOT_PCT:-100}" -lt "$PCT" ]; then
         PCT=$BOOT_PCT CAP_SOURCE=boot
     fi
+}
+
+s25_gpu_pct() { # the GPU's share of its top on the base S25: the stricter of the case's and the cell's
+    case "$CASE_LEVEL" in 0) GPCT=100 ;; 1) GPCT=85 ;; 2) GPCT=70 ;; *) GPCT=55 ;; esac
+    case "$BATTERY_LEVEL" in 0) ;; 1) [ "$GPCT" -le 70 ] || GPCT=70 ;; *) GPCT=55 ;; esac
 }
 
 # B1: real junction sensors, not cpu-hw-trip-* threshold zones.
@@ -1548,7 +1566,8 @@ gpu_freq_pick() { # <node> <want>: the highest available clock <= want, else the
     } } END { if (pick) print pick; else if (lo) print lo }' "$f" 2>/dev/null
 }
 
-soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
+gpu_cap_write() { # <percent> <name in the log>: cap the GPU clock nodes to that share of their saved top
+    g_pct=$1 g_name=$2
     # Both vendor and KGSL limits must be saved for return. Never write an unsaved node.
     out="" gpu_ok=1
     for node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
@@ -1556,7 +1575,7 @@ soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
         case "$top" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:unsaved"; continue ;; esac
         # Android's /system/bin/sh (mksh) arithmetic is 32-bit: multiplying a Hz clock by 100 overflows
         # (1.3 GHz * 100 wraps to 11.5 MHz), and gpu_freq_pick then falls back to the lowest OPP (160 MHz).
-        want=$(gpu_freq_pick "$node" "$((top / 100 * SOC_PCT))")
+        want=$(gpu_freq_pick "$node" "$((top / 100 * g_pct))")
         case "$want" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:no-opp"; continue ;; esac
         if [ "$want" -le 0 ] || [ "$want" -gt "$top" ]; then
             gpu_ok=0; out="$out $node:invalid-opp"; continue
@@ -1574,7 +1593,7 @@ soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
             gpu_ok=0; out="$out $node:not-written"
         fi
     done
-    csay "S26_SOC_GPU: $SOC_PCT% of top:$out"
+    csay "$g_name: $g_pct% of top:$out"
     [ "$gpu_ok" = 1 ]
 }
 
@@ -1749,7 +1768,8 @@ case "$MODE" in
         if [ "$(getprop ro.product.model)" = SM-S931B ]; then
             CASE_POLICY=off
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
-                1:pa1q:SM8750:lrp|yes:pa1q:SM8750:lrp|true:pa1q:SM8750:lrp) CASE_POLICY=s25-lrp ;;
+                0:*|no:*|false:*|off:*) ;;
+                *:pa1q:SM8750:lrp) CASE_POLICY=s25-lrp ;;
             esac
         fi
         CELL_F="$T/sys/class/power_supply/battery/temp"
@@ -1868,7 +1888,7 @@ case "$MODE" in
             fi
             # Retry on subsequent monitor ticks even when the temperature stays in the same band.
             if [ "$GPU_APPLIED" != "$SOC_PCT" ]; then
-                if soc_gpu_write; then
+                if gpu_cap_write "$SOC_PCT" S26_SOC_GPU; then
                     GPU_APPLIED=$SOC_PCT GPU_FAILURES=0
                 else
                     GPU_APPLIED=unknown
@@ -1890,6 +1910,19 @@ case "$MODE" in
                 csay "S26_SOC_READY: $SOC_COUNT sensors, $SOC_MAX mC"
             fi
             return 0
+        }
+        # The base S25's GPU follows the same two readings. A phone that refuses the node keeps its CPU cap: said once.
+        S25_GPU=100 S25_GPU_BAD=0
+        s25_gpu_step() {
+            [ "$CASE_POLICY" = s25-lrp ] && [ "$S25_GPU_BAD" -lt 3 ] || return 0
+            s25_gpu_pct
+            [ "$GPCT" != "$S25_GPU" ] || return 0
+            if gpu_cap_write "$GPCT" "S25 GPU"; then
+                S25_GPU=$GPCT S25_GPU_BAD=0
+            else
+                S25_GPU_BAD=$((S25_GPU_BAD + 1))
+                [ "$S25_GPU_BAD" -lt 3 ] || csay "S25 GPU: not capped after three tries; the CPU cap goes on alone"
+            fi
         }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
@@ -1982,6 +2015,7 @@ case "$MODE" in
                 [ "$BOOT_PACE_ON" != "$OLD_BOOT_PACE" ]; then
                 cap_write || exit 0
             fi
+            s25_gpu_step
             if [ "$BATTERY_LEVEL" = 3 ] && [ $asked = 0 ]; then
                 asked=1
                 [ -e "$SESSION/return.request" ] ||

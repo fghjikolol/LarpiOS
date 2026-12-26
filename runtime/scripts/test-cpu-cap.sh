@@ -163,28 +163,68 @@ GETPROP
     mkdir -p "$stage/config"
 }
 
+s25_gpu() { # the two GPU clock nodes and their tables, saved with their tops as clocks_save does
+    k="$FIXTURE/sys/class/kgsl/kgsl-3d0" g="$FIXTURE/sys/kernel/gpu"
+    mkdir -p "$k" "$g"
+    echo '1200000000 1100000000 1050000000 967000000 900000000 832000000 734000000 660000000 607000000 525000000 443000000 389000000 342000000 222000000 160000000' | tee "$k/gpu_available_frequencies" > "$g/gpu_freq_table"
+    echo 1200000000 | tee "$k/max_gpuclk" > "$g/gpu_max_clock"
+    printf '/sys/kernel/gpu/gpu_max_clock 1200000000 1200000000\n/sys/class/kgsl/kgsl-3d0/max_gpuclk 1200000000 1200000000\n' >> "$stage/control/base/clocks"
+}
+
+new_fixture 350 300
+s25_fixture
+s25_gpu
+printf '420 300\n440 300\n460 300\n510 300\n' > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=s25-lrp'
+contains 'level 1 (85 % of each policy'
+contains 'level 2 (70 % of each policy'
+contains 'level 3 (55 % of each policy'
+contains 'S25 GPU: 85% of top: /sys/kernel/gpu/gpu_max_clock=967000000 /sys/class/kgsl/kgsl-3d0/max_gpuclk=967000000'
+contains 'S25 GPU: 70% of top: /sys/kernel/gpu/gpu_max_clock=832000000'
+contains 'S25 GPU: 55% of top: /sys/kernel/gpu/gpu_max_clock=660000000'
+equals_file "$stage/control/cpu-cap.level" 3
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1650000
+[ ! -e "$stage/session/return.request" ] || fail 'S25 case heat alone requested return'
+cleanup
+echo 'thermal-cap test: pass (S25 case steps cap CPU and GPU by default and never ask for return)'
+
+# Three readings 2 C below a step give it back, down to the whole clocks.
+new_fixture 440 300
+s25_fixture
+s25_gpu
+printf '419 300\n419 300\n419 300\n399 300\n399 300\n399 300\n399 300\n' > "$FIXTURE/thermal-next"
+run_cap
+equals_file "$stage/control/cpu-cap.level" 0
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+cleanup
+echo 'thermal-cap test: pass (S25 cools back to the whole CPU and GPU)'
+
+# No saved GPU node: the CPU cap works on its own, and says so once.
+new_fixture 440 300
+s25_fixture
+printf '440 300\n440 300\n440 300\n440 300\n440 300\n' > "$FIXTURE/thermal-next"
+run_cap
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 2100000
+[ "$(printf '%s\n' "$OUTPUT" | grep -c 'the CPU cap goes on alone')" = 1 ] || fail 'the missing GPU node was not said once'
+[ ! -e "$stage/session/return.request" ] || fail 'a missing GPU node requested return'
+cleanup
+echo 'thermal-cap test: pass (S25 without a GPU node keeps its CPU cap)'
+
 new_fixture 510 300
 s25_fixture
-: > "$FIXTURE/thermal-next"
+s25_gpu
+printf 's25-case-cpu-cap=0\n' > "$stage/config/xnuhost.conf"
+printf '510 300\n' > "$FIXTURE/thermal-next"
 run_cap
 contains 'policy=off'
 equals_file "$stage/control/cpu-cap.level" 0
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
 cleanup
-echo 'thermal-cap test: pass (S25 case cap off by default)'
-
-new_fixture 450 300
-s25_fixture
-printf 's25-case-cpu-cap=1\n' > "$stage/config/xnuhost.conf"
-printf '470 300\n510 300\n' > "$FIXTURE/thermal-next"
-run_cap
-contains 'policy=s25-lrp'
-contains 'level 1 (80 % of each policy'
-contains 'level 2 (60 % of each policy'
-equals_file "$stage/control/cpu-cap.level" 2
-[ ! -e "$stage/session/return.request" ] || fail 'S25 case heat alone requested return'
-cleanup
-echo 'thermal-cap test: pass (S25 opt-in selects the 80/60% cap)'
+echo 'thermal-cap test: pass (S25 opt-out leaves the clocks alone)'
 
 new_fixture 510 550
 s25_fixture
@@ -208,7 +248,7 @@ run_cap
 contains 'policy=off'
 equals_file "$stage/control/cpu-cap.level" 0
 cleanup
-echo 'thermal-cap test: pass (S25 opt-in does not act on an unverified fallback sensor)'
+echo 'thermal-cap test: pass (S25 case steps do not act on an unverified fallback sensor)'
 
 # The real switch can only pick DRM when a matching runtime opts in and a card
 # exists. A user config or a hosted session must never be switched out from
