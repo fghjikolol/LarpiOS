@@ -305,6 +305,8 @@ heat() {
     done
     say "One UI's limits when iOS started: $(awk '/scaling_max_freq/ { printf "%d MHz ", $2 / 1000 }' "$D/control/base/clocks" 2>/dev/null)"
     say "GPU: now $(mhz "$(node $gpu/gpuclk)" 1000000), limit $(mhz "$(node $gpu/max_gpuclk)" 1000000), busy $(node $gpu/gpu_busy_percentage)"
+    held=$(node $gpu/thermal_pwrlevel)
+    say "GPU step Android holds it at: ${held:-?} (0 none; 14 is the slowest, 160 MHz)"
 }
 
 # iOS's own log of the last session, only the parts about AirDrop and the always-on display.
