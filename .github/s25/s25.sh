@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Run on the phone as root, with iOS stopped:  sh s25.sh VERB [ARCHIVE]
-#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | iauth-off | ios-log
+#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | signin-kit | iauth-off | ios-log
 # It changes only native-cellular, cell-slot and ikernel-jailbreak in xnuhost.conf, /var/jb of iOS, and what OneiOS's own
 # "repair iKernel" changes. A failed change puts xnuhost.conf back.
 D=${ONEIOS_STAGE:-/data/local/tmp/oneios}
@@ -148,7 +148,6 @@ signin_check() {
     fix() { say "FIX  $*"; bad=1; }
     kit=$D/sapd-kit
     img=$D/image/kernel.kc.gpuaddon
-    menu="OneOS > FairPlay, Apple ID and SAPD > Fetch and place"
     case "$(version)" in
         0.1.120.1-s25.*) say "ok   runtime $(version)" ;;
         *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.3." ;;
@@ -164,9 +163,9 @@ signin_check() {
         [ -s "$kit/sapd-home/fp-engines/AOSKit_x86_64" ] && signer=1
     fi
     if [ -z "$where" ]; then
-        fix "the sign-in kit is missing. $menu."
+        fix "the sign-in kit is missing. Stop iOS and run s25-signin-kit.bat."
     elif [ "$signer" = 0 ]; then
-        fix "the sign-in kit ($where) is too old for iCloud. $menu."
+        fix "the sign-in kit ($where) is too old for iCloud. Stop iOS and run s25-signin-kit.bat."
     else
         say "ok   sign-in kit ($where) with the iCloud signer"
     fi
@@ -184,6 +183,45 @@ signin_check() {
         say "ok   iauth is not installed"
     fi
     [ "$bad" = 0 ] && say "DONE. Nothing to fix." || say "DONE. See the FIX lines."
+}
+
+# Downloads OneiOS's sign-in kit with the runtime's own tool, as OneOS does, and puts it in place of the old one. The
+# old kit stays until every file of the new one is checked. The download is from OneiOS's release and from Apple.
+KIT_RELEASE=sapd-kit-0.1.120
+signin_kit() {
+    [ "$(id -u)" = 0 ] || die "this needs root: KernelSU > Superuser > Shell > allow"
+    [ -d "$D/runtime" ] && [ -x "$TOOL" ] || die "no OneiOS runtime on this phone. Install it in OneOS first."
+    running && die "iOS is running. Return to One UI first."
+    [ ! -L "$D/sapd-kit" ] || die "sapd-kit is a link. Not touching it."
+    x=$D/s25-kit-work
+    rm -rf "$x"
+    mkdir "$x" && chmod 0700 "$x" && mkdir "$x/tmp" || die "cannot write to $D"
+    trap 'rm -rf "$x"' EXIT
+    say "Downloading the sign-in kit (about 60 MB). This can take a few minutes..."
+    TMPDIR=$x/tmp "$TOOL" sapd kit-fetch --release "$KIT_RELEASE" --out "$x/new" < /dev/null > "$x/out" 2> "$x/err"
+    code=$?
+    why=$(sed -n 's/^@@KIT error: //p' "$x/out" | tail -n 1)
+    [ -n "$why" ] || why=$(grep -v '^ *$' "$x/err" | tail -n 1)
+    [ "$code" = 0 ] && grep -q '^@@KIT placed: ' "$x/out" || die "the download failed: ${why:-no reason given (exit $code)}. The old kit is unchanged."
+    say "Checking..."
+    files=0
+    while read -r path sum _; do
+        [ "$(sha256sum "$x/new/$path" 2>/dev/null | cut -d' ' -f1)" = "$sum" ] || die "$path did not arrive whole. The old kit is unchanged."
+        files=$((files + 1))
+    done <<EOF
+$(sed -n 's/^@@KIT file: //p' "$x/out")
+EOF
+    for f in sapd-ios oneios-anisetted lib/libhakios-mescal.dylib sapd-home/fp-engines/AOSKit_x86_64; do
+        [ -s "$x/new/$f" ] || die "the new kit has no $f. The old kit is unchanged."
+    done
+    chown -R 0:0 "$x/new" && chmod 0700 "$x/new" || die "cannot set the owner of the new kit. The old kit is unchanged."
+    [ ! -e "$D/sapd-kit" ] || mv "$D/sapd-kit" "$x/old" || die "the old kit cannot be moved. It is unchanged."
+    if ! mv "$x/new" "$D/sapd-kit"; then
+        [ ! -e "$x/old" ] || mv "$x/old" "$D/sapd-kit"
+        die "the new kit cannot be put in place. The old kit is back."
+    fi
+    sync
+    say "DONE. The new sign-in kit is in place ($files files)."
 }
 
 # Takes iauth (dev.idroid.ext.appleauth) out of the stopped iOS without Sileo or dpkg. Its files are moved to
@@ -266,9 +304,10 @@ case "${1:-}" in
     ios-log) ios_log ;;
     signin-check) signin_check ;;
     iauth-off) iauth_off ;;
+    signin-kit) signin_kit ;;
     cellular-on) ready; cellular_on "${2:-}"; say "DONE. Start iOS, wait a minute, then turn Wi-Fi off in iOS and open a page." ;;
     cellular-off) ready; change native-cellular 0; say "DONE. Mobile data in iOS is off again." ;;
     jailbreak-on) ready; jailbreak_on "${2:-}" ;;
     jailbreak-off) ready; change ikernel-jailbreak 0; say "DONE. Sileo and its packages stay on the phone but no longer load." ;;
-    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, iauth-off, ios-log" ;;
+    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, signin-kit, iauth-off, ios-log" ;;
 esac
