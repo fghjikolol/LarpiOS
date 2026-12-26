@@ -115,6 +115,9 @@ const MIN_INTERVAL_CLAMP_MS: i32 = 100;
 const MAX_INTERVAL_CLAMP_MS: i32 = 60_000;
 const DEFAULT_TIME_UNCERTAINTY_MS: i32 = 1000;
 const FRESH_FIX_REPLAY_MAX_AGE_MS: i64 = 5_000;
+/// One UI's last known place, saved by oneios_switch.sh (`last_location_save`).
+const LAST_LOCATION: &str = "/data/local/tmp/oneios/control/base/last-location";
+const LAST_LOCATION_MAX_AGE_MS: i64 = 12 * 3_600_000;
 const CLIENT_TX_QUEUE_MAX: usize = 256;
 const RX_EVENT_QUEUE_MAX: usize = 256;
 const MAX_CLIENTS: usize = 8;
@@ -1007,12 +1010,34 @@ pub struct GnssConfig {
     pub socket_path: String,
     /// Requested GNSS fix update interval in milliseconds (default 1000 ms = 1 Hz).
     pub min_interval_ms: i32,
+    /// A place to start from, until the satellites give one. "": none.
+    pub last_location: String,
 }
 
 impl GnssConfig {
     pub fn new(socket_path: String) -> Self {
-        Self { socket_path, min_interval_ms: DEFAULT_MIN_INTERVAL_MS }
+        Self { socket_path, min_interval_ms: DEFAULT_MIN_INTERVAL_MS, last_location: String::new() }
     }
+}
+
+/// The saved place as a fix of now, as wide as the phone can have moved since: `latitude longitude metres boottime-ms`.
+fn last_location_fix(text: &str, utc_ms: i64, boot_ms: i64) -> Option<GnssFix> {
+    let mut words = text.split_ascii_whitespace();
+    let mut next = || words.next()?.parse::<f64>().ok().filter(|v| v.is_finite());
+    let (latitude_deg, longitude_deg, accuracy, taken_ms) = (next()?, next()?, next()?, next()?);
+    let age_ms = boot_ms.checked_sub(taken_ms as i64)?;
+    if !(0..=LAST_LOCATION_MAX_AGE_MS).contains(&age_ms) {
+        return None;
+    }
+    let fix = GnssFix {
+        flags: HAS_LAT_LONG | HAS_HORIZONTAL_ACCURACY,
+        latitude_deg,
+        longitude_deg,
+        h_accuracy_m: (accuracy.max(500.0) + age_ms as f64 / 60_000.0 * 10.0).min(8_000.0),
+        timestamp_ms: utc_ms,
+        ..GnssFix::default()
+    };
+    fix.has_valid_position().then_some(fix)
 }
 
 struct ClientConn {
@@ -1098,7 +1123,8 @@ impl GnssServer {
             }
         };
         logi!("ikernel: gnss: probed {} v{}", GNSS_INSTANCE, ver);
-        Self::start_with(GnssConfig::new(socket_path), Arc::new(AidlGnssBackend::new(None)))
+        let cfg = GnssConfig { last_location: LAST_LOCATION.into(), ..GnssConfig::new(socket_path) };
+        Self::start_with(cfg, Arc::new(AidlGnssBackend::new(None)))
     }
 
     /// Starts listening with an explicit [`GnssBackend`] (used by [`Self::start`] and host unit tests).
@@ -1188,6 +1214,8 @@ fn serve_loop(
     let mut sv_summary = SvSummary::default();
     let mut last_fix: Option<(GnssFix, i64)> = None;
     let mut fixes_emitted: u64 = 0;
+    // Only until the first real fix: after it, a later start waits for the satellites as before.
+    let mut start_from = std::fs::read_to_string(&cfg.last_location).ok();
     let mut current_interval_ms = cfg.min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
     let mut read_buf = [0u8; 1024];
 
@@ -1317,6 +1345,19 @@ fn serve_loop(
                     }
                 }
                 let mut conn = ClientConn::new(peer);
+                let (utc_ms, boot_ms) = host_gnss_time_ms();
+                if let Some(fix) = start_from.as_deref().and_then(|t| last_location_fix(t, utc_ms, boot_ms)) {
+                    logi!(
+                        "ikernel: gnss: One UI's last known place until the first fix (h_acc={:.0}m)",
+                        fix.h_accuracy_m
+                    );
+                    if let Some(frame) = encode_wire_frame(WIRE_KIND_FIX, 0, &fix.encode_wire()) {
+                        conn.enqueue(frame);
+                    }
+                    if !conn.flush_nonblocking() {
+                        continue;
+                    }
+                }
                 if let Some((cached, recorded_boot_ms)) = last_fix {
                     let (_, now_boot_ms) = host_gnss_time_ms();
                     if now_boot_ms.saturating_sub(recorded_boot_ms) <= FRESH_FIX_REPLAY_MAX_AGE_MS {
@@ -1392,6 +1433,7 @@ fn serve_loop(
                         if fix.has_valid_position() {
                             let (_, now_boot_ms) = host_gnss_time_ms();
                             last_fix = Some((fix, now_boot_ms));
+                            start_from = None;
                         }
                         fixes_emitted += 1;
                         if fixes_emitted == 1 {
@@ -1843,6 +1885,41 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], GnssEvent::RawNmea(valid_nmea));
         assert_eq!(got[1], GnssEvent::RequestTime);
+    }
+
+    #[test]
+    fn the_last_known_place_is_given_until_the_first_real_fix() {
+        let day = 86_400_000;
+        let fix = last_location_fix("10.776530 106.700981 20 86400000", 5, day + 30 * 60_000).unwrap();
+        assert_eq!((fix.latitude_deg, fix.longitude_deg, fix.timestamp_ms), (10.77653, 106.700981, 5));
+        assert_eq!(fix.h_accuracy_m, 800.0);
+        assert_eq!(last_location_fix("1.5 2.5 9000 0", 5, 0).unwrap().h_accuracy_m, 8_000.0);
+        assert!(last_location_fix("1.5 2.5 20 0", 5, 13 * 3_600_000).is_none(), "too old");
+        assert!(last_location_fix("1.5 2.5 20 9", 5, 0).is_none(), "from another boot");
+        for bad in ["", "91.0 2.5 20 0", "10.7*** 106.7*** 20 0", "1.5 2.5"] {
+            assert!(last_location_fix(bad, 5, 0).is_none(), "{bad}");
+        }
+
+        let sock = temp_sock("last-known");
+        let file = format!("{sock}.place");
+        std::fs::write(&file, format!("10.776530 106.700981 20 {}\n", host_gnss_time_ms().1)).unwrap();
+        let backend = MockGnssBackend::new();
+        let cfg = GnssConfig { last_location: file.clone(), ..GnssConfig::new(sock.clone()) };
+        let mut server = GnssServer::start_with(cfg, backend.clone()).expect("start server");
+        let first = |c: &mut UnixStream| {
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut framer, mut buf) = (WireFramer::new(), [0u8; 2048]);
+            let n = c.read(&mut buf).unwrap();
+            GnssFix::decode_wire(&framer.feed(&buf[..n])[0].2).unwrap()
+        };
+        let mut c1 = UnixStream::connect(&sock).unwrap();
+        assert_eq!(first(&mut c1).latitude_deg, 10.77653);
+        backend.emit(GnssEvent::Location(sample_fix_ne()));
+        assert_eq!(first(&mut c1).latitude_deg, 37.7749);
+        let mut c2 = UnixStream::connect(&sock).unwrap();
+        assert_eq!(first(&mut c2).latitude_deg, 37.7749, "never the old place after a real one");
+        server.stop();
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

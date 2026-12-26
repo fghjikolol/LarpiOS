@@ -6661,6 +6661,13 @@ The native 24B156 display bridge reports the swap ID and Mach handoff time throu
 type 3 frame-info notifications. See [the native runtime notes](native-runtime.md#lock-screen-frame-info-on-24b156)
 for the selector contract and lock-screen validation steps. Host-tested only.
 
+### The place that iOS starts from
+
+The satellites are iOS's only source and find nothing indoors. The switch saves One UI's newest last known place in
+`control/base/last-location` (readable by root alone) and `xnuhost` gives it to `locationd` as a wide fix, 500 m to
+8 km, until the first real one. Nothing is saved with Location off in One UI, and a place older than 12 hours or from
+another start of the phone is not used. Host-tested; not booted.
+
 ### Native GNSS availability
 
 The [iKernel GPS daemon](userland.md#native-gps-daemon-selection) can serve CoreGPS

@@ -656,6 +656,33 @@ cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_tabl
     fi
     echo "$1"
 }
+# One UI's last known place, for the first minutes of iOS (control/base/last-location: latitude longitude metres
+# elapsed-ms). iOS has the satellites alone, which find nothing indoors, so Weather had no place. The newest of all
+# providers counts. Nothing is written with Location off, or where One UI hides the numbers. Never printed.
+last_location_save() {
+    ll="$CTL/base/last-location"
+    rm -f "$ll"
+    [ "$(settings get secure location_mode 2>/dev/null)" != 0 ] || { echo "last known place: Location is off in One UI"; return; }
+    (umask 077; dumpsys -t 3 location 2>/dev/null | awk '
+        function ms(d,   t, n) { # +1d2h3m4s5ms
+            t = 0; sub(/^\+/, "", d)
+            while (match(d, /^[0-9]+(ms|d|h|m|s)/)) {
+                n = substr(d, 1, RLENGTH); d = substr(d, RLENGTH + 1)
+                if (n ~ /ms$/) t += n; else if (n ~ /d$/) t += n * 86400000; else if (n ~ /h$/) t += n * 3600000
+                else if (n ~ /m$/) t += n * 60000; else t += n * 1000
+            }
+            return t
+        }
+        /last location=Location\[/ {
+            sub(/.*last location=Location\[/, ""); sub(/\].*/, "")
+            split($2, p, ","); acc = 0; et = 0
+            if (p[1] !~ /^-?[0-9]+\.[0-9]+$/ || p[2] !~ /^-?[0-9]+\.[0-9]+$/) next
+            for (i = 3; i <= NF; i++) { if ($i ~ /^hAcc=/) acc = substr($i, 6) + 0; if ($i ~ /^et=/) et = ms(substr($i, 4)) }
+            if (et > best) { best = et; line = sprintf("%s %s %.0f %.0f", p[1], p[2], acc, et) }
+        }
+        END { if (line) print line }' > "$ll")
+    [ -s "$ll" ] && echo "last known place: saved for iOS" || { rm -f "$ll"; echo "last known place: none that can be read"; }
+}
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
@@ -1711,6 +1738,12 @@ case "$MODE" in
         CLOCKS_TOP=${ONEIOS_TEST_CLOCKS_TOP:-hardware}
         mkdir -p "$CTL/base"
         if [ "$MODE" = --clocks-save ]; then clocks_save; else clocks_tops; fi
+        exit 0 ;;
+    --last-location)
+        # The tests' way in (test-last-location.sh).
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        mkdir -p "$CTL/base"
+        last_location_save
         exit 0 ;;
     --clocks-pick)
         # The tests' way in (test-cpu-cap.sh, against a fake phone): the clock policy pick alone.
@@ -3062,6 +3095,7 @@ for tn in "$T"/sys/class/leds/led:torch_*/brightness "$T"/sys/class/leds/torch-l
     [ -f "$tn" ] && echo "${tn#"$T"} $(cat "$tn" 2>/dev/null)"
 done > "$B/torch" 2>/dev/null
 clocks_save
+last_location_save
 # The USB gadget and adbd as One UI has them (control/base/usb), for the
 # session's USB watcher and the return.
 usb_save
