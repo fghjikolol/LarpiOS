@@ -141,6 +141,23 @@ fn place(root: &Path, archive: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The runtime's own copy, for a phone that never had one.
+const BUNDLED: &str = "runtime/jailbreak/jb.tar.gz";
+
+/// Whether the setting asks for a jailbreak that is not there, and this runtime brings one.
+pub(super) fn wanted(stage: &Path, root: &Path, config: &str) -> Result<bool> {
+    let on = super::super::session_flag(config, KEY, false)?;
+    Ok(on
+        && is_file(&stage.join(BUNDLED))
+        && !installed(root)?.is_some_and(|jb| is_file(&jb.join("usr/bin/dpkg")) && is_file(&jb.join(MARKER))))
+}
+
+/// Installs the runtime's copy: Sileo, OneInstaller and the package tools.
+pub(super) fn place_bundled(stage: &Path, root: &Path) -> Result<()> {
+    place(root, &stage.join(BUNDLED))
+        .context("Sileo could not be installed. Turn off the Jailbreak switch to start iOS")
+}
+
 const NEW_PACKAGE: &str = "private/var/.jb-package-new";
 const PACKAGE_MAX: u64 = 256 << 20;
 
@@ -574,6 +591,23 @@ mod tests {
             println!("{}", place_package(&root, Path::new(&real)).unwrap());
             println!("{}", read("Library/dpkg/info/dev.idroid.ext.appleauth.list"));
         }
+    }
+
+    #[test]
+    fn the_runtimes_sileo_is_installed_once_and_only_when_asked_for() {
+        let (dir, _guard) = work("bundled");
+        let root = dir.join("ikernel-root");
+        let on = "ikernel-jailbreak=1\n";
+        assert!(!wanted(&dir, &root, on).unwrap(), "a runtime without it");
+        fs::create_dir_all(dir.join("runtime/jailbreak")).unwrap();
+        archive(&dir.join(BUNDLED), "one", "", |_| {});
+        assert!(!wanted(&dir, &root, "").unwrap() && !wanted(&dir, &root, "ikernel-jailbreak=0\n").unwrap());
+        assert!(wanted(&dir, &root, on).unwrap());
+        place_bundled(&dir, &root).unwrap();
+        assert!(root.join(JB).join("Applications/Sileo.app/Sileo").is_file());
+        assert!(!wanted(&dir, &root, on).unwrap(), "Sileo's own updates stay");
+        fs::remove_file(root.join(JB).join("usr/bin/dpkg")).unwrap();
+        assert!(wanted(&dir, &root, on).unwrap(), "half of one");
     }
 
     #[test]

@@ -175,6 +175,12 @@ When both `jailbreak` and `tweaks` are opted in:
   services too. The names go to `ikernel` in `/private/var/oneios/native-sapd/tweak-daemons`, at most 64. `launchd` is
   never one of them. A service that crashes three times with tweaks starts without them until the next start of iOS.
 
+### Sileo in the runtime
+
+A runtime package can carry the bootstrap archive as `jailbreak/jb.tar.gz`. With `ikernel-jailbreak=1` (the **Jailbreak
+(Sileo)** switch in OneOS) and no `/var/jb` on the phone, the preparation before the next start of iOS installs it. An
+installed one is never replaced, so packages and Sileo's own updates stay.
+
 ### iauth
 
 [iauth](https://github.com/tiann/iauth) works when its package is installed and both gates are on. Its Anisette service

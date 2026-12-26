@@ -712,6 +712,14 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
+                if jailbreak::wanted(stage, &root, &config)? {
+                    if check {
+                        println!("iKernel root needs preparation before takeover (install Sileo)");
+                        return Ok(());
+                    }
+                    println!("Installing Sileo");
+                    jailbreak::place_bundled(stage, &root)?;
+                }
                 let model = guest::android_model()?;
                 let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
@@ -892,6 +900,14 @@ fn local_from_firmware_locked(
         if fs::read_dir(&root)?.next().is_some() {
             verify_root(kernel, &root)?;
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
+                if jailbreak::wanted(stage, &root, &config)? {
+                    if check {
+                        println!("iKernel root needs preparation before takeover (install Sileo)");
+                        return Ok(());
+                    }
+                    println!("Installing Sileo");
+                    jailbreak::place_bundled(stage, &root)?;
+                }
                 let model = guest::android_model()?;
                 let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let payload = guest::Payload::load(stage, &config, &model, &os_build)?;

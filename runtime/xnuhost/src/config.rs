@@ -4220,6 +4220,8 @@ impl Config {
                     self.cell_slot.to_string()
                 }
             }
+            "ikernel-jailbreak" => on(self.ikernel.jailbreak),
+            "ikernel-tweaks" => on(self.ikernel.tweaks),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),

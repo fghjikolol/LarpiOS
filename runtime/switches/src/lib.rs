@@ -663,6 +663,30 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         part: "ikernel",
         line: false,
+        ..text(
+            conf("ikernel-jailbreak", BOOL, "0", None),
+            "iKernel",
+            "Jailbreak (Sileo)",
+            "iKernel: /var/jb with Sileo and OneInstaller. The runtime installs it at the next start of iOS when it is \
+             not there yet. Off: it stays on the phone and is not used.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-tweaks", BOOL, "0", None),
+            "iKernel",
+            "Tweaks",
+            "iKernel: loads tweaks installed with Sileo into apps, the Home Screen and the services they name. Needs \
+             Jailbreak.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
         warning: Some(
             "Experimental opt-in for Adreno 740/750 (SM8550/SM8650) only; unsupported GPUs or a missing \
              UniXNU/NativeMetal bundle fall back to Reims/metal2vulkan.",
@@ -1221,8 +1245,6 @@ pub const KEYS: &[Key] = &[
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-scanout-ubwc"),
-    flag("ikernel-jailbreak"),
-    flag("ikernel-tweaks"),
     flag("ikernel-carplay"),
     key("ikernel-carplay-display-uuid", Kind::Text { max_len: 37 }),
     key("ikernel-log", Kind::Text { max_len: 129 }),
