@@ -301,9 +301,13 @@ heavy pressure before applying `uclamp.max=192` to eligible background
 threads, refreshes new threads every 5 s while hot, and holds the clamp across
 a 5 s cooldown before releasing so transient spikes do not oscillate; trapping
 pressure remains immediate and descendant `/proc` scans run on a dedicated
-backoff worker thread off the thermal loop. Foreground media, Now Playing,
-widget, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
-`WidgetRenderer_`, `chronod`, `MobileSafari`, `com.apple.WebKi`,
+backoff worker thread off the thermal loop. The threads that draw the Lock
+Screen's wallpaper (`PosterBoard`, `*PosterEx*`, nice 4 or better) stay
+uncapped after the boot; their background workers (nice 8 and up) do not.
+0.1.115 to 0.1.120 slowed both, which made the unlock animation stutter on a
+hot phone (read from the source; no phone measurement). Foreground media, Now
+Playing, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
+`chronod`, `MobileSafari`, `com.apple.WebKi`,
 `cameracaptured`, `Camera`, `coreaudiod`, `avconferenced`) are excluded from
 background clamps. The guest pressure thresholds, kernel trips and GPU clocks
 are unchanged. All native profiles retain any tighter pre-existing scheduler
