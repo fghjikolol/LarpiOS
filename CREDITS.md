@@ -123,6 +123,9 @@ also motivated the optional render-pass blur test. The OneiOS changes are indepe
 implementations. Separately, [suiyuan (FollowVocal)’s compressed texture fix in iDroid #374](https://github.com/tiann/iDroid/pull/374)
 informed the Metal RT patch that accepts a harmless render-target hint for sampled compressed textures
 without allowing them to become actual color attachments.
+The DNS agent and the global-internet flag of `ikernel`'s network paths, without which AuthKit takes the phone for
+offline, are from iDroid [#4766](https://github.com/tiann/iDroid/pull/4766) and
+[#2560](https://github.com/tiann/iDroid/pull/2560) (GPL-3.0-or-later).
 
 ## The Galaxy S25 Gunyah runtime, by Cris
 

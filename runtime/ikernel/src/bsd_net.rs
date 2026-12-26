@@ -5692,9 +5692,54 @@ fn necp_open() -> Sys {
 }
 
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
-// policy result, then, with a route, the interface it routes through, the effective MTU and
-// that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+// policy result, then, with a route, the interface it routes through, the effective MTU, the
+// interface's DNS agent and that interface again, as its generation and index. TLVs have a one-byte type and a
+// 32-bit length.
+const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 4 * 5 + 4 + 4 + NECP_AGENT_LEN + 8;
+const NECP_AGENT_LEN: usize = 20;
+
+// configd registers a SystemConfig/DNSAgent for each interface that has resolvers. Without one,
+// nw_path_has_dns() is false and AuthKit takes a routed phone for an offline one: every sign-in ends
+// with "Verification Failed". From iDroid #4766 (tiann, GPL-3.0-or-later).
+const DNS_AGENT_NAME: [u8; 15] = *b"OneiOSDNSAgent-";
+
+fn dns_agent_uuid(interface: u32) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[..15].copy_from_slice(&DNS_AGENT_NAME);
+    id[15] = interface as u8;
+    id
+}
+
+/// The interface that an agent of ours belongs to.
+fn dns_agent_interface(id: &[u8; 16]) -> Option<u32> {
+    [INTERFACE_INDEX, CELL_INTERFACE_INDEX].into_iter().find(|&i| dns_agent_uuid(i) == *id)
+}
+
+/// struct netagent (XNU bsd/net/network_agent.h) with nw_resolver_config's property list. Names are still looked up by
+/// ikernel-dns: without a plaintext resolver to show (Private DNS, IPv6 only), the list names this device.
+fn dns_agent(interface: u32, servers: &[u32]) -> Vec<u8> {
+    let name = if interface == CELL_INTERFACE_INDEX { "pdp_ip0" } else { "en0" };
+    let mut list: String =
+        servers.iter().map(|ip| format!("<string>{}</string>", Ipv4Addr::from(ip.to_ne_bytes()))).collect();
+    if list.is_empty() {
+        list.push_str("<string>127.0.0.1</string>");
+    }
+    let data = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Class</key>\
+         <integer>0</integer><key>Protocol</key><integer>0</integer><key>InterfaceName</key><string>{name}</string>\
+         <key>NameServers</key><array>{list}</array></dict></plist>"
+    );
+    let mut out = vec![0u8; 216]; // uuid, domain[32], type[32], desc[128], flags, data size
+    out[..16].copy_from_slice(&dns_agent_uuid(interface));
+    out[16..28].copy_from_slice(b"SystemConfig");
+    out[48..56].copy_from_slice(b"DNSAgent");
+    out[80..89].copy_from_slice(b"DNS Agent");
+    out[208..212].copy_from_slice(&3u32.to_ne_bytes()); // REGISTERED | ACTIVE
+    out[212..216].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+    out.extend_from_slice(data.as_bytes());
+    out
+}
 
 // A cellular binding is a requirement, not a preference for whichever interface is primary.
 // Unsupported interface names retain the legacy reporting fallback but cannot authorize a Wi-Fi socket path.
@@ -5804,7 +5849,14 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
     (scope, socket_wifi && valid, allow_cell && valid_cell && valid)
 }
 
-fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
+fn necp_result(
+    id: &[u8; 16],
+    active_if: u32,
+    scope: NecpScope,
+    mtu: u32,
+    dns: u32,
+    out: &mut [u8; NECP_RESULT_MAX],
+) -> usize {
     let up = active_if != 0;
     let mut n = 0usize;
     let mut put = |ty: u8, value: &[u8]| {
@@ -5813,10 +5865,11 @@ fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &
         out[n + 5..n + 5 + value.len()].copy_from_slice(value);
         n += 5 + value.len();
     };
-    let flags = match (active_if, scope) {
+    let direct = matches!(scope, NecpScope::Awdl | NecpScope::WifiLinkLocal);
+    let flags = match (active_if, direct) {
         (0, _) => 0u32,
-        (_, NecpScope::Awdl | NecpScope::WifiLinkLocal) => 0x2a, // IS_DIRECT | HAS_IPV6 | SATISFIED
-        _ => 0x24,                                               // HAS_IPV4 | SATISFIED
+        (_, true) => 0x2a,      // IS_DIRECT | HAS_IPV6 | SATISFIED
+        (_, false) => 0x100024, // HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET
     };
     put(7, &flags.to_ne_bytes());
     put(1, id); // CLIENT_ID
@@ -5824,6 +5877,12 @@ fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &
     if up {
         put(5, &active_if.to_ne_bytes()); // INTERFACE_INDEX
         put(10, &mtu.to_ne_bytes()); // EFFECTIVE_MTU
+        if !direct {
+            let mut agent = [0u8; NECP_AGENT_LEN]; // NETAGENT: generation, uuid. New resolvers are a new generation.
+            agent[..4].copy_from_slice(&dns.max(1).to_ne_bytes());
+            agent[4..].copy_from_slice(&dns_agent_uuid(active_if));
+            put(6, &agent);
+        }
         let mut iface = [0u8; 8];
         iface[..4].copy_from_slice(&1u32.to_ne_bytes());
         iface[4..8].copy_from_slice(&active_if.to_ne_bytes());
@@ -5916,7 +5975,7 @@ fn necp_copy_result(
     let active = c.scope.interface(routes);
     let mtu = if active != 0 { bsd_if::net_if_mtu(active) } else { 1500 };
     let mut base = [0u8; NECP_RESULT_MAX];
-    let n = necp_result(&c.id, active, c.scope, mtu, &mut base);
+    let n = necp_result(&c.id, active, c.scope, mtu, state.dns_hash, &mut base);
     let assigned = |f: &NecpFlow| selected(f) && f.cookie != 0 && f.path.interface != 0;
     let needed = n + flows.iter().filter(|f| assigned(f)).count() * NECP_SOCKET_FLOW_LEN;
     if buf.len() >= needed {
@@ -6047,6 +6106,38 @@ fn necp_action(a: &[u64]) -> Sys {
             };
             ptr::write_bytes(buf, 0, size);
             ptr::copy_nonoverlapping(ptr::from_ref(&iface).cast::<u8>(), buf, size_of::<NecpInterface>());
+            return Sys::ok(0);
+        }
+        if a[1] == 8 {
+            // COPY_AGENT
+            if a[2] == 0 || a[3] != 16 || a[4] == 0 || size == 0 {
+                return Sys::fail(d::EINVAL_);
+            }
+            let mut want = [0u8; 16];
+            if !copy_in(want.as_mut_ptr().cast(), a[2], want.len()) {
+                return Sys::fail(d::EFAULT_);
+            }
+            refresh_route();
+            let routes = {
+                let _hold = shm::Hold::new(&(*state_ptr).lock);
+                (*state_ptr).inner.routes
+            };
+            let Some(interface) = dns_agent_interface(&want).filter(|&i| {
+                i == routes.primary
+                    || NecpScope::Wifi.interface(routes) == i
+                    || NecpScope::Cellular.interface(routes) == i
+            }) else {
+                return Sys::fail(d::ENOENT_);
+            };
+            let mut servers = [0u32; 4];
+            let n = read_host_dns4_list(&mut servers);
+            let agent = dns_agent(interface, &servers[..n]);
+            if size < agent.len() {
+                return Sys::fail(d::EINVAL_);
+            }
+            if !copy_out(a[4], agent.as_ptr().cast(), agent.len()) {
+                return Sys::fail(d::EFAULT_);
+            }
             return Sys::ok(0);
         }
         let action = a[1];
@@ -6822,9 +6913,10 @@ mod tests {
         assert!(!NecpScope::Primary.changed(joined, ready));
 
         let mut result = [0; NECP_RESULT_MAX];
-        necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, &mut result);
+        necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, 0, &mut result);
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
-        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, &mut result);
+        let n = necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, 0, &mut result);
+        assert_eq!(n, NECP_RESULT_MAX - 5 - NECP_AGENT_LEN, "a direct link has no resolvers");
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
         assert_eq!(&darwin_sockaddr_dl(bsd_if::IFINDEX_AWDL)[8..13], b"awdl0");
     }
@@ -8407,7 +8499,7 @@ mod tests {
         let client_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut out = [0u8; NECP_RESULT_MAX];
 
-        let n_down = necp_result(&client_id, 0, NecpScope::Primary, 1500, &mut out);
+        let n_down = necp_result(&client_id, 0, NecpScope::Primary, 1500, 0, &mut out);
         assert_eq!(n_down, 3 * 5 + 16 + 4 + 4);
         assert_eq!(out[0], 7); // FLAGS first
         assert_eq!(u32::from_ne_bytes(out[1..5].try_into().unwrap()), 4);
@@ -8417,22 +8509,81 @@ mod tests {
         assert_eq!(out[30], 2); // POLICY_RESULT
         assert_eq!(u32::from_ne_bytes(out[35..39].try_into().unwrap()), 1);
 
-        let n_up = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, &mut out);
+        let n_up = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, 77, &mut out);
         assert_eq!(n_up, NECP_RESULT_MAX);
-        assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0x24);
+        assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0x100024);
         assert_eq!(out[39], 5); // INTERFACE_INDEX
         assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), INTERFACE_INDEX);
         assert_eq!(out[48], 10); // EFFECTIVE_MTU
         assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1500);
-        assert_eq!(out[57], 8); // INTERFACE (generation, index)
-        assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 1);
-        assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), INTERFACE_INDEX);
+        assert_eq!((out[57], out[58]), (6, 20)); // NETAGENT (generation, uuid)
+        assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 77);
+        assert_eq!(dns_agent_interface(&out[66..82].try_into().unwrap()), Some(INTERFACE_INDEX));
+        assert_eq!(out[82], 8); // INTERFACE (generation, index)
+        assert_eq!(u32::from_ne_bytes(out[87..91].try_into().unwrap()), 1);
+        assert_eq!(u32::from_ne_bytes(out[91..95].try_into().unwrap()), INTERFACE_INDEX);
 
-        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, &mut out);
+        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, 0, &mut out);
         assert_eq!(n_cell, NECP_RESULT_MAX);
         assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), CELL_INTERFACE_INDEX);
         assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1420);
-        assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), CELL_INTERFACE_INDEX);
+        assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 1);
+        assert_eq!(dns_agent_interface(&out[66..82].try_into().unwrap()), Some(CELL_INTERFACE_INDEX));
+        assert_eq!(u32::from_ne_bytes(out[91..95].try_into().unwrap()), CELL_INTERFACE_INDEX);
+    }
+
+    #[test]
+    fn necp_dns_agent_names_the_interface_and_its_resolvers() {
+        let ip = |s: &str| u32::from_ne_bytes(s.parse::<Ipv4Addr>().unwrap().octets());
+        let agent = dns_agent(INTERFACE_INDEX, &[ip("8.8.8.8"), ip("8.8.4.4")]);
+        assert_eq!(agent[..16], dns_agent_uuid(INTERFACE_INDEX));
+        assert_eq!((&agent[16..29], &agent[48..57]), (&b"SystemConfig\0"[..], &b"DNSAgent\0"[..]));
+        assert_eq!(agent[208], 3);
+        assert_eq!(u32::from_ne_bytes(agent[212..216].try_into().unwrap()) as usize, agent.len() - 216);
+        let text = String::from_utf8(agent[216..].to_vec()).unwrap();
+        assert!(text.contains("<key>InterfaceName</key><string>en0</string>"));
+        assert!(text.contains("<array><string>8.8.8.8</string><string>8.8.4.4</string></array>"));
+        let text = String::from_utf8(dns_agent(CELL_INTERFACE_INDEX, &[])[216..].to_vec()).unwrap();
+        assert!(
+            text.contains("<string>pdp_ip0</string>") && text.contains("<array><string>127.0.0.1</string></array>")
+        );
+        assert_eq!(dns_agent_interface(&dns_agent_uuid(bsd_if::IFINDEX_AWDL)), None);
+        assert_eq!(dns_agent_interface(&[7; 16]), None);
+    }
+
+    #[test]
+    fn necp_copy_agent_answers_only_for_a_routed_interface() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let created = necp_open();
+        assert_eq!(created.err, 0);
+        let fd = created.v0;
+        with_guest_page(|page| unsafe {
+            let (id, out) = (page as u64, page as u64 + 64);
+            let mut call = |uuid: [u8; 16], len, size| {
+                page.cast::<[u8; 16]>().write(uuid);
+                necp_action(&[fd, 8, id, len, out, size])
+            };
+            assert_eq!(call([9; 16], 16, 2048), Sys::fail(d::ENOENT_));
+            assert_eq!(call(dns_agent_uuid(INTERFACE_INDEX), 8, 2048), Sys::fail(d::EINVAL_));
+            assert_eq!(call(dns_agent_uuid(INTERFACE_INDEX), 16, 0), Sys::fail(d::EINVAL_));
+            let routes = bsd_if::net_necp_interfaces();
+            for i in [INTERFACE_INDEX, CELL_INTERFACE_INDEX] {
+                let up = routes.primary == i
+                    || NecpScope::Wifi.interface(routes) == i
+                    || NecpScope::Cellular.interface(routes) == i;
+                assert_eq!(call(dns_agent_uuid(i), 16, 2048), if up { Sys::ok(0) } else { Sys::fail(d::ENOENT_) });
+                if up {
+                    assert_eq!(out as *const u8, page.add(64).cast_const());
+                    assert_eq!(page.add(64).cast::<[u8; 16]>().read(), dns_agent_uuid(i));
+                    assert_eq!(call(dns_agent_uuid(i), 16, 216), Sys::fail(d::EINVAL_));
+                }
+            }
+        });
+        net_fd_closed(fd as c_int);
+        // SAFETY: this test owns the descriptor.
+        unsafe { close(fd as c_int) };
     }
 
     #[test]
