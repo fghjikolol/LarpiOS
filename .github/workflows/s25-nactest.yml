@@ -39,5 +39,5 @@ jobs:
               r=$(head -c 690 /dev/zero | tr '\0' 'a' | curl -sS -m 150 -o "$t/out$n" -w '%{http_code} %{size_download} bytes %{time_total}s' --data-binary @- http://127.0.0.1:8099/absinthe-sign 2>&1)
               echo "::notice::$e $id #$n: $r $(head -c 300 "$t/out$n" | tr -cd ' -~' | head -c 200)"
             done
-            curl -sS -m 5 http://127.0.0.1:8099/health; kill $p; wait $p 2>/dev/null; sed 's/^/  /' "$t/log" | tail -25
+            curl -sS -m 5 http://127.0.0.1:8099/health; kill $p; wait $p 2>/dev/null || true; sed 's/^/  /' "$t/log" | tail -25
           done; done
