@@ -36,6 +36,16 @@ jobs:
           # Every selector and class of the port is in the program.
           for w in X-MMe-Nas-Qualify AAAbsintheSigner AAURLSessionContext AALoginAccountRequest _completedRestoreFromiCloud: \
             /absinthe-sign X-Redwood-GSA-Device-Id; do strings -a "$out" | grep -F -- "$w" > /dev/null || { echo "::error::no $w"; exit 1; }; done
+      - name: Run its hooks against stand-in classes
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP/hooks"
+          mkdir -p "$t"
+          cd tools/sapd/compat
+          xcrun --sdk macosx clang++ -g -fsanitize=address -fobjc-arc -Wall -Wextra -Werror -I. tests/test_signin_compat.mm \
+            OneiOSAppleID.mm OneiOSSignInCompat.mm -framework Foundation -framework Security -lz -o "$t/Preferences"
+          for p in akd accountsd SpringBoard; do cp "$t/Preferences" "$t/$p"; done
+          for p in Preferences akd accountsd SpringBoard; do "$t/$p"; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compat
