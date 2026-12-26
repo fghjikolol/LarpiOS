@@ -2393,10 +2393,10 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   policy's top by default. On the [Galaxy S26 Ultra SM-S948B](s26.md#s26-ultra-junction-caps-2026-12-16)
   with the iKernel junction monitor, `policy=s26-lrp` applies those percentages at 42/44/46 C
   on `lrp` only. The board fallback keeps the standard thresholds. On the Galaxy S25 SM-S931B
-  (pa1q / SM8750), the runtime watcher uses battery only
-  by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
-  before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
-  Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or
+  (pa1q / SM8750) the steps are 42/44/46 C of `lrp` at 85/70/55 % of each CPU policy's top and of the GPU's top clock
+  (`gpu_max_clock`, `max_gpuclk`); battery levels 1 and 2 hold that GPU at 70 and 55 %. `s25-case-cpu-cap=0` in the
+  session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=0` before switching) leaves battery only.
+  With no readable `lrp`, it stays battery-only. This does not affect the battery cap or
   change other models. Check `control/cpu-cap.log` for the active policy and clock readback. The case level cools
   down one step after 3 consecutive readings more than 2 C below that level's threshold. An unreadable or invalid
   sample resets the recovery streak without relaxing the cap. The independent battery cap retains 50/52/55 C
