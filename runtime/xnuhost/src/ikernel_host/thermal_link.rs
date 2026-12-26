@@ -2422,6 +2422,34 @@ mod tests {
     }
 
     #[test]
+    fn a_hot_case_does_not_slow_the_lock_screens_wallpaper() {
+        use onebridges::thermal::{decide, Limits};
+        let thread = |tid, nice, comm: &str| BgThreadSched {
+            tid,
+            policy: 0,
+            nice,
+            util_min: 0,
+            util_max: 1024,
+            proc_comm: comm.into(),
+            thread_comm: comm.into(),
+        };
+        let ops = FakeBgOps::new(
+            vec![thread(601, 4, "MercuryPosterEx"), thread(602, 8, "MercuryPosterEx"), thread(603, 0, "searchd")],
+            false,
+        );
+        let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        let mut pending = BgPending::default();
+        // The base S25's thresholds; 46.5 C is its fourth step (uclamp.max 192).
+        let limits = Limits { skin: [390, 420, 440, 460, 470], ..Limits::default() };
+        let state = decide(&limits, &Raw { skin: 465, battery: 380, soc: 600, ..Raw::default() }, None);
+        pending.sample_live(&state, false, false, 60_000_000_000);
+        pending.request.take().unwrap().run(&backoff);
+        assert_eq!(ops.util_max_of(601), 1024, "the wallpaper that unlocking animates");
+        assert_eq!(ops.util_max_of(602), 192, "its background work");
+        assert_eq!(ops.util_max_of(603), 192, "a daemon");
+    }
+
+    #[test]
     fn battery_safeguard_55c_default_return_and_latched_60pct_cap() {
         use std::sync::atomic::AtomicUsize;
 
