@@ -1062,6 +1062,9 @@ fn inserted_dylibs(program: &CStr, guest_envp: u64, out: &mut [&'static [u8]; 3]
     let mut shims: [&'static [u8]; 2] = [b"", b""];
     let found = service_dylibs(program, &mut shims);
     let mut n = keep_shims(&shims[..found], tweaks.replaces_shims, out);
+    if n < found {
+        logf!("ikernel: jailbreak: iauth serves %s: %zu shim(s) left out", program.as_ptr(), found - n);
+    }
     if let Some(injector) = tweaks.injector {
         out[n] = injector.as_bytes();
         n += 1;
