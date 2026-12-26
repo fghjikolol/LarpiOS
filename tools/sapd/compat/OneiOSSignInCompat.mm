@@ -429,7 +429,6 @@ void give_registered(OkReply reply, bool again) {
   });
 }
 
-void data_1(id, SEL, DataReply cb) { give_data(cb); }
 void data_2(id, SEL, id, DataReply cb) { give_data(cb); }
 void data_3(id, SEL, id, id, DataReply cb) { give_data(cb); }
 void data_bool(id, SEL, BOOL, DataReply cb) { give_data(cb); }
