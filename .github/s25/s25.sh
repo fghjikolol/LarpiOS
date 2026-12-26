@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Run on the phone as root, with iOS stopped:  sh s25.sh VERB [ARCHIVE]
-#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | ios-log
+#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | ios-log
 # It changes only native-cellular, cell-slot and ikernel-jailbreak in xnuhost.conf, /var/jb of iOS, and what OneiOS's own
 # "repair iKernel" changes. A failed change puts xnuhost.conf back.
 D=${ONEIOS_STAGE:-/data/local/tmp/oneios}
@@ -28,7 +28,7 @@ ready() {
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
         0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*) ;;
-        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120-s25.1 in the OneOS app first." ;;
+        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120-s25.2 in the OneOS app first." ;;
     esac
 }
 
@@ -78,7 +78,7 @@ cellular_on() {
     esac
     if [ -n "$slot" ]; then
         case "$(version)" in
-            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120-s25.1 in the OneOS app first." ;;
+            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120-s25.2 in the OneOS app first." ;;
             0.1.117-*|0.1.120-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
         esac
     else
@@ -141,6 +141,51 @@ status() {
     [ -f "$ROOT/private/var/tmp/oneios-uicache.log" ] && { say "-- uicache"; tail -n 20 "$ROOT/private/var/tmp/oneios-uicache.log"; }
 }
 
+# What Apple Account sign-in needs, from the files alone. Reads no log and changes nothing.
+signin_check() {
+    [ "$(id -u)" = 0 ] || die "this needs root: KernelSU > Superuser > Shell > allow"
+    bad=0
+    fix() { say "FIX  $*"; bad=1; }
+    kit=$D/sapd-kit
+    img=$D/image/kernel.kc.gpuaddon
+    menu="OneOS > FairPlay, Apple ID and SAPD > Fetch and place"
+    case "$(version)" in
+        0.1.120-s25.1) fix "runtime 0.1.120-s25.1 can hang at sign-in. Install 0.1.120-s25.2." ;;
+        0.1.120-s25.*) say "ok   runtime $(version)" ;;
+        *) fix "runtime $(version) is not one with iCloud sign-in. Install 0.1.120-s25.2." ;;
+    esac
+    where=; signer=0
+    # An image add-on that has the sign-in service is used before the kit.
+    if [ -f "$img" ] && grep -a -q 'oneios/sapd/sapd-ios' "$img" && grep -a -q 'oneios-anisetted' "$img"; then
+        where=image
+        grep -a -q 'AOSKit_x86_64' "$img" && signer=1
+    elif [ -f "$kit/sapd-ios" ]; then
+        where=kit
+        [ -s "$kit/sapd-home/fp-engines/AOSKit_x86_64" ] && signer=1
+    fi
+    if [ -z "$where" ]; then
+        fix "the sign-in kit is missing. $menu."
+    elif [ "$signer" = 0 ]; then
+        fix "the sign-in kit ($where) is too old for iCloud. $menu."
+    else
+        say "ok   sign-in kit ($where) with the iCloud signer"
+    fi
+    off=$(grep -oE '(oneios-(anisette|appleid-compat|sapd-inject|service-addon)|sheng-gpu-addon)=0' "$CONF" 2>/dev/null | tr '\n' ' ')
+    [ -z "$off" ] || fix "turned off in xnuhost.conf: $off"
+    if [ -f "$JB/usr/lib/TweakInject/AuthCompat.dylib" ] || [ -f "$JB/usr/libexec/idroid-anisetted" ]; then
+        fix "iauth (iDroid Apple Auth) is still installed. Remove it in Sileo, then restart iOS."
+        tweaks=$(value ikernel-tweaks)
+        [ -n "$tweaks" ] || { [ -e "$JB/.oneios_tweaks_enabled" ] && tweaks=1; }
+        case "$tweaks" in
+            1|true|yes) say "     Tweaks are on, so it also loads into Settings now." ;;
+            *) say "     Tweaks are off, so it does not load now." ;;
+        esac
+    else
+        say "ok   iauth is not installed"
+    fi
+    [ "$bad" = 0 ] && say "DONE. Nothing to fix." || say "DONE. See the FIX lines."
+}
+
 # iOS's own log of the last session, only the parts about AirDrop and the always-on display.
 ios_log() {
     cache=$ROOT/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e
@@ -157,9 +202,10 @@ ios_log() {
 case "${1:-}" in
     status) status ;;
     ios-log) ios_log ;;
+    signin-check) signin_check ;;
     cellular-on) ready; cellular_on "${2:-}"; say "DONE. Start iOS, wait a minute, then turn Wi-Fi off in iOS and open a page." ;;
     cellular-off) ready; change native-cellular 0; say "DONE. Mobile data in iOS is off again." ;;
     jailbreak-on) ready; jailbreak_on "${2:-}" ;;
     jailbreak-off) ready; change ikernel-jailbreak 0; say "DONE. Sileo and its packages stay on the phone but no longer load." ;;
-    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, ios-log" ;;
+    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, ios-log" ;;
 esac
