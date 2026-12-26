@@ -1,12 +1,14 @@
 #!/system/bin/sh
 # Run on the phone as root, with iOS stopped:  sh s25.sh VERB [ARCHIVE]
-#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | signin-kit | iauth-off | heat | ios-log
-# It changes only native-cellular, cell-slot and ikernel-jailbreak in xnuhost.conf, /var/jb of iOS, and what OneiOS's own
+#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check |
+#   signin-kit | iauth-on PACKAGE [ARCHIVE] | iauth-off | signin-report | heat | ios-log
+# It changes only native-cellular, cell-slot, ikernel-jailbreak and ikernel-tweaks in xnuhost.conf, /var/jb of iOS, and what OneiOS's own
 # "repair iKernel" changes. A failed change puts xnuhost.conf back.
 D=${ONEIOS_STAGE:-/data/local/tmp/oneios}
 CONF=$D/config/xnuhost.conf
 ROOT=$D/ikernel-root
 TOOL=$D/runtime/bin/oneios-tool
+IAUTH=dev.idroid.ext.appleauth
 JB=$ROOT/private/var/jb
 OK=0
 # Folders made here must be readable for iOS apps, whatever the root shell uses.
@@ -28,7 +30,7 @@ ready() {
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
         0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*|0.1.120.1-s25.[1-9]*) ;;
-        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.5 in the OneOS app first." ;;
+        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.6 in the OneOS app first." ;;
     esac
 }
 
@@ -49,11 +51,11 @@ restore() {
     rm -f "$CONF.s25-before" "$CONF.s25-new"
 }
 
-change() {
+change() { # KEY VALUE [KEY VALUE]...
     cat "$CONF" > "$CONF.s25-before" || die "no space for a copy of xnuhost.conf"
     trap restore EXIT
-    set_conf "$1" "$2"
-    say "$1=$2. Updating the iOS files (can take a few minutes)..."
+    while [ $# -ge 2 ]; do set_conf "$1" "$2"; say "$1=$2"; shift 2; done
+    say "Updating the iOS files (can take a few minutes)..."
     "$TOOL" phone ikernel prepare-v54 --local "$D" --repair < /dev/null || die "the iOS files could not be updated"
     last=$("$TOOL" phone ikernel prepare-v54 --local "$D" --check < /dev/null 2>&1 | tail -n 1)
     [ "$last" = "iKernel root ready" ] || die "the check says: $last"
@@ -78,7 +80,7 @@ cellular_on() {
     esac
     if [ -n "$slot" ]; then
         case "$(version)" in
-            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.5 in the OneOS app first." ;;
+            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.6 in the OneOS app first." ;;
             0.1.117-*|0.1.120-*|0.1.120.1-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
         esac
     else
@@ -93,7 +95,8 @@ busybox_path() {
     done
 }
 
-jailbreak_on() {
+# Puts /var/jb in place. Leaves xnuhost.conf with a value for ikernel-jailbreak.
+jailbreak_files() {
     [ -f "$1" ] || die "no archive at $1"
     b=$(busybox_path)
     new=$ROOT/private/var/.jb-bootstrap-new
@@ -124,6 +127,10 @@ jailbreak_on() {
     echo 1 > "$JB/.oneios_jb_enabled"
     # If the next step fails, the copy that is put back must say 0: the marker alone would turn it on.
     [ -n "$(value ikernel-jailbreak)" ] || set_conf ikernel-jailbreak 0
+}
+
+jailbreak_on() {
+    jailbreak_files "$1"
     change ikernel-jailbreak 1
     say "DONE. Start iOS. Sileo and OneInstaller appear a little after the first lock screen."
 }
@@ -141,6 +148,88 @@ status() {
     [ -f "$ROOT/private/var/tmp/oneios-uicache.log" ] && { say "-- uicache"; tail -n 20 "$ROOT/private/var/tmp/oneios-uicache.log"; }
 }
 
+# Runtimes before 0.1.120.1-s25.6 have no loader for tweaks and never start a package's services.
+loads_tweaks() {
+    case "$(version)" in
+        0.1.120.1-s25.[6-9]*|0.1.120.1-s25.[1-9][0-9]*) ;;
+        *) return 1 ;;
+    esac
+}
+
+iauth_version() {
+    for db in Library/dpkg var/lib/dpkg; do
+        [ -f "$JB/$db/status" ] || continue
+        awk -v p="Package: $IAUTH" 'BEGIN { RS = ""; FS = "\n" } index($0 "\n", p "\n") {
+            for (i = 1; i <= NF; i++) if (sub(/^Version: /, "", $i)) print $i }' "$JB/$db/status"
+        return
+    done
+}
+
+# Installs iauth (github.com/tiann/iauth) into the stopped iOS, with the jailbreak that it needs, and turns both on.
+iauth_on() {
+    loads_tweaks || die "runtime $(version) cannot load iauth. Install oneios-runtime-0.1.120.1-s25.6 in the OneOS app first."
+    [ -f "$1" ] || die "no iauth package at $1"
+    if [ ! -x "$JB/usr/bin/dpkg" ] || [ ! -f "$JB/.oneios_jb_enabled" ]; then
+        [ -n "${2:-}" ] || die "the jailbreak is not installed. Run s25-jailbreak-on.bat first."
+        jailbreak_files "$2"
+    fi
+    "$TOOL" phone ikernel jailbreak-local --local "$D" --package "$1" < /dev/null || die "iauth could not be installed. Nothing else was changed."
+    # Safe Mode is left by a crash of the Home Screen. A new installation starts without it.
+    rm -f "$JB/.oneios_safe_mode" "$ROOT/private/var/mobile/.eksafemode" "$JB/var/mobile/.eksafemode" "$JB/usr/lib/ellekit/.safemode"
+    change ikernel-jailbreak 1 ikernel-tweaks 1
+    say "DONE. Start iOS, connect to Wi-Fi and wait 3 minutes: iauth downloads about 55 MB once. Then sign in."
+}
+
+# Whether iauth and OneiOS's sign-in services run, asked directly: an app of iOS and Android share 127.0.0.1. Names of
+# the answer's fields only, never the codes in them.
+signin_report() {
+    [ "$(id -u)" = 0 ] || die "this needs root: KernelSU > Superuser > Shell > allow"
+    running || die "iOS is not running. Start iOS, wait 3 minutes, try to sign in once, then run this."
+    say "runtime: $(version)"
+    say "ikernel-jailbreak: $(value ikernel-jailbreak), ikernel-tweaks: $(value ikernel-tweaks), iauth: $(iauth_version)"
+    [ ! -e "$JB/.oneios_safe_mode" ] || say "FIX  Safe Mode is on: the Home Screen crashed with tweaks, so none load."
+    say "-- services that this start of iOS may give tweaks"
+    list=$(ls "$D"/*/native-sapd/payload/tweak-daemons "$D"/*/*/native-sapd/payload/tweak-daemons 2>/dev/null | head -n 1)
+    [ -n "$list" ] && say "$(tr '\n' ',' < "$list")" || say "(no list: no tweak names one, or tweaks are off)"
+    say "-- what iOS said about tweaks at this start"
+    grep -a 'jailbreak: ' "$D/session/xnuhost.log" 2>/dev/null | sed 's/.*jailbreak: //' | sort | uniq -c | tail -n 40
+    say "-- programs that have iauth loaded now"
+    for p in /proc/[0-9]*; do
+        grep -q 'TweakInject/AuthCompat' "$p/maps" 2>/dev/null && echo "  $(tr '\0' ' ' < "$p/cmdline" | cut -c1-90)"
+    done
+    get() { # NAME URL
+        if command -v curl > /dev/null; then
+            body=$(curl -s -m 40 -w '\n%{http_code}' "http://127.0.0.1:$2" 2>/dev/null)
+            code=${body##*
+}
+        else
+            body=$("$(busybox_path)" wget -q -T 40 -O - "http://127.0.0.1:$2" 2>/dev/null) && code=200 || code=000
+        fi
+        case "$code" in 000) say "$1: no answer" ;; *) say "$1: HTTP $code" ;; esac
+    }
+    fields() { # those of true, false and numbers with their value, texts with their length
+        echo "$body" | tr -d '\n\\' | grep -oE '"[A-Za-z0-9_-]+" *: *("[^"]*"|[a-z0-9.]+)' |
+            awk '{ k = $0; sub(/ *:.*/, "", k); v = substr($0, length(k) + 1); sub(/^ *: */, "", v)
+                if (k ~ /error|status|version|reason/) print "    " k ": " v
+                else if (v ~ /^"/) print "    " k ": text, " length(v) - 2 " characters"
+                else print "    " k ": " v }' | hide
+    }
+    say "-- the device identity service (6969)"
+    get health 6969/health; fields
+    get "a sign-in's device identity" 6969/v1/anisette; fields
+    say "-- the iCloud signature service of iauth (19836)"
+    get health 19836/health; fields
+    for f in anisetted nacd auth-compat anisetted-stderr nacd-stderr; do
+        [ -s "$JB/tmp/$f.log" ] || continue
+        say "-- iauth's $f.log, the last lines"
+        tail -n 60 "$JB/tmp/$f.log" | hide
+    done
+    say "DONE."
+}
+
+# Mail addresses and long codes stay out of a report.
+hide() { sed -E 's/[A-Za-z0-9._%+-]+(@|%40)[A-Za-z0-9.-]+/<mail>/g; s/[A-Za-z0-9+\/=_-]{24,}/<code>/g'; }
+
 # What Apple Account sign-in needs, from the files alone. Reads no log and changes nothing.
 signin_check() {
     [ "$(id -u)" = 0 ] || die "this needs root: KernelSU > Superuser > Shell > allow"
@@ -149,10 +238,10 @@ signin_check() {
     kit=$D/sapd-kit
     img=$D/image/kernel.kc.gpuaddon
     case "$(version)" in
-        0.1.120.1-s25.3) fix "runtime 0.1.120.1-s25.3 can load for ever after the password. Install 0.1.120.1-s25.5." ;;
+        0.1.120.1-s25.3) fix "runtime 0.1.120.1-s25.3 can load for ever after the password. Install 0.1.120.1-s25.6." ;;
         0.1.120.1-s25.*) say "ok   runtime $(version)" ;;
-        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.5." ;;
-        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.5." ;;
+        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.6." ;;
+        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.6." ;;
     esac
     where=; signer=0
     # An image add-on that has the sign-in service is used before the kit.
@@ -173,15 +262,15 @@ signin_check() {
     off=$(grep -oE '(oneios-(anisette|appleid-compat|sapd-inject|service-addon)|sheng-gpu-addon)=0' "$CONF" 2>/dev/null | tr '\n' ' ')
     [ -z "$off" ] || fix "turned off in xnuhost.conf: $off"
     if [ -f "$JB/usr/lib/TweakInject/AuthCompat.dylib" ] || [ -f "$JB/usr/libexec/idroid-anisetted" ]; then
-        fix "iauth (iDroid Apple Auth) is still installed. Stop iOS and run s25-iauth-off.bat."
-        tweaks=$(value ikernel-tweaks)
-        [ -n "$tweaks" ] || { [ -e "$JB/.oneios_tweaks_enabled" ] && tweaks=1; }
-        case "$tweaks" in
-            1|true|yes) say "     Tweaks are on, so it also loads into Settings now." ;;
-            *) say "     Tweaks are off, so it does not load now." ;;
-        esac
+        if ! loads_tweaks; then
+            fix "iauth is installed, but runtime $(version) cannot load it. Install 0.1.120.1-s25.6, or run s25-iauth-off.bat."
+        elif [ "$(value ikernel-jailbreak)" = 1 ] && [ "$(value ikernel-tweaks)" = 1 ]; then
+            say "ok   iauth $(iauth_version) is installed and does the sign-in"
+        else
+            fix "iauth is installed but turned off. Stop iOS and run s25-iauth-on.bat (or s25-iauth-off.bat)."
+        fi
     else
-        say "ok   iauth is not installed"
+        say "ok   iauth is not installed; OneiOS's own sign-in is used"
     fi
     [ "$bad" = 0 ] && say "DONE. Nothing to fix." || say "DONE. See the FIX lines."
 }
@@ -227,7 +316,6 @@ EOF
 
 # Takes iauth (dev.idroid.ext.appleauth) out of the stopped iOS without Sileo or dpkg. Its files are moved to
 # $D/iauth-removed, not deleted. Other packages, the iOS data and the signed-in accounts stay as they are.
-IAUTH=dev.idroid.ext.appleauth
 iauth_off() {
     [ "$(id -u)" = 0 ] || die "this needs root: KernelSU > Superuser > Shell > allow"
     [ -d "$ROOT/private/var" ] || die "no prepared iKernel iOS on this phone"
@@ -326,12 +414,14 @@ case "${1:-}" in
     status) status ;;
     ios-log) ios_log ;;
     signin-check) signin_check ;;
+    iauth-on) ready; iauth_on "${2:-}" "${3:-}" ;;
     iauth-off) iauth_off ;;
+    signin-report) signin_report ;;
     signin-kit) signin_kit ;;
     heat) heat ;;
     cellular-on) ready; cellular_on "${2:-}"; say "DONE. Start iOS, wait a minute, then turn Wi-Fi off in iOS and open a page." ;;
     cellular-off) ready; change native-cellular 0; say "DONE. Mobile data in iOS is off again." ;;
     jailbreak-on) ready; jailbreak_on "${2:-}" ;;
     jailbreak-off) ready; change ikernel-jailbreak 0; say "DONE. Sileo and its packages stay on the phone but no longer load." ;;
-    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, signin-kit, iauth-off, heat, ios-log" ;;
+    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, signin-kit, iauth-on PACKAGE, iauth-off, signin-report, heat, ios-log" ;;
 esac

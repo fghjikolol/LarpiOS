@@ -138,7 +138,7 @@ jobs:
       - name: Put them into the official 0.1.120 package
         env:
           # OneOS drops what follows the "-" and replaces an equal version by the official release. .1 is above 0.1.120.
-          VERSION: 0.1.120.1-s25.5
+          VERSION: 0.1.120.1-s25.6
         run: |
           set -euo pipefail
           name=oneios-runtime-0.1.120-arm64.tar.zst
@@ -165,6 +165,21 @@ jobs:
             grep -F 'ready (runtime anisette)' "$t/say" > /dev/null
             cmp "$t/out/payload/lib/liboneios-appleid.dylib" "$RUNNER_TEMP/s25/liboneios-appleid.dylib"
           done
+          # The same step with iauth installed: its services start, ours on the same port does not.
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/iauth.deb" \
+            https://github.com/tiann/iauth/releases/download/v0.4.5/dev.idroid.ext.appleauth_0.4.5_iphoneos-arm64.deb
+          echo "f0515b90b725b8bb828fd84357e3c01e8525ab58939c2740cf605046bd7d59b6  $RUNNER_TEMP/iauth.deb" | sha256sum -c
+          mkdir -p "$t/root/private"
+          ar p "$RUNNER_TEMP/iauth.deb" data.tar.gz | tar xz -C "$t/root/private"
+          "$ONEIOS_TOOL" sapd native --image "$t/image" --root "$t/root" --out "$t/out" --runtime "$t/runtime" \
+            --jailbreak 1 --tweaks 1
+          grep -qx 'akd auth' "$t/out/payload/tweak-daemons"
+          python3 - "$t/out/launchd.plist" <<'PY'
+          import plistlib, sys
+          jobs = plistlib.load(open(sys.argv[1], "rb"))["LaunchDaemons"].values()
+          labels = {j["Label"] for j in jobs}
+          assert {"dev.idroid.ext.anisetted", "dev.idroid.ext.nacd"} <= labels and "com.oneios.anisetted" not in labels, labels
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oneios-runtime-s25
