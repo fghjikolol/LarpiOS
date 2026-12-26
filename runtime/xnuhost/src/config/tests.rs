@@ -2584,7 +2584,7 @@ fn session_mode() {
     // takeover line only when not the default (takeover-reclaim=1, keep); words xnuhost does not take are refused.
     let mut c = Config::new();
     assert!(c.takeover_reclaim && c.takeover_swappiness.is_none());
-    assert!(!c.s25_case_cpu_cap);
+    assert!(c.s25_case_cpu_cap);
     assert!(c.set("s25-case-cpu-cap", "1").is_ok() && c.s25_case_cpu_cap);
     assert!(c.set("s25-case-cpu-cap", "2").is_err());
     assert!(c.set("s25-case-cpu-cap", "0").is_ok() && !c.s25_case_cpu_cap);

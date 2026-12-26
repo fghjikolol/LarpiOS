@@ -1491,7 +1491,7 @@ impl Config {
             touch_rim_mm: 0,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
-            s25_case_cpu_cap: false,
+            s25_case_cpu_cap: true,
             takeover_reclaim: true,
             takeover_swappiness: None,
             host_info: false,
