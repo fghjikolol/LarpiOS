@@ -100,6 +100,7 @@ typedef void (^OkErr)(BOOL, NSError *);
 @interface TestAccount : NSObject
 @property TestType *accountType;
 @property TestAccount *parentAccount;
+@property NSString *identifier;
 @end
 @implementation TestAccount
 @end
@@ -360,22 +361,33 @@ int main(void) {
                 @synchronized(sem) { answers++; good = good && !e; }
                 dispatch_semaphore_signal(sem);
             };
+            // Orders from Apple's servers share one run: a new registration, five waits, and then an error.
+            __block int kept = 0, ended = 0;
+            OkErr order = ^(BOOL y, NSError *e) {
+                @synchronized(sem) {
+                    answers++;
+                    kept += y && !e;
+                    ended += !y && e.code == -8004;
+                }
+                dispatch_semaphore_signal(sem);
+            };
+            void (^reset)(NSError *) = ^(NSError *e) { order(!e, e); };
             AKNativeAnisetteService *n = [AKNativeAnisetteService new];
             AKAnisetteProvisioningService *s = [AKAnisetteProvisioningService new];
             AKAnisetteProvisioningController *c = [AKAnisetteProvisioningController new];
             [n fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:data];
             [n provisionAnisetteWithCompletion:ok];
-            [n syncAnisetteWithSIMData:nil completion:ok];
-            [n eraseAnisetteWithCompletion:ok];
+            [n syncAnisetteWithSIMData:nil completion:order];
+            [n eraseAnisetteWithCompletion:order];
             [n legacyAnisetteDataForDSID:nil withCompletion:data];
             [s fetchAnisetteDataForContext:nil provisionIfNecessary:YES withCompletion:data];
             [s fetchAnisetteDataAndProvisionIfNecessary:YES device:nil completion:data];
             [s provisionAnisetteForContext:nil withCompletion:ok];
             [s provisionAnisetteForDevice:nil completion:ok];
-            [s syncAnisetteForContext:nil withSIMData:nil completion:ok];
-            [s syncAnisetteWithSIMData:nil device:nil completion:ok];
-            [s eraseAnisetteForDevice:nil completion:ok];
-            [s resetDeviceIdentityWithCompletion:done];
+            [s syncAnisetteForContext:nil withSIMData:nil completion:order];
+            [s syncAnisetteWithSIMData:nil device:nil completion:order];
+            [s eraseAnisetteForDevice:nil completion:order];
+            [s resetDeviceIdentityWithCompletion:reset];
             [s setTimeAdjustmentWithServerTime:nil completion:^(uint64_t t, NSError *e) { ok(t != 0, e); }];
             [s legacyAnisetteDataForDSID:nil device:nil completion:data];
             [s legacyAnisetteDataForContext:nil DSID:nil withCompletion:data];
@@ -383,15 +395,15 @@ int main(void) {
             [c fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:data];
             [c _fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:data];
             [c legacyAnisetteDataForDSID:nil withCompletion:data];
-            [c syncWithSIMData:nil completion:ok];
-            [c eraseWithCompletion:ok];
-            [c resetDeviceIdentityWithCompletion:done];
+            [c syncWithSIMData:nil completion:order];
+            [c eraseWithCompletion:order];
+            [c resetDeviceIdentityWithCompletion:reset];
             [c setTimeAdjustmentWithServerTime:nil completion:done];
             [c provisionWithCompletion:ok];
             for (int i = 0; i < 25; i++)
                 CHECK(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
-            CHECK(answers == 25 && good);
-            CHECK(g_reprovisions == 1);  // asked five times within 15 s
+            CHECK(answers == 25 && good && kept == 8 && ended == 1);
+            CHECK(g_reprovisions == 1);  // asked nine times
             NSError *e = nil;
             CHECK([c anisetteDataWithError:&e] && !e && [c anisetteDataForURLRequest:nil error:&e] && !e);
             CHECK([c fetchAnisetteDataAndProvisionIfNecessary:YES error:&e] && !e);
@@ -414,12 +426,13 @@ int main(void) {
             g_provider_down = 0;
         }
 
-        // Renewals: a person always gets through, Find My never, and others at most every five minutes.
+        // Renewals: a person always gets through, Find My never, and others once a minute for each account.
         ACDAccountStore *store = [ACDAccountStore new];
         store.client = [TestClient new];
         TestAccount *account = [TestAccount new];
         account.accountType = [TestType new];
         account.accountType.identifier = @"com.apple.account.AppleAccount";
+        account.identifier = @"one";
         __block long result = -1;
         void (^done)(NSNumber *, NSError *) = ^(NSNumber *v, NSError *) { result = v.longValue; };
         NSDictionary *force = @{@"ShouldForce" : @YES, @"Reason" : @"x"};
@@ -430,15 +443,20 @@ int main(void) {
             store.client.bundleID = @"com.apple.cloudd";
             [store renewCredentialsForAccount:account options:force completion:done];
             CHECK(store.renewed == 1 && result == 0 && [store.lastOptions isEqual:@{@"Reason" : @"x"}]);
+            for (int i = 1; i <= 6; i++) {
+                [store renewCredentialsForAccount:account options:force completion:done];
+                CHECK(store.renewed == 1 && result == (i <= 5 ? 0 : 1));
+            }
+            account.identifier = @"two";
             [store renewCredentialsForAccount:account options:force completion:done];
-            CHECK(store.renewed == 1 && result == 1);
+            CHECK(store.renewed == 2 && result == 0);
             store.client.bundleID = @"com.apple.Preferences";
             [store renewCredentialsForAccount:account options:force completion:done];
-            CHECK(store.renewed == 2 && result == 0 && [store.lastOptions isEqual:force]);
+            CHECK(store.renewed == 3 && result == 0 && [store.lastOptions isEqual:force]);
             store.client.bundleID = @"com.apple.findmydeviced";
             account.accountType.identifier = @"com.apple.account.Google";
             [store renewCredentialsForAccount:account options:force completion:done];
-            CHECK(store.renewed == 3);
+            CHECK(store.renewed == 4);
         }
         printf("test_signin_compat (%s): ok\n", me.c_str());
     }

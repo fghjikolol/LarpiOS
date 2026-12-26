@@ -102,11 +102,36 @@ static inline int oneios_appleid_wants_icloud_login_c(const char *progname)
            !strcmp(progname, "accountsd") || !strcmp(progname, "ind") || !strcmp(progname, "familycircled");
 }
 
-/* Hosts of the Apple Account sign-in (GrandSlam). */
+/* Hosts of the Apple Account sign-in (GrandSlam and its web pages, which must see the same device). */
 static inline int oneios_host_is_gsa_c(const char *host)
 {
+    static const char kPages[] = ".appleid.apple.com";
+    size_t n = host ? strlen(host) : 0u;
     return host && (!strcasecmp(host, "gsa.apple.com") || !strcasecmp(host, "gsas.apple.com") ||
-                    !strcasecmp(host, "idmsa.apple.com"));
+                    !strcasecmp(host, "idmsa.apple.com") || !strcasecmp(host, kPages + 1) ||
+                    (n > sizeof(kPages) - 1u && !strcasecmp(host + (n - (sizeof(kPages) - 1u)), kPages)));
+}
+
+/*
+ * Apple's servers can answer a sign-in with "register this device again" or "sync". AuthKit does so and sends the same
+ * request once more, for as long as it hears that this went well. What to answer to the next such order: 0 register the
+ * device again, a positive number the seconds to wait before the known identity is given again (a new one each time is
+ * only refused), -1 an error, which ends the sign-in. A minute without an order ends the run. The numbers are iauth's.
+ */
+struct oneios_order_run {
+    long long last_ms;
+    int count;
+};
+static inline int oneios_order_answer_c(struct oneios_order_run *run, long long now_ms)
+{
+    if (run->last_ms == 0 || now_ms - run->last_ms > 60000)
+        run->count = 0;
+    run->last_ms = now_ms;
+    if (++run->count > 6) {
+        run->count = 0;
+        return -1;
+    }
+    return run->count == 1 ? 0 : 1 << (run->count - 2);
 }
 
 /* icloud.com, icloud.com.cn and their subdomains, and nothing that only ends in the same letters. */

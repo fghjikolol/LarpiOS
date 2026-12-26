@@ -25,6 +25,7 @@
 
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
+#import <os/lock.h>
 #import <os/log.h>
 #import <pthread.h>
 #include <stdlib.h>
@@ -420,13 +421,36 @@ void give_data(DataReply reply) {
   });
 }
 
-void give_registered(OkReply reply, bool again) {
+void give_registered(OkReply reply) {
   if (!reply) return;
   OkReply cb = [reply copy];
   in_background(^{
-    bool ok = (again ? oneios_signin_reprovision() : oneios_signin_anisette_headers()) != nil;
+    bool ok = oneios_signin_anisette_headers() != nil;
     cb(ok, ok ? nil : no_anisette());
   });
+}
+
+// An order from Apple's servers to register or sync this device, in whichever of its forms.
+void carry_out_order(void (^done)(BOOL)) {
+  static oneios_order_run run;
+  static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+  os_unfair_lock_lock(&lock);
+  const int answer = oneios_order_answer_c(&run, (long long)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000ULL));
+  os_unfair_lock_unlock(&lock);
+  os_log(OS_LOG_DEFAULT, "OneiOSSignIn: Apple asked for this device's registration again: %{public}d", answer);
+  if (answer <= 0) {
+    in_background(^{ done(answer == 0 && oneios_signin_reprovision() != nil); });
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, answer * (int64_t)NSEC_PER_SEC),
+                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                   @autoreleasepool { done(oneios_signin_anisette_headers() != nil); }
+                 });
+}
+void give_order(OkReply reply) {
+  if (!reply) return;
+  OkReply cb = [reply copy];
+  carry_out_order(^(BOOL ok) { cb(ok, ok ? nil : no_anisette()); });
 }
 
 void data_2(id, SEL, id, DataReply cb) { give_data(cb); }
@@ -436,16 +460,16 @@ void data_bool_obj(id, SEL, BOOL, id, DataReply cb) { give_data(cb); }
 id data_now(id, SEL, NSError *__autoreleasing *err) { return anisette_now(err); }
 id data_now_obj(id, SEL, id, NSError *__autoreleasing *err) { return anisette_now(err); }
 id data_now_bool(id, SEL, BOOL, NSError *__autoreleasing *err) { return anisette_now(err); }
-void provision_1(id, SEL, OkReply cb) { give_registered(cb, false); }
-void provision_2(id, SEL, id, OkReply cb) { give_registered(cb, false); }
-void erase_1(id, SEL, OkReply cb) { give_registered(cb, true); }
-void erase_2(id, SEL, id, OkReply cb) { give_registered(cb, true); }
-void sync_2(id, SEL, id, OkReply cb) { reply_ok_bool_async(cb, YES); }
-void sync_3(id, SEL, id, id, OkReply cb) { reply_ok_bool_async(cb, YES); }
+void provision_1(id, SEL, OkReply cb) { give_registered(cb); }
+void provision_2(id, SEL, id, OkReply cb) { give_registered(cb); }
+void erase_1(id, SEL, OkReply cb) { give_order(cb); }
+void erase_2(id, SEL, id, OkReply cb) { give_order(cb); }
+void sync_2(id, SEL, id, OkReply cb) { give_order(cb); }
+void sync_3(id, SEL, id, id, OkReply cb) { give_order(cb); }
 void reset_1(id, SEL, void (^reply)(NSError *)) {
   if (!reply) return;
   void (^cb)(NSError *) = [reply copy];
-  in_background(^{ cb(oneios_signin_reprovision() ? nil : no_anisette()); });
+  carry_out_order(^(BOOL ok) { cb(ok ? nil : no_anisette()); });
 }
 void time_client(id, SEL, id, void (^cb)(NSError *)) { reply_ok_err_async(cb); }
 // The service's own block has the adjusted time first.
@@ -884,7 +908,6 @@ typedef void (*acd_renew_fn)(id, SEL, id, id, id);
 SIGNIN_SLOT(acd_renew);
 void hook_acd_renew(id self, SEL _cmd, id account, id options, id completion) {
   auto orig = reinterpret_cast<acd_renew_fn>(g_orig_acd_renew);
-  static int64_t last_ok_s;
   NSString *type = acct_type_ident(account);
   id parent = [account respondsToSelector:sel_registerName("parentAccount")]
                   ? ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"))
@@ -908,10 +931,27 @@ void hook_acd_renew(id self, SEL _cmd, id account, id options, id completion) {
   bool find_my = [who containsString:@"findmy"] || [who containsString:@"searchpartyd"];
   bool person = [who containsString:@"Preferences"] || [who containsString:@"Setup"] || [who containsString:@"PurpleBuddy"];
   int64_t now = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000000LL;
-  int64_t last = __atomic_load_n(&last_ok_s, __ATOMIC_RELAXED);
+  // Each account's last renewal, and how many requests were answered from it. A first sign-in renews several accounts
+  // in a row: "rejected" for the second, because of the first, ends it. Only somebody who asks in a loop gets that.
+  static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *renewed;
+  static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+  NSString *ident = [account respondsToSelector:sel_registerName("identifier")]
+                        ? str_or_nil(((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("identifier")))
+                        : nil;
+  long answered = 0;
+  if (!person && !find_my && ident) {
+    os_unfair_lock_lock(&lock);
+    NSArray<NSNumber *> *last = renewed[ident];
+    if (last && now - last[0].longLongValue < 60) {
+      answered = last[1].longValue + 1;
+      renewed[ident] = @[ last[0], @(answered) ];
+    }
+    os_unfair_lock_unlock(&lock);
+  }
   void (^cb)(NSNumber *, NSError *) = [completion copy];
-  if (find_my || (!person && last != 0 && now - last < 300)) {
-    if (cb) cb(@1, nil);  // ACAccountCredentialRenewResultRejected: the client backs off
+  if (find_my || answered > 0) {
+    // ACAccountCredentialRenewResultRenewed: it was, just now. Rejected: the client backs off.
+    if (cb) cb(find_my || answered > 5 ? @1 : @0, nil);
     return;
   }
   if (!person && [options isKindOfClass:[NSDictionary class]] && ((NSDictionary *)options)[@"ShouldForce"]) {
@@ -920,8 +960,12 @@ void hook_acd_renew(id self, SEL _cmd, id account, id options, id completion) {
     options = m;
   }
   orig(self, _cmd, account, options, ^(NSNumber *result, NSError *err) {
-    if ([result respondsToSelector:@selector(longValue)] && [result longValue] == 0 && !err)
-      __atomic_store_n(&last_ok_s, now, __ATOMIC_RELAXED);
+    if (ident && [result respondsToSelector:@selector(longValue)] && [result longValue] == 0 && !err) {
+      os_unfair_lock_lock(&lock);
+      if (!renewed) renewed = [NSMutableDictionary new];
+      renewed[ident] = @[ @(now), @0 ];
+      os_unfair_lock_unlock(&lock);
+    }
     if (cb) cb(result, err);
   });
 }

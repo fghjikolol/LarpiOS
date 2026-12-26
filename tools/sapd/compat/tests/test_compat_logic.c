@@ -226,6 +226,16 @@ static void test_icloud_login(void)
     assert(oneios_host_is_gsa_c("gsa.apple.com") && oneios_host_is_gsa_c("GSAS.apple.com"));
     assert(!oneios_host_is_gsa_c("gsa.apple.com.example.org") && !oneios_host_is_gsa_c("apple.com") &&
            !oneios_host_is_gsa_c(NULL));
+    assert(oneios_host_is_gsa_c("appleid.apple.com") && oneios_host_is_gsa_c("account.appleid.apple.com") &&
+           !oneios_host_is_gsa_c(".appleid.apple.com") && !oneios_host_is_gsa_c("myappleid.apple.com"));
+    {
+        struct oneios_order_run run = {0, 0};
+        const int want[] = {0, 1, 2, 4, 8, 16, -1, 0};
+        for (int i = 0; i < 8; i++)
+            assert(oneios_order_answer_c(&run, 1000 + i * 20000) == want[i]);
+        assert(oneios_order_answer_c(&run, 1000 + 7 * 20000 + 60000) == 1);
+        assert(oneios_order_answer_c(&run, 1000 + 7 * 20000 + 120001) == 0);
+    }
     assert(oneios_host_is_icloud_c("icloud.com") && oneios_host_is_icloud_c("p52-setup.icloud.com") &&
            oneios_host_is_icloud_c("setup.icloud.com.cn"));
     assert(!oneios_host_is_icloud_c("noticloud.com") && !oneios_host_is_icloud_c("icloud.com.example.org") &&

@@ -279,10 +279,12 @@ line `sapd[nac]: per-device identity bound (uuid=… serial=…)` records it.
 (`ONEIOS_NAC_URL`), or over `oneios-anisetted`'s relay when sapd does not run. One signature gets 25 seconds at most.
 Without one the header is left out, Apple refuses the login and Settings says so. The same shim puts
 one device identity, the one the Anisette data belongs to, on the GrandSlam and iCloud requests, and lets sign-out
-finish without `backupd` and Find My. The hooks are ported from `tiann/iauth@88c16e9` (GPL-3.0-or-later,
+finish without `backupd` and Find My. The hooks are ported from `tiann/iauth@88c16e9` and v0.4.5 (GPL-3.0-or-later,
 `tools/sapd/compat/OneiOSSignInCompat.mm`). All ways in which AuthKit fetches, renews or resets the device's
 registration are answered from `oneios-anisetted`. None is left to Apple's code, which waits for a Secure Enclave for
-ever; when the service does not answer, AuthKit gets its own error. iCloud Drive stays off in `accountsd`: `bird` needs file ACLs, which
+ever; when the service does not answer, AuthKit gets its own error. When Apple keeps asking for a new registration, the
+first order gets one, the next five the same identity after longer and longer waits, and then the sign-in ends with an
+error. With iauth installed and loaded (docs/jailbreak.md), its hooks and service do all of this instead. iCloud Drive stays off in `accountsd`: `bird` needs file ACLs, which
 iKernel does not keep. `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns all of it off. **Compiled and host-tested only, not
 booted.** iauth itself reports it working on iDroid.
 
