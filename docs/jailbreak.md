@@ -12,8 +12,8 @@ This subsystem is ported from upstream [`tiann/iDroid#1381`](https://github.com/
 and adapted to OneiOS's opt-in configuration, Rust build interface, and security boundaries.
 
 > **Status:** Host-tested only (14 standalone unit tests passing across `runtime/ikernel/src/jailbreak.rs` and
-> `tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`). Not yet wired into `ikernel` or phone-booted on the Galaxy
-> S24 Ultra.
+> `tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`). Tweak loading and package services are connected and tested on
+> a computer; they have not run on a phone yet.
 
 ## Opt-In Gates (Default Off)
 
@@ -155,12 +155,40 @@ at copy time. The bootstrap's patched `uicache` (see above) is what the app's ow
 
 When both `jailbreak` and `tweaks` are opted in:
 
-1. `ikernel` checks whether the executable is SpringBoard (`/System/Library/CoreServices/SpringBoard.app/SpringBoard`)
-   or a foreground UIKit `.app/` bundle (excluding `.appex/` extensions and system daemons).
+1. `ikernel` checks whether the executable is SpringBoard (`/System/Library/CoreServices/SpringBoard.app/SpringBoard`),
+   a foreground UIKit `.app/` bundle (excluding `.appex/` extensions), or a system service that an installed tweak names
+   (see below).
 2. `ikernel` only injects `/var/jb/usr/lib/TweakInject.dylib` (or fallback `/var/jb/usr/lib/ellekit/libinjector.dylib`)
    when the injector exists **and** at least one third-party `.dylib` is present in `/var/jb/usr/lib/TweakInject` or
    `/var/jb/Library/MobileSubstrate/DynamicLibraries`.
-3. Every injected process is flagged `Proc::tweak_injected = true` in the process table.
+3. Every process remembers what it was started with, for the code-signing flags and for its crashes.
+
+### System services and package services
+
+`oneios-tool sapd native` runs before each start of iOS and looks at what is installed under `/var/jb`
+(`tools/oneios-tool/crates/oneios-sapd/src/packages.rs`, after iDroid's `pkgjobs.go`):
+
+- **Services of packages.** Every plist in `/var/jb/Library/LaunchDaemons` becomes a launchd job of that session. It needs
+  a `Label` and a program with an absolute path. `Disabled` ones, and ones with a label or Mach service that another job
+  has, are left out, with the reason in the log. A new package's service runs from the next start of iOS.
+- **Tweaks for system services.** A tweak that names executables (`Filter`, `Executables`) is loaded into those system
+  services too. The names go to `ikernel` in `/private/var/oneios/native-sapd/tweak-daemons`, at most 64. `launchd` is
+  never one of them. A service that crashes three times with tweaks starts without them until the next start of iOS.
+
+### iauth
+
+[iauth](https://github.com/tiann/iauth) works when its package is installed and both gates are on. Its Anisette service
+then takes port 6969, OneiOS's own (`com.oneios.anisetted`) does not start, and OneiOS's Apple Account shims stay out of
+the services that iauth names. Without iauth, or with tweaks off, OneiOS's own sign-in is used as before.
+
+With iOS stopped, on the phone:
+
+```sh
+oneios-tool phone ikernel jailbreak-local --local /data/local/tmp/oneios --package iauth.deb
+```
+
+It installs a rootless `.deb` without starting iOS and records it as `dpkg` does, so Sileo can update or remove it. A
+package with maintainer scripts, a file outside `/var/jb`, or a file of another package is refused.
 
 ### Automatic Safe Mode Recovery
 

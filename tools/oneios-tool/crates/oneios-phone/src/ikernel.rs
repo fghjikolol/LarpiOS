@@ -287,6 +287,9 @@ pub enum Command {
         /// Install this `jb.tar.gz` and turn the jailbreak on
         #[arg(long, value_name = "FILE", conflicts_with = "off")]
         archive: Option<PathBuf>,
+        /// Install this rootless `.deb` into the installed jailbreak, without scripts and without starting iOS
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["off", "archive"])]
+        package: Option<PathBuf>,
         /// Turn it off. The installed packages stay on the phone
         #[arg(long)]
         off: bool,
@@ -2516,15 +2519,16 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         let change = if *auto { Some(0) } else { gib.map(|n| n.get()) };
         return prepare_v54::storage::local(stage, change, *json).map(|_| 0);
     }
-    if let Command::JailbreakLocal { local, archive, off } = &command {
+    if let Command::JailbreakLocal { local, archive, package, off } = &command {
         use prepare_v54::jailbreak::{self, Action};
         if serial.is_some() {
             bail!("jailbreak-local works on the phone itself, without --serial");
         }
-        let action = match archive {
-            Some(file) => Action::Install(file),
-            None if *off => Action::Off,
-            None => Action::Status,
+        let action = match (archive, package) {
+            (Some(file), _) => Action::Install(file),
+            (None, Some(file)) => Action::Package(file),
+            (None, None) if *off => Action::Off,
+            (None, None) => Action::Status,
         };
         return jailbreak::local(local, &action).map(|_| 0);
     }
