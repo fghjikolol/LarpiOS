@@ -30,7 +30,7 @@ ready() {
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
         0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*|0.1.120.1-s25.[1-9]*) ;;
-        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.6 in the OneOS app first." ;;
+        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.7 in the OneOS app first." ;;
     esac
 }
 
@@ -80,7 +80,7 @@ cellular_on() {
     esac
     if [ -n "$slot" ]; then
         case "$(version)" in
-            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.6 in the OneOS app first." ;;
+            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.7 in the OneOS app first." ;;
             0.1.117-*|0.1.120-*|0.1.120.1-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
         esac
     else
@@ -144,6 +144,7 @@ status() {
     say "/var/jb: $([ -x "$JB/usr/bin/dpkg" ] && echo complete || echo "not installed")"
     say "modem version for iOS: $(sed -n 's/^baseband_version=//p' "$ROOT/System/Library/Caches/idroid/identity" 2>/dev/null)"
     say "modem version now: $(getprop gsm.version.baseband 2>/dev/null)"
+    say "place that iOS starts from: $([ -s "$D/control/base/last-location" ] && echo "saved at the last switch" || echo none)"
     say "data SIM and state: $(getprop gsm.sim.state 2>/dev/null) / $(getprop gsm.network.type 2>/dev/null)"
     [ -f "$ROOT/private/var/tmp/oneios-uicache.log" ] && { say "-- uicache"; tail -n 20 "$ROOT/private/var/tmp/oneios-uicache.log"; }
 }
@@ -167,7 +168,7 @@ iauth_version() {
 
 # Installs iauth (github.com/tiann/iauth) into the stopped iOS, with the jailbreak that it needs, and turns both on.
 iauth_on() {
-    loads_tweaks || die "runtime $(version) cannot load iauth. Install oneios-runtime-0.1.120.1-s25.6 in the OneOS app first."
+    loads_tweaks || die "runtime $(version) cannot load iauth. Install oneios-runtime-0.1.120.1-s25.7 in the OneOS app first."
     [ -f "$1" ] || die "no iauth package at $1"
     if [ ! -x "$JB/usr/bin/dpkg" ] || [ ! -f "$JB/.oneios_jb_enabled" ]; then
         [ -n "${2:-}" ] || die "the jailbreak is not installed. Run s25-jailbreak-on.bat first."
@@ -238,10 +239,10 @@ signin_check() {
     kit=$D/sapd-kit
     img=$D/image/kernel.kc.gpuaddon
     case "$(version)" in
-        0.1.120.1-s25.3) fix "runtime 0.1.120.1-s25.3 can load for ever after the password. Install 0.1.120.1-s25.6." ;;
+        0.1.120.1-s25.[1-6]) fix "runtime $(version): iOS takes the phone for offline and refuses the sign-in. Install 0.1.120.1-s25.7." ;;
         0.1.120.1-s25.*) say "ok   runtime $(version)" ;;
-        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.6." ;;
-        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.6." ;;
+        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.7." ;;
+        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.7." ;;
     esac
     where=; signer=0
     # An image add-on that has the sign-in service is used before the kit.
@@ -263,7 +264,7 @@ signin_check() {
     [ -z "$off" ] || fix "turned off in xnuhost.conf: $off"
     if [ -f "$JB/usr/lib/TweakInject/AuthCompat.dylib" ] || [ -f "$JB/usr/libexec/idroid-anisetted" ]; then
         if ! loads_tweaks; then
-            fix "iauth is installed, but runtime $(version) cannot load it. Install 0.1.120.1-s25.6, or run s25-iauth-off.bat."
+            fix "iauth is installed, but runtime $(version) cannot load it. Install 0.1.120.1-s25.7, or run s25-iauth-off.bat."
         elif [ "$(value ikernel-jailbreak)" = 1 ] && [ "$(value ikernel-tweaks)" = 1 ]; then
             say "ok   iauth $(iauth_version) is installed and does the sign-in"
         else

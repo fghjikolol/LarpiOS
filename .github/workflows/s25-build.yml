@@ -79,7 +79,9 @@ jobs:
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
           echo "ONEIOS_TOOL=$PWD/tools/oneios-tool/target/release/oneios-tool" >> "$GITHUB_ENV"
       - name: Packet data tests
-        run: sh runtime/tests/pdn.sh
+        run: |
+          sh runtime/tests/pdn.sh
+          sh runtime/scripts/test-last-location.sh
       - name: Pinned references
         run: scripts/setup/get-references.sh virglrenderer XnuPrelink
       - name: Build ikernel
@@ -138,7 +140,7 @@ jobs:
       - name: Put them into the official 0.1.120 package
         env:
           # OneOS drops what follows the "-" and replaces an equal version by the official release. .1 is above 0.1.120.
-          VERSION: 0.1.120.1-s25.6
+          VERSION: 0.1.120.1-s25.7
         run: |
           set -euo pipefail
           name=oneios-runtime-0.1.120-arm64.tar.zst
