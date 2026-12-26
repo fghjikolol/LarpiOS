@@ -136,7 +136,8 @@ jobs:
           path: ${{ runner.temp }}/s25
       - name: Put them into the official 0.1.120 package
         env:
-          VERSION: 0.1.120-s25.2
+          # OneOS drops what follows the "-" and replaces an equal version by the official release. .1 is above 0.1.120.
+          VERSION: 0.1.120.1-s25.3
         run: |
           set -euo pipefail
           name=oneios-runtime-0.1.120-arm64.tar.zst

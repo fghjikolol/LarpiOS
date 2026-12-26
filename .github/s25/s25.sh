@@ -27,8 +27,8 @@ ready() {
     [ -f "$CONF" ] && [ -d "$ROOT/private/var" ] || die "no prepared iKernel iOS on this phone"
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
-        0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*) ;;
-        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120-s25.2 in the OneOS app first." ;;
+        0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*|0.1.120.1-s25.[1-9]*) ;;
+        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.3 in the OneOS app first." ;;
     esac
 }
 
@@ -78,8 +78,8 @@ cellular_on() {
     esac
     if [ -n "$slot" ]; then
         case "$(version)" in
-            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120-s25.2 in the OneOS app first." ;;
-            0.1.117-*|0.1.120-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
+            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.3 in the OneOS app first." ;;
+            0.1.117-*|0.1.120-*|0.1.120.1-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
         esac
     else
         say "Could not tell which SIM has mobile data. With two SIMs, run: sh s25.sh cellular-on 1   (or 2)"
@@ -150,9 +150,9 @@ signin_check() {
     img=$D/image/kernel.kc.gpuaddon
     menu="OneOS > FairPlay, Apple ID and SAPD > Fetch and place"
     case "$(version)" in
-        0.1.120-s25.1) fix "runtime 0.1.120-s25.1 can hang at sign-in. Install 0.1.120-s25.2." ;;
-        0.1.120-s25.*) say "ok   runtime $(version)" ;;
-        *) fix "runtime $(version) is not one with iCloud sign-in. Install 0.1.120-s25.2." ;;
+        0.1.120.1-s25.*) say "ok   runtime $(version)" ;;
+        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.3." ;;
+        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.3." ;;
     esac
     where=; signer=0
     # An image add-on that has the sign-in service is used before the kit.
