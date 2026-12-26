@@ -20,10 +20,9 @@ jobs:
       - name: Apple's files
         run: |
           set -euo pipefail
-          s=tools/sapd/target/release/sapd
-          export LD_LIBRARY_PATH="$PWD/out/unicorn/host"
-          mkdir -p "$RUNNER_TEMP/x86"
-          "$s" assets fetch --flavor macos "$RUNNER_TEMP/x86"
+          mkdir -p "$RUNNER_TEMP/x86" "$RUNNER_TEMP/kit"
+          tools/oneios-tool/target/release/oneios-tool sapd kit-fetch --out "$RUNNER_TEMP/kit" 2>&1 | tail -25
+          cp -a "$RUNNER_TEMP/kit/sapd-home/." "$RUNNER_TEMP/x86/"
           cp -a "$RUNNER_TEMP/x86" "$RUNNER_TEMP/arm"
           tools/oneios-tool/target/release/oneios-tool sapd nac-fetch --out "$RUNNER_TEMP/arm/fp-engines" 2>&1 | tail -5 || echo "::error::nac-fetch failed"
           find "$RUNNER_TEMP/x86" "$RUNNER_TEMP/arm" -type f | xargs ls -la
