@@ -28,7 +28,7 @@ ready() {
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
         0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*|0.1.120.1-s25.[1-9]*) ;;
-        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.3 in the OneOS app first." ;;
+        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.4 in the OneOS app first." ;;
     esac
 }
 
@@ -78,7 +78,7 @@ cellular_on() {
     esac
     if [ -n "$slot" ]; then
         case "$(version)" in
-            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.3 in the OneOS app first." ;;
+            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.4 in the OneOS app first." ;;
             0.1.117-*|0.1.120-*|0.1.120.1-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
         esac
     else
@@ -149,9 +149,10 @@ signin_check() {
     kit=$D/sapd-kit
     img=$D/image/kernel.kc.gpuaddon
     case "$(version)" in
+        0.1.120.1-s25.3) fix "runtime 0.1.120.1-s25.3 can load for ever after the password. Install 0.1.120.1-s25.4." ;;
         0.1.120.1-s25.*) say "ok   runtime $(version)" ;;
-        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.3." ;;
-        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.3." ;;
+        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.4." ;;
+        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.4." ;;
     esac
     where=; signer=0
     # An image add-on that has the sign-in service is used before the kit.

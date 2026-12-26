@@ -280,7 +280,9 @@ line `sapd[nac]: per-device identity bound (uuid=… serial=…)` records it.
 Without one the header is left out, Apple refuses the login and Settings says so. The same shim puts
 one device identity, the one the Anisette data belongs to, on the GrandSlam and iCloud requests, and lets sign-out
 finish without `backupd` and Find My. The hooks are ported from `tiann/iauth@88c16e9` (GPL-3.0-or-later,
-`tools/sapd/compat/OneiOSSignInCompat.mm`). iCloud Drive stays off in `accountsd`: `bird` needs file ACLs, which
+`tools/sapd/compat/OneiOSSignInCompat.mm`). All ways in which AuthKit fetches, renews or resets the device's
+registration are answered from `oneios-anisetted`. None is left to Apple's code, which waits for a Secure Enclave for
+ever; when the service does not answer, AuthKit gets its own error. iCloud Drive stays off in `accountsd`: `bird` needs file ACLs, which
 iKernel does not keep. `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns all of it off. **Compiled and host-tested only, not
 booted.** iauth itself reports it working on iDroid.
 

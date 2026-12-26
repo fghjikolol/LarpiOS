@@ -2473,6 +2473,8 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
     }
     oneios_in_anisette_fetch--;
 
+    if (is_main && status == 0)
+        return nil; /* cut off after 250 ms: that must not make the next background request fail at once */
     if (status == 0 || status == 503) {
         pthread_mutex_lock(&oneios_ani_cb_mu);
         (void)oneios_backoff_record_failure(&oneios_ani_cb, oneios_monotonic_ms(), 2000LL, 16000LL);
@@ -2634,6 +2636,13 @@ static BOOL oneios_apc_data_comp_hooked;
 static BOOL oneios_apc_req_comp_hooked;
 static BOOL oneios_ams_headers_type_hooked;
 
+/* AuthKit's own error for missing Anisette data. Apple's code is not asked instead: it needs a Secure Enclave, and
+ * where there is none its answer never comes, so Settings would spin for ever. */
+static NSError *oneios_no_anisette_error(void)
+{
+    return [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
+}
+
 /* AKAnisetteProvisioningService attestationDataForRequestData:completion: -> AKBAAAttestationData */
 static void oneios_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
 {
@@ -2647,10 +2656,7 @@ static void oneios_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)
                     cb(baa, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, reqData, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2672,10 +2678,7 @@ static void oneios_svc_iatt_req(id self, SEL _cmd, id reqData, void (^completion
                     cb(baa, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, reqData, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2697,10 +2700,7 @@ static void oneios_svc_att_dev(id self, SEL _cmd, id device, id req, void (^comp
                     cb(att, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, device, req, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2723,10 +2723,7 @@ static void oneios_svc_fetch_ctx(id self, SEL _cmd, id ctx, BOOL prov, void (^co
                     cb(akd, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, ctx, prov, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2748,10 +2745,7 @@ static void oneios_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id
                     cb(akd, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, prov, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2773,10 +2767,7 @@ static void oneios_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)
                     cb(baa, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, reqData, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2798,10 +2789,7 @@ static void oneios_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSErr
                     cb(akd, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2823,10 +2811,7 @@ static void oneios_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id
                     cb(akd, nil);
                     return;
                 }
-                if (original != NULL)
-                    original(self, _cmd, req, cb);
-                else
-                    cb(nil, nil);
+                cb(nil, oneios_no_anisette_error());
             }
         });
         return;
@@ -2948,6 +2933,27 @@ BOOL oneios_signin_anisette_available(void)
 
 NSDictionary *oneios_signin_anisette_headers(void)
 {
+    return oneios_fetch_anisette_headers();
+}
+
+id oneios_signin_build_anisette(NSDictionary *hdrs)
+{
+    return oneios_build_ak_anisette_data(hdrs);
+}
+
+NSDictionary *oneios_signin_reprovision(void)
+{
+    /* Apple can ask for it several times in a row; a new device identity each time would only be refused. */
+    static int64_t next_ms;
+    int64_t now = oneios_monotonic_ms();
+    int64_t next = __atomic_load_n(&next_ms, __ATOMIC_ACQUIRE);
+    NSString *base = oneios_anisette_base_url();
+    if (base != nil && now >= next &&
+        __atomic_compare_exchange_n(&next_ms, &next, now + 15000LL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: registering this device with Apple again");
+        if (oneios_provider_get_json([base stringByAppendingString:@"/reprovision"]) == nil)
+            return nil;
+    }
     return oneios_fetch_anisette_headers();
 }
 

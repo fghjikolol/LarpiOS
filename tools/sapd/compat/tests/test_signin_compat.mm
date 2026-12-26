@@ -122,6 +122,58 @@ typedef void (^OkErr)(BOOL, NSError *);
 }
 @end
 
+// Apple's code without a Secure Enclave: no block is ever called.
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#define SILENT(sel) - (void)sel {}
+@interface AKAnisetteData : NSObject
+@property NSString *machineID, *oneTimePassword;
+@property uint64_t routingInfo;
+@end
+@implementation AKAnisetteData
+@end
+@interface AKNativeAnisetteService : NSObject
+@end
+@implementation AKNativeAnisetteService
+SILENT(fetchAnisetteDataAndProvisionIfNecessary : (BOOL)a withCompletion : (id)b)
+SILENT(provisionAnisetteWithCompletion : (id)a)
+SILENT(syncAnisetteWithSIMData : (id)a completion : (id)b)
+SILENT(eraseAnisetteWithCompletion : (id)a)
+SILENT(legacyAnisetteDataForDSID : (id)a withCompletion : (id)b)
+@end
+@interface AKAnisetteProvisioningService : NSObject
+@end
+@implementation AKAnisetteProvisioningService
+SILENT(fetchAnisetteDataForContext : (id)a provisionIfNecessary : (BOOL)b withCompletion : (id)c)
+SILENT(fetchAnisetteDataAndProvisionIfNecessary : (BOOL)a device : (id)b completion : (id)c)
+SILENT(provisionAnisetteForContext : (id)a withCompletion : (id)b)
+SILENT(provisionAnisetteForDevice : (id)a completion : (id)b)
+SILENT(syncAnisetteForContext : (id)a withSIMData : (id)b completion : (id)c)
+SILENT(syncAnisetteWithSIMData : (id)a device : (id)b completion : (id)c)
+SILENT(eraseAnisetteForDevice : (id)a completion : (id)b)
+SILENT(resetDeviceIdentityWithCompletion : (id)a)
+SILENT(setTimeAdjustmentWithServerTime : (id)a completion : (id)b)
+SILENT(legacyAnisetteDataForDSID : (id)a device : (id)b completion : (id)c)
+SILENT(legacyAnisetteDataForContext : (id)a DSID : (id)b withCompletion : (id)c)
+@end
+@interface AKAnisetteProvisioningController : NSObject
+@end
+@implementation AKAnisetteProvisioningController
+- (id)anisetteDataWithError:(NSError **)e { (void)e; return nil; }
+- (id)anisetteDataForURLRequest:(id)a error:(NSError **)e { (void)a, (void)e; return nil; }
+- (id)fetchAnisetteDataAndProvisionIfNecessary:(BOOL)a error:(NSError **)e { (void)a, (void)e; return nil; }
+- (id)_fetchAnisetteDataAndProvisionIfNecessary:(BOOL)a error:(NSError **)e { (void)a, (void)e; return nil; }
+SILENT(anisetteDataWithCompletion : (id)a)
+SILENT(fetchAnisetteDataAndProvisionIfNecessary : (BOOL)a withCompletion : (id)b)
+SILENT(_fetchAnisetteDataAndProvisionIfNecessary : (BOOL)a withCompletion : (id)b)
+SILENT(legacyAnisetteDataForDSID : (id)a withCompletion : (id)b)
+SILENT(syncWithSIMData : (id)a completion : (id)b)
+SILENT(eraseWithCompletion : (id)a)
+SILENT(resetDeviceIdentityWithCompletion : (id)a)
+SILENT(setTimeAdjustmentWithServerTime : (id)a completion : (id)b)
+SILENT(provisionWithCompletion : (id)a)
+@end
+
+static std::atomic<int> g_reprovisions{0}, g_provider_down{0};
 static std::atomic<int> g_sign_calls{0}, g_sign_refuse{0}, g_sign_status{500};
 
 // Answers "/" and "/absinthe-sign" as oneios-anisetted does.
@@ -159,7 +211,11 @@ static uint16_t serve(void) {
                     body = "sig:" + in.substr(in.find("\r\n\r\n") + 4);
                     body.push_back('\0');
                 }
+            } else if (g_provider_down) {
+                status = "503 Service Unavailable";
+                body = "{}";
             } else {
+                if (in.rfind("GET /reprovision ", 0) == 0) g_reprovisions++;
                 body = "{\"ok\":true,\"X-Apple-I-MD\":\"otp\",\"X-Apple-I-MD-M\":\"mid\",\"X-Apple-I-MD-RINFO\":\"17106176\","
                        "\"X-Apple-I-MD-LU\":\"user\",\"X-Redwood-GSA-Client-Info\":\"mac\",\"X-Redwood-GSA-Device-Id\":\"dev\"}";
             }
@@ -283,6 +339,79 @@ int main(void) {
             CHECK([c[@"X-Apple-I-MD-RINFO"] isEqual:@17106176] && [r[@"data"][@"o"] isEqual:@"init"]);
         } else {
             CHECK([r[@"client"] isEqual:@"iphone"] && [r[@"data"][@"cpd"] isEqual:cpd]);
+        }
+
+        // No way of asking about this device's registration may stay without an answer.
+        if (hooked) {
+            __block int answers = 0;
+            __block BOOL good = YES;
+            void (^data)(id, NSError *) = ^(id d, NSError *e) {
+                @synchronized(sem) {
+                    answers++;
+                    good = good && !e && [[d machineID] isEqual:@"mid"] && [[d oneTimePassword] isEqual:@"otp"];
+                }
+                dispatch_semaphore_signal(sem);
+            };
+            OkErr ok = ^(BOOL y, NSError *e) {
+                @synchronized(sem) { answers++; good = good && y && !e; }
+                dispatch_semaphore_signal(sem);
+            };
+            void (^done)(NSError *) = ^(NSError *e) {
+                @synchronized(sem) { answers++; good = good && !e; }
+                dispatch_semaphore_signal(sem);
+            };
+            AKNativeAnisetteService *n = [AKNativeAnisetteService new];
+            AKAnisetteProvisioningService *s = [AKAnisetteProvisioningService new];
+            AKAnisetteProvisioningController *c = [AKAnisetteProvisioningController new];
+            [n fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:data];
+            [n provisionAnisetteWithCompletion:ok];
+            [n syncAnisetteWithSIMData:nil completion:ok];
+            [n eraseAnisetteWithCompletion:ok];
+            [n legacyAnisetteDataForDSID:nil withCompletion:data];
+            [s fetchAnisetteDataForContext:nil provisionIfNecessary:YES withCompletion:data];
+            [s fetchAnisetteDataAndProvisionIfNecessary:YES device:nil completion:data];
+            [s provisionAnisetteForContext:nil withCompletion:ok];
+            [s provisionAnisetteForDevice:nil completion:ok];
+            [s syncAnisetteForContext:nil withSIMData:nil completion:ok];
+            [s syncAnisetteWithSIMData:nil device:nil completion:ok];
+            [s eraseAnisetteForDevice:nil completion:ok];
+            [s resetDeviceIdentityWithCompletion:done];
+            [s setTimeAdjustmentWithServerTime:nil completion:^(uint64_t t, NSError *e) { ok(t != 0, e); }];
+            [s legacyAnisetteDataForDSID:nil device:nil completion:data];
+            [s legacyAnisetteDataForContext:nil DSID:nil withCompletion:data];
+            [c anisetteDataWithCompletion:data];
+            [c fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:data];
+            [c _fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:data];
+            [c legacyAnisetteDataForDSID:nil withCompletion:data];
+            [c syncWithSIMData:nil completion:ok];
+            [c eraseWithCompletion:ok];
+            [c resetDeviceIdentityWithCompletion:done];
+            [c setTimeAdjustmentWithServerTime:nil completion:done];
+            [c provisionWithCompletion:ok];
+            for (int i = 0; i < 25; i++)
+                CHECK(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
+            CHECK(answers == 25 && good);
+            CHECK(g_reprovisions == 1);  // asked five times within 15 s
+            NSError *e = nil;
+            CHECK([c anisetteDataWithError:&e] && !e && [c anisetteDataForURLRequest:nil error:&e] && !e);
+            CHECK([c fetchAnisetteDataAndProvisionIfNecessary:YES error:&e] && !e);
+            CHECK([c _fetchAnisetteDataAndProvisionIfNecessary:YES error:&e] && !e);
+
+            // Without the service there is an error at once, never Apple's silent code.
+            g_provider_down = 1;
+            __block int errors = 0;
+            void (^fails)(id, NSError *) = ^(id d, NSError *err) {
+                @synchronized(sem) { errors += !d && err.code == -8004; }
+                dispatch_semaphore_signal(sem);
+            };
+            [n fetchAnisetteDataAndProvisionIfNecessary:YES withCompletion:fails];
+            [s fetchAnisetteDataForContext:nil provisionIfNecessary:YES withCompletion:fails];
+            [c anisetteDataWithCompletion:fails];
+            [c legacyAnisetteDataForDSID:nil withCompletion:fails];
+            for (int i = 0; i < 4; i++)
+                CHECK(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
+            CHECK(errors == 4 && ![c anisetteDataWithError:&e] && e.code == -8004);
+            g_provider_down = 0;
         }
 
         // Renewals: a person always gets through, Find My never, and others at most every five minutes.

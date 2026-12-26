@@ -390,6 +390,114 @@ void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
   });
 }
 
+// --- Every other way AuthKit asks for, renews or resets this device's registration -----------------
+// OneiOSAppleID.mm answers the two most used. Each one left to Apple's code ends at adid and the Secure Enclave, which
+// never answer here: after the password Settings then loads for ever. Apple's servers ask for a renewal ("sync",
+// "reset") when they do not know the device, so a new device meets these first.
+
+typedef void (^DataReply)(id, NSError *);
+typedef void (^OkReply)(BOOL, NSError *);
+
+NSError *no_anisette(void) { return [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil]; }
+
+id anisette_now(NSError *__autoreleasing *error) {
+  id data = oneios_signin_build_anisette(oneios_signin_anisette_headers());
+  if (error) *error = data ? nil : no_anisette();
+  return data;
+}
+
+void in_background(void (^work)(void)) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool { work(); } });
+}
+
+void give_data(DataReply reply) {
+  if (!reply) return;
+  DataReply cb = [reply copy];
+  in_background(^{
+    NSError *err = nil;
+    id data = anisette_now(&err);
+    cb(data, err);
+  });
+}
+
+void give_registered(OkReply reply, bool again) {
+  if (!reply) return;
+  OkReply cb = [reply copy];
+  in_background(^{
+    bool ok = (again ? oneios_signin_reprovision() : oneios_signin_anisette_headers()) != nil;
+    cb(ok, ok ? nil : no_anisette());
+  });
+}
+
+void data_1(id, SEL, DataReply cb) { give_data(cb); }
+void data_2(id, SEL, id, DataReply cb) { give_data(cb); }
+void data_3(id, SEL, id, id, DataReply cb) { give_data(cb); }
+void data_bool(id, SEL, BOOL, DataReply cb) { give_data(cb); }
+void data_bool_obj(id, SEL, BOOL, id, DataReply cb) { give_data(cb); }
+id data_now(id, SEL, NSError *__autoreleasing *err) { return anisette_now(err); }
+id data_now_obj(id, SEL, id, NSError *__autoreleasing *err) { return anisette_now(err); }
+id data_now_bool(id, SEL, BOOL, NSError *__autoreleasing *err) { return anisette_now(err); }
+void provision_1(id, SEL, OkReply cb) { give_registered(cb, false); }
+void provision_2(id, SEL, id, OkReply cb) { give_registered(cb, false); }
+void erase_1(id, SEL, OkReply cb) { give_registered(cb, true); }
+void erase_2(id, SEL, id, OkReply cb) { give_registered(cb, true); }
+void sync_2(id, SEL, id, OkReply cb) { reply_ok_bool_async(cb, YES); }
+void sync_3(id, SEL, id, id, OkReply cb) { reply_ok_bool_async(cb, YES); }
+void reset_1(id, SEL, void (^reply)(NSError *)) {
+  if (!reply) return;
+  void (^cb)(NSError *) = [reply copy];
+  in_background(^{ cb(oneios_signin_reprovision() ? nil : no_anisette()); });
+}
+void time_client(id, SEL, id, void (^cb)(NSError *)) { reply_ok_err_async(cb); }
+// The service's own block has the adjusted time first.
+void time_service(id, SEL, id, void (^reply)(uint64_t, NSError *)) {
+  if (!reply) return;
+  void (^cb)(uint64_t, NSError *) = [reply copy];
+  in_background(^{ cb(1, nil); });
+}
+
+struct Registration {
+  const char *cls, *sel, *ret;
+  unsigned argc;
+  const char *args[5];  // after self and _cmd
+  IMP imp;
+};
+#define R(cls, sel, ret, fn, ...) \
+  {cls, sel, ret, sizeof((const char *[]){__VA_ARGS__}) / sizeof(char *), {__VA_ARGS__}, reinterpret_cast<IMP>(fn)}
+const char kNative[] = "AKNativeAnisetteService";
+const char kService[] = "AKAnisetteProvisioningService";
+const char kClient[] = "AKAnisetteProvisioningController";
+const Registration kRegistration[] = {
+    R(kNative, "provisionAnisetteWithCompletion:", "v", provision_1, "@"),
+    R(kNative, "syncAnisetteWithSIMData:completion:", "v", sync_2, "@", "@"),
+    R(kNative, "eraseAnisetteWithCompletion:", "v", erase_1, "@"),
+    R(kNative, "legacyAnisetteDataForDSID:withCompletion:", "v", data_2, "@", "@"),
+    R(kService, "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", "v", data_bool_obj, "BOOL", "@", "@"),
+    R(kService, "provisionAnisetteForContext:withCompletion:", "v", provision_2, "@", "@"),
+    R(kService, "provisionAnisetteForDevice:completion:", "v", provision_2, "@", "@"),
+    R(kService, "syncAnisetteForContext:withSIMData:completion:", "v", sync_3, "@", "@", "@"),
+    R(kService, "syncAnisetteWithSIMData:device:completion:", "v", sync_3, "@", "@", "@"),
+    R(kService, "eraseAnisetteForDevice:completion:", "v", erase_2, "@", "@"),
+    R(kService, "resetDeviceIdentityWithCompletion:", "v", reset_1, "@"),
+    R(kService, "setTimeAdjustmentWithServerTime:completion:", "v", time_service, "@", "@"),
+    R(kService, "legacyAnisetteDataForDSID:device:completion:", "v", data_3, "@", "@", "@"),
+    R(kService, "legacyAnisetteDataForContext:DSID:withCompletion:", "v", data_3, "@", "@", "@"),
+    R(kClient, "anisetteDataWithError:", "@", data_now, "^@"),
+    R(kClient, "anisetteDataForURLRequest:error:", "@", data_now_obj, "@", "^@"),
+    R(kClient, "fetchAnisetteDataAndProvisionIfNecessary:error:", "@", data_now_bool, "BOOL", "^@"),
+    R(kClient, "_fetchAnisetteDataAndProvisionIfNecessary:error:", "@", data_now_bool, "BOOL", "^@"),
+    R(kClient, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", data_bool, "BOOL", "@"),
+    R(kClient, "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", data_bool, "BOOL", "@"),
+    R(kClient, "legacyAnisetteDataForDSID:withCompletion:", "v", data_2, "@", "@"),
+    R(kClient, "syncWithSIMData:completion:", "v", sync_2, "@", "@"),
+    R(kClient, "eraseWithCompletion:", "v", erase_1, "@"),
+    R(kClient, "resetDeviceIdentityWithCompletion:", "v", reset_1, "@"),
+    R(kClient, "setTimeAdjustmentWithServerTime:completion:", "v", time_client, "@", "@"),
+    R(kClient, "provisionWithCompletion:", "v", provision_1, "@"),
+};
+#undef R
+BOOL g_h_registration[sizeof(kRegistration) / sizeof(kRegistration[0])];
+
 // --- iCloud sign-in: the NAC signature and one device identity --------------------------------
 // setup.icloud.com refuses a login without X-MMe-Nas-Qualify (HTTP 400, x-apple-reason-code 3005). Apple's own
 // signer needs hardware that this iPhone does not have, so sapd signs on the phone.
@@ -944,6 +1052,15 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
 #define REG(cls, sel, ret, args, name) \
   reg(cls, sel, ret, args, sizeof(args) / sizeof((args)[0]), reinterpret_cast<IMP>(hook_##name), &g_orig_##name, \
       &g_h_##name, @"" #name, &firstError)
+    if (oneios_signin_anisette_available()) {
+      for (size_t i = 0; i < sizeof(kRegistration) / sizeof(kRegistration[0]); i++) {
+        const Registration &r = kRegistration[i];
+        const char *types[7] = {"@", ":"};
+        for (unsigned k = 0; k < r.argc; k++) types[k + 2] = r.args[k];
+        reg(objc_getClass(r.cls), r.sel, r.ret, types, r.argc + 2, r.imp, nullptr, &g_h_registration[i],
+            [NSString stringWithFormat:@"-[%s %s]", r.cls, r.sel], &firstError);
+      }
+    }
     // One device identity on every sign-in request.
     Class mreq = objc_getClass("NSMutableURLRequest");
     REG(mreq, "ak_addAnisetteHeaders", "v", kArgs0, add_anisette);
@@ -1005,6 +1122,7 @@ void oneios_signin_compat_reset_for_test(void) {
                    &g_h_aaui_signout_redesign, &g_h_aaui_so_dataclass, &g_h_mad_should_hactivate,
                    &g_h_mad_get_state, &g_h_add_anisette, &g_h_add_attest, &g_h_add_client_info, &g_h_add_udid, &g_h_add_prov_udid, &g_h_aa_devid, &g_h_srl_sign, &g_h_srl_sign_block, &g_h_srl_common, &g_h_rui_load, &g_h_rui_load_main, &g_h_aias, &g_h_aps_token, &g_h_ak_nac, &g_h_ak_nac_block, &g_h_aa_nac, &g_h_aa_nac_headers, &g_h_aa_prov_info, &g_h_aa_request, &g_h_aa_delegates, &g_h_aa_login, &g_h_aa_retry, &g_h_restore_done, &g_h_restore_done_conv, &g_h_locator_known, &g_h_locator_enabled, &g_h_acd_renew, &g_h_br_will, &g_h_br_did};
   for (BOOL *f : flags) *f = NO;
+  for (BOOL &f : g_h_registration) f = NO;
 }
 
 #endif /* __APPLE__ && __OBJC__ */
