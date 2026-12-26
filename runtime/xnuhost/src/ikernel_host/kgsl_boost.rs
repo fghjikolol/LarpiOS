@@ -29,6 +29,7 @@ use xh_core::logi;
 
 use super::control_link::ControlReporter;
 use super::panel::PowerMode;
+use super::realtime::is_poster;
 use crate::config::GpuLevel;
 use crate::gpu3d_kgsl::policy::parse_frequencies;
 
@@ -1320,10 +1321,6 @@ fn is_active_gpuhost_thread(thread_comm: &str) -> bool {
         || thread_comm.starts_with("vk-")
         || thread_comm.starts_with("turnip")
         || thread_comm.starts_with("tu_")
-}
-
-fn is_poster(proc_comm: &str) -> bool {
-    proc_comm == "PosterBoard" || proc_comm.contains("PosterEx")
 }
 
 // The scanner still returns demoted threads so UiClamp can undo previous boosts.
