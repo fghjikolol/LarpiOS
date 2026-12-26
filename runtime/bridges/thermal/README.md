@@ -316,7 +316,9 @@ an external change to a thread's ceiling as its new baseline.
 
 An explicit `ONEIOS_THERMAL_SOC`, `ONEIOS_THERMAL_SOC_TRIPS`
 or `ONEIOS_THERMAL_SOC_SAMPLES` retains the ordinary 5 s interval and
-backoff policy. `ONEIOS_THERMAL_BG_CAP=0` still disables background backoff.
+backoff policy, except on a phone whose row sets them itself together with
+`ONEIOS_THERMAL_PACE_BG=1` (the base S25): the interval stays, background work
+is paced. `ONEIOS_THERMAL_BG_CAP=0` still disables background backoff.
 See [native thermal reporting](../../../docs/booter.md#native-thermal-and-network-reporting)
 for the incident and verification.
 

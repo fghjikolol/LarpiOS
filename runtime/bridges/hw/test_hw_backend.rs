@@ -127,7 +127,11 @@ fn host_device() {
                     || v.starts_with("ONEIOS_PROACTIVE_RECLAIM=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                     || v.starts_with("ONEIOS_CPU_ALL_P=")
-                    || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
+                    || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI=")
+                    || v.starts_with("ONEIOS_GPU_FLOOR_PCT=")
+                    || v.starts_with("ONEIOS_GPU_BURST_HOLD_MS=")
+                    || v.starts_with("ONEIOS_THERMAL_PACE_BG=")
+                    || v.starts_with("IKERNEL_UI_UCLAMP="),
                 "{v}"
             );
         }

@@ -815,6 +815,7 @@ pub fn main(config: &Config) -> i32 {
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
+        pace_background: row_env.contains(&"ONEIOS_THERMAL_PACE_BG=1"),
         takeover: config.session_mode == SessionMode::Takeover,
         on_return: return_hook,
         touch_wake: super::touch::WakePolicy::for_host(
@@ -862,7 +863,7 @@ pub fn main(config: &Config) -> i32 {
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
-        gpu_anim_hold_ms: config.gpu_anim_hold_ms,
+        gpu_anim_hold_ms: native_hold_ms(config, std::env::var("ONEIOS_GPU_BURST_HOLD_MS").ok().as_deref()),
     };
     let touch_wire_mode = match (guest_os, s.input) {
         (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
@@ -1339,6 +1340,17 @@ fn run_children(
 /// `width * 4` bytes per row, shearing e.g. `1080x2340` stride `4352` (`1088 * 4`) into ~17 diagonal bands (#584).
 /// Enabled automatically whenever `display::is_exynos_drm()` is true or the host row / environment sets
 /// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`; explicit `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` disables it as a rollback.
+/// How long a touch or animation burst holds its floors on this engine. A phone's row may give its own time with
+/// `ONEIOS_GPU_BURST_HOLD_MS` (100..=5000): the row's `gpu-anim-hold-ms` was chosen for the hosted engine. Another
+/// value in the configuration still wins.
+fn native_hold_ms(config: &Config, native: Option<&str>) -> u32 {
+    let set = config.gpu_anim_hold_ms;
+    let from_row =
+        config.host.as_ref().is_some_and(|h| h.0.config.contains(&format!("gpu-anim-hold-ms={set}").as_str()));
+    let native = native.and_then(|v| v.trim().parse().ok()).filter(|ms| (100..=5000).contains(ms));
+    native.filter(|_| from_row).unwrap_or(set)
+}
+
 fn fb_width_from_pitch_enabled(is_macos: bool, row_env: &[&str], env_override: Option<&str>, exynos_drm: bool) -> bool {
     if is_macos {
         return false;
@@ -1868,6 +1880,19 @@ mod tests {
             swap_pacing_env(&mut env, &off);
             assert!(env.is_empty());
         }
+    }
+
+    #[test]
+    fn a_phones_row_gives_the_native_engine_its_own_hold() {
+        let mut config = Config::default();
+        config.host = onebridges::hw::host_find("galaxy-s25").map(crate::config::Host);
+        config.gpu_anim_hold_ms = 400;
+        assert_eq!(native_hold_ms(&config, Some("1000")), 1000);
+        assert_eq!([None, Some("x"), Some("50"), Some("9000")].map(|v| native_hold_ms(&config, v)), [400; 4]);
+        config.gpu_anim_hold_ms = 700; // the user's
+        assert_eq!(native_hold_ms(&config, Some("1000")), 700);
+        config.host = None;
+        assert_eq!(native_hold_ms(&config, Some("1000")), 700);
     }
 
     #[test]
