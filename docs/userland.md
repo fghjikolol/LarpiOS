@@ -655,6 +655,15 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
   `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
   _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+- **iCloud web sign-in.** The [AppleAuthStore callback fix](https://github.com/UniXNU/AppleAuthStore/pull/10)
+  applies to `AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:`. The delegate receives
+  a block taking `BOOL` and `NSError *`. The shim forwards both values on the original queue and leaves a
+  missing completion alone. After a successful signature it can apply the device ID and client information
+  from a valid provider response for up to 30 seconds. Only HTTPS requests to `icloud.com`, `icloud.com.cn`
+  and their subdomains on port 443 qualify. A failed lookup clears the pair. The callback does no network
+  I/O, saves no one-time tokens and never sends the private provider key names. The sign-in rollback
+  `ONEIOS_APPLEID_SIGNIN_COMPAT=0` disables this hook. Host tests cover URL scope, header values and the
+  block argument encoding. The arm64e library was built and checked against iOS 27 stubs, not phone-booted.
 - **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
   `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
   set; even then a remote request never runs on the main thread.
@@ -701,6 +710,14 @@ On by default in the auth daemons, `cdpd`, `mobileactivationd`, `identityservice
 class-gated (a no-op where the framework is absent) and goes through `oneios_replace_method` (refused-and-logged
 once on an unexpected ABI, never force-patched):
 
+- **Sign-in retry limits** ([iAuth #6](https://github.com/tiann/iauth/pull/6)). In `akd` and `adid`,
+  each native Anisette service shares a budget between erase and sync calls. The first result is immediate.
+  Successful repeats are delivered asynchronously after 1, 2, 4, 8 and 16 seconds. Errors pass through
+  immediately. Further calls return `EAGAIN` until 60 seconds after the last admitted call. In `accountsd`,
+  each Apple Account gets six explicitly silent renewal starts per minute. A further attempt returns a
+  failed renewal with `EAGAIN`. Interactive, forced or ambiguous requests keep their normal behavior.
+  No credential or result is cached. The limits were host-tested in `kernel/tests/host.sh` and cross-built
+  for arm64e. Phone behavior remains unverified.
 - **BAA attestation exemption** — `AKDevice isStrongDeviceIdentitySupported` → NO,
   `AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:` → excludes,
   `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`
@@ -723,9 +740,12 @@ on-host iOS SDK (`-fobjc-arc -Wall -Wextra -Werror`) via `oneios-tool build comp
 covered by `test_compat_logic.c` (`oneios_appleid_wants_signin_compat_c`). `oneios_appleid_activate_signin_compat`
 captures any first ABI-refusal `NSError` in a `__strong` local outside its `@autoreleasepool` and assigns `*error`
 after the pool drains (preventing the ARC dangling-pointer `SIGSEGV` in `objc_retain` when an ABI mismatch occurs in
-`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and
-`oneios_try_hook` so all remaining AuthKit Anisette hooks still install after any single ABI refusal. The actual hook
-effect needs a phone boot.
+`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and `oneios_try_hook` so all remaining AuthKit
+Anisette hooks still install after any single ABI refusal, `oneios_xpc_connection_create_mach_service` carries
+`XPC_RETURNS_RETAINED` under `-fobjc-arc` (preventing `objc_autoreleaseReturnValue` over-releases of every XPC
+connection in `AppStore`, `akd`, and `Preferences`, #550/#608), and `oneios_build_ak_*` uses
+`NS_RETURNS_RETAINED`/`ns_consumed` `objc_msgSend` casts for dynamic `alloc`/`init`. The actual hook effect needs a
+phone boot.
 
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
@@ -944,6 +964,20 @@ Only at 2:
 Whether 3 is "more correct" than another value: 3 is the only scale an iPhone identity is built for, and
 480x1040 is the closest a whole-number scale gets to the Pro Max's 440x956 at this panel's size; a fractional
 scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the default.
+
+## VPN consent on the software guest
+
+The signed `vpn-auth` guest helper is inserted into `nehelper` when present.
+For device-owner policy preflight, it reports `LAErrorPasscodeNotSet` only when
+AppleKeyStore explicitly reports the guest has no passcode and is unlocked
+since boot. All other evaluations retain the system implementation. The helper
+does not authorize a VPN or satisfy protected authentication requests.
+
+Build it with `oneios-tool build ikernel guest --guest-parts vpn-auth`.
+For a stopped iKernel session, stage it with
+`oneios-tool phone ikernel update --vpn-auth PATH`, together with the matching
+iKernel binary if the installed runtime lacks the insertion rule. VPN consent
+and tunnel activation need verification on the guest.
 
 ## 6. Boot contract: what the booter and kernel must provide
 
@@ -1748,6 +1782,16 @@ The disabled policy applies again after syncing with cellular off. The migration
 test covers both settings, a repeat sync and listener preservation. The updated
 cache was staged for Boot 34. Listener availability alone proves neither modem
 startup nor a working call.
+
+Native cellular also restores `com.apple.imagent`, `com.apple.StatusKitAgent`
+and `com.apple.cmfsyncagent`. Guest preparation seeds the missing Messages
+migration build marker from the installed System version without replacing an
+existing marker or other preferences; firmware upgrades apply it to the verified
+Data copy. With cellular disabled, these jobs follow the disabled policy. On the
+Galaxy S26 Ultra with iOS 27.3 (24C69), the owner confirmed SMS send and receive,
+a lock-screen notification and a physical volume-chord return with the earlier
+[#580](https://github.com/akshaynexus/OneiOS/pull/580) build. The updated policy
+transitions and upgrade path are host-tested only.
 
 On Boot 36 the restored daemon aborted while discovering displays. Both the
 stock and prepared 24B156 launchd caches retain BackBoard's

@@ -152,7 +152,11 @@ fn native_on_demand_services() -> Vec<&'static str> {
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
-const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
+const IMAGENT: &str = "com.apple.imagent";
+const STATUSKIT: &str = "com.apple.StatusKitAgent";
+const CMFSYNC: &str = "com.apple.cmfsyncagent";
+const CELLULAR_DISABLED_LABELS: &[&str] =
+    &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD, IMAGENT, STATUSKIT, CMFSYNC];
 
 // Crash-looping SEP/APFS daemons, Apple Intelligence daemons (no Apple Neural Engine on Android),
 // and auxiliary symptomsd telemetry helpers (core com.apple.symptomsd remains on demand for Storefront).
@@ -289,10 +293,10 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
-    "com.apple.imagent",
-    "com.apple.StatusKitAgent",
+    IMAGENT,
+    STATUSKIT,
     "com.apple.sociallayerd",
-    "com.apple.cmfsyncagent",
+    CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
     "com.apple.backupd",
     "com.apple.ind",
@@ -577,16 +581,37 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
 
     // A root prepared by fwprep may have had these job definitions pruned from its cache.
     restore_pruned_jobs(root, native_cellular)?;
-    if !native_cellular {
-        return Ok(());
+    if native_cellular {
+        sync_cellular_overrides(root, true)?;
     }
-    let path = db.join("disabled.plist");
-    let mut disabled =
-        unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
-    for label in CELLULAR_DISABLED_LABELS {
-        disabled.remove(label);
-    }
-    write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+    Ok(())
+}
+
+/// Update only the radio jobs on a stopped guest. The caller checks the parent
+/// directories, including when a firmware upgrade has just replaced Data.
+pub fn sync_cellular_overrides(root: &Path, enabled: bool) -> Result<()> {
+    let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+    crate::data::update_preference(path, 0o644, |old| {
+        let mut disabled = match old {
+            Some(raw) => {
+                unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?
+            }
+            None => Dictionary::new(),
+        };
+        let mut changed = false;
+        for &label in CELLULAR_DISABLED_LABELS {
+            if enabled {
+                changed |= disabled.remove(label).is_some();
+            } else if disabled.get(label) != Some(&b(true)) {
+                disabled.insert(label.into(), b(true));
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        marshal_xml_indent(&Value::Dictionary(disabled)).map(Some)
+    })
 }
 
 // Older fwprep removed the job and wrote a true override. Clear that override only
@@ -1692,6 +1717,29 @@ mod tests {
     }
 
     #[test]
+    fn cellular_refresh_only_changes_radio_overrides_and_rejects_damaged_data() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        sync_cellular_overrides(root, true).unwrap();
+        assert!(!path.exists());
+        let keep = dict([("com.apple.DumpPanic", b(false)), ("com.example.user-disabled", b(true))]);
+        write_plist(&path, &keep).unwrap();
+        for enabled in [false, false, true, true] {
+            sync_cellular_overrides(root, enabled).unwrap();
+            let mut actual = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+            for &label in CELLULAR_DISABLED_LABELS {
+                assert_eq!(actual.remove(label), (!enabled).then_some(b(true)));
+            }
+            assert_eq!(Value::Dictionary(actual), keep);
+        }
+        fs::write(&path, b"damaged").unwrap();
+        assert!(sync_cellular_overrides(root, true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+    }
+
+    #[test]
     fn test_sync_ikernel_daemons_toggles_cellular_and_restores_pruned_jobs() {
         let dir = TempDir::new();
         let root = dir.path();
@@ -1707,6 +1755,9 @@ mod tests {
                 ("cellular.plist", dict([("Label", s(COMMCENTER)), ("RunAtLoad", b(true))])),
                 ("noncellular.plist", dict([("Label", s(COMMCENTER))])),
                 ("helper.plist", dict([("Label", s(COMMCENTER_MOBILE_HELPER))])),
+                ("imagent.plist", dict([("Label", s(IMAGENT)), ("RunAtLoad", b(true))])),
+                ("statuskit.plist", dict([("Label", s(STATUSKIT)), ("RunAtLoad", b(true))])),
+                ("cmfsync.plist", dict([("Label", s(CMFSYNC)), ("RunAtLoad", b(true))])),
                 (
                     "calls.plist",
                     dict([
@@ -1740,7 +1791,10 @@ mod tests {
         }
         let cache = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
         let jobs = cache["LaunchDaemons"].as_dictionary().unwrap();
-        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs.len(), 7);
+        for name in ["imagent.plist", "statuskit.plist", "cmfsync.plist"] {
+            assert_eq!(jobs[name], stock.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()[name]);
+        }
         assert_eq!(
             jobs["calls.plist"],
             dict([("Label", s(CALLSERVICESD)), ("MachServices", dict([("com.apple.callkit.service", b(true))]))])

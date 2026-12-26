@@ -716,6 +716,7 @@ const GIVEN_KEYS: &[&str] = &[
     "wifi-cell-if-no-wifi",
     "cell-iradio",
     "native-cellular",
+    "native-cellular-apn",
     "s26-cellular",
     "cell-slot",
     "map-defer",
@@ -1027,6 +1028,8 @@ pub struct Config {
     pub cell_iradio: Option<bool>,
     /// None selects native radio automatically on supported Takeover sessions; false keeps the legacy path.
     pub native_cellular: Option<bool>,
+    /// Optional carrier data APN for the S25 host PDN fallback when CommCenter supplies no attach APN.
+    pub native_cellular_apn: Option<String>,
     /// Explicit session opt-in for the SM-S948B native baseband experiment.
     pub s26_cellular: bool,
     /// The SIM slot of the native modem's data call: 1 or 2, or 0 to need one unambiguous card.
@@ -1532,6 +1535,7 @@ impl Config {
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
             native_cellular: None,
+            native_cellular_apn: None,
             s26_cellular: false,
             cell_slot: 0,
             map_defer: true,
@@ -1846,6 +1850,12 @@ impl Config {
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
+            "native-cellular-apn" => {
+                if !oneios_switches::valid_apn(value) {
+                    return Err(BadSetting.into());
+                }
+                self.native_cellular_apn = Some(value.to_owned());
+            }
             "s26-cellular" => self.s26_cellular = flag(value)?,
             "cell-slot" => {
                 self.cell_slot = match value {
@@ -2431,10 +2441,20 @@ impl Config {
         }
         take!(self, image, "cell-iradio", cell_iradio);
         take!(self, image, "native-cellular", native_cellular);
+        take!(self, image, "native-cellular-apn", native_cellular_apn);
         take!(self, image, "s26-cellular", s26_cellular);
         take!(self, image, "cell-slot", cell_slot);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
+        }
+        if !self.given("native-cellular") && !image.given("native-cellular") && device.given("native-cellular") {
+            self.native_cellular = device.native_cellular;
+        }
+        if !self.given("native-cellular-apn")
+            && !image.given("native-cellular-apn")
+            && device.given("native-cellular-apn")
+        {
+            self.native_cellular_apn = device.native_cellular_apn.clone();
         }
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -3318,6 +3338,8 @@ impl Config {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "native-cellular"
+            | "native-cellular-apn"
             | "s26-cellular"
             | "cell-slot" => self.given(key) || image.given(key),
             "boot-args-add" => false,
@@ -3484,6 +3506,8 @@ fn device_key(key: &str) -> bool {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "native-cellular"
+            | "native-cellular-apn"
             | "s26-cellular"
             | "cell-slot"
             | "touch-rotate"

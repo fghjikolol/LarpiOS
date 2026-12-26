@@ -1,5 +1,73 @@
 # Releases
 
+## v0.1.121
+
+Return to One UI, then install **OneOS 0.5.246 (375)** and **OneiOS runtime 0.1.121**.
+Use the matching [SAPD kit 0.1.121](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.121)
+for a separate kit install. Keep your existing iKernel image and Data. Start a new session after updating.
+
+### Apple ID and App Store
+
+- [Fix XPC ownership](https://github.com/akshaynexus/OneiOS/commit/45f004a3)
+  ([#612](https://github.com/akshaynexus/OneiOS/pull/612)). The Apple ID library keeps the
+  XPC connection alive for its caller. This fixes an over-release implicated in App Store,
+  Settings and `akd` crashes reported in [#550](https://github.com/akshaynexus/OneiOS/issues/550)
+  and [#608](https://github.com/akshaynexus/OneiOS/issues/608).
+- [Preserve the iCloud sign-in result and error](https://github.com/akshaynexus/OneiOS/commit/050de038)
+  ([AppleAuthStore #10](https://github.com/UniXNU/AppleAuthStore/pull/10)). The web sign-in callback
+  reuses the provider's paired device fields for eligible iCloud requests without another network wait.
+- [Limit repeated sign-in attempts](https://github.com/akshaynexus/OneiOS/commit/00c81174)
+  ([iAuth #6](https://github.com/tiann/iauth/pull/6)). Repeated native resets back off. Silent renewals
+  are limited per account. Interactive prompts and forced renewals keep their existing behavior.
+- [Refresh the library on upgrade](https://github.com/akshaynexus/OneiOS/commit/4d58e05c).
+  Native iKernel now uses the matching verified runtime's Apple ID library in session scratch even when
+  an existing kit, sidecar or overlay looks complete. Local assets and disabled-service settings are preserved.
+  [Release verification](https://github.com/akshaynexus/OneiOS/commit/142cfa2d) requires identical
+  compatibility libraries and Anisette daemon in the kit and the 24A446, 24B156 and 24C69 runtime add-ons.
+
+### Display, Messages and input
+
+- [NativeMetal display discovery](https://github.com/akshaynexus/OneiOS/commit/2e09bd13)
+  ([#615](https://github.com/akshaynexus/OneiOS/pull/615)) lets CoreBrightness select its window-server
+  path on startup. The native graphics default remains Reims.
+- [Native SMS and input recovery](https://github.com/akshaynexus/OneiOS/commit/09656b1a)
+  ([#580](https://github.com/akshaynexus/OneiOS/pull/580)) restores Messages jobs and missing
+  notification settings on upgraded cellular roots, preserves existing preferences, and stops the
+  input reader from spinning when a device disconnects.
+
+### GPU checks and reporting
+
+- [Runtime preflight](https://github.com/akshaynexus/OneiOS/commit/86239b02) ([#616](https://github.com/akshaynexus/OneiOS/pull/616))
+  stops automatic profiles before Android takeover on known unsupported devices or a confirmed
+  hardware Metal limitation. The reason starts with `ONEIOS_GPU_UNSUPPORTED` even when the driver
+  printed warnings first. A timeout or missing library keeps its own error.
+- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([0.5.246, versionCode 375](https://github.com/akshaynexus/OneOS/commit/8205523ad578d647b7a95db8f74bb8d9ec47a105),
+  [app pin #617](https://github.com/akshaynexus/OneiOS/pull/617))
+  adds the Galaxy A34, A26, Tab A9 and Tab S9 FE Wi-Fi to the existing checks. The app explains the
+  refusal, keeps logs available and skips duplicate reports and retries. Use **Check again** after
+  a driver change. Return to One UI and local cleanup remain available.
+- [iOSOnAnd](https://github.com/akshaynexus/iOSOnAnd/commit/5a9e69ad4ed016f986b90a23398ed9b569492dff)
+  returns HTTP 422 with `code: "unsupported_gpu"` before saving a report or opening an issue,
+  including for older clients. The [GitHub issue chooser](https://github.com/akshaynexus/OneiOS/commit/229ab44557cc06c5d66435e8cfec35e4edbdb53f)
+  directs Mali questions to [#549](https://github.com/akshaynexus/OneiOS/issues/549).
+
+### Validation
+
+**Host-tested only, not booted.** The signed Apple ID library resolved all 159 imports against the
+iOS 27 stubs. Host tests cover native upgrade selection, mismatched releases, sign-in retry limits,
+and the thermal and return safeguards. On a supported phone, look for `ikernel: sapd: sapd-native: ready (`
+and `ikernel: sapd-compat: injecting` for `akd` and Preferences. Compare the session library's SHA-256
+with the kit and try Settings and App Store sign-in. Injection logs alone cannot confirm sign-in.
+
+For the GPU and reporting changes, the runtime host and package suites, 16 GPU host
+tests, and OneOS JVM suites passed (902 passed, 7 skipped). The OneOS 0.5.246 debug APK passed
+the archive checks for all 3,372 entries. The tracker build, typecheck and
+124 local Worker tests passed. The production API description and docs were verified by GET.
+No production report was filed. To verify on a phone, stage this app and runtime with the existing
+image. Expect **GPU not supported** on the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614).
+On a compatible automatic profile, check for `Hardware Metal preflight: ok`, the first committed flip
+and a clean return to Android.
+
 ## v0.1.120
 
 Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.120** and **SAPD kit 0.1.120** (freshly rebuilt `liboneios-appleid.dylib` across all three `kernel/{,24A446/,24C69/}gpuaddon` archives and `sapd-kit-0.1.120`). Keep your existing iKernel image and data.
@@ -894,18 +962,24 @@ guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the r
 A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
 asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
 
-The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
+The runtime gate is `oneios-tool ios check-release-addons DIR --source REPO`
 (`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
 and `oneios-tool release` locally, so its result is the same on both paths. For each kernel
-(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
+(24A446, 24B156 and 24C69 when present) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
 `0124-sapd-dyld-inject.patch`, `0136-auth-store-amfi-inject.patch`, `0137-csops-entitlements-teamid.patch`,
 `0138-fairplay-pager.patch`, and `0139-vm-apple-protect-decrypt-err.patch` at the exact SHA-256 of the patch in the checkout (a record built before
 a patch changed is stale), and it unpacks the boot addon to confirm it really carries
-`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
+`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and `addons/oneios-anisetted`.
+The matching `gpuaddon.cdhashes` must name
 each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
 addon/list pair is refused. `cargo test -p oneios-ios addon::tests::release_` covers a complete archive,
 a missing dylib, a stale list and a stale patch record. Both supported build records are required,
-whether 24B156 or 24A446 occupies the root; the gate does not silently accept a missing secondary kernel.
+whether 24B156 or 24A446 occupies the root.
+
+When the local release includes the runtime add-ons and SAPD kit, `oneios-tool release VERSION --skip-tests`
+also compares the five files in every packaged build with the verified contents of the kit before drafting
+either release. A stale library with its own matching signature list still fails the comparison. This check
+also runs with `--build-only`. The release tests cover a stale signed Apple ID library and a missing daemon.
 
 To build a local release with fresh hosted kernels before the public kernel pins are updated, set
 both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output
@@ -1373,6 +1447,14 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
    0.1.0-dev`, then `adb push`).
 
 ## CI and releases
+
+The iKernel release inventory requires the signed `vpn-auth` and `camera-zoom`
+libraries. The local release and CI guest builders include both, and the
+runtime archive check refuses a partial kit. Preparation compares the installed
+VPN helper with its runtime copy on iOS 27.2.1 and 27.3 even on a restored
+root whose install stamp still matches. Camera zoom keeps its existing device
+and build restrictions. Host tests cover the archive and restored-root paths.
+The VPN consent flow still needs a phone test.
 
 The "build and release" workflow, `.github/workflows/release.yml`, builds the runtime and app. It calls
 `.github/workflows/metal-plugin.yml` for the native Reims guest. Manual runs of that workflow still build
