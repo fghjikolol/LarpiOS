@@ -2977,37 +2977,66 @@ NSDictionary *oneios_signin_gsa_identity(void)
     return have;
 }
 
+/* One POST of an iCloud request body to PATH of a loopback service. */
+static NSData *oneios_nac_post(NSString *base, NSString *path, NSData *body, int connect_ms, int64_t total_ms,
+                               long *status, int *connect_err)
+{
+    const char *urlc = [base stringByAppendingString:path].UTF8String;
+    char host[64] = "";
+    char pathc[512] = "";
+    uint16_t port = 0u;
+    *status = 0;
+    *connect_err = EINVAL;
+    if (urlc == NULL || total_ms <= 0 || !oneios_anisette_is_loopback_url(urlc) ||
+        !oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, pathc, sizeof(pathc)))
+        return nil;
+    NSData *sig = oneios_loopback_http_request(port, pathc, @"POST", @{@"Content-Type": @"application/octet-stream"},
+                                               body ?: [NSData data], connect_ms, (int)total_ms, 16384u, status,
+                                               connect_err);
+    return *status == 200 && sig.length > 0 ? sig : nil;
+}
+
+/*
+ * Straight from sapd, whose answer tells a missing part (503) from a failed handshake (500). oneios-anisetted answers
+ * 503 to both, and only it knows a relay, so it is asked when sapd does not run. Settings shows its spinner all this
+ * time and accountsd asks for several requests in a row: 25 s for everything, then no more tries for 60 s.
+ */
 NSData *oneios_signin_nac_signature(NSData *body)
 {
-    /* oneios-anisetted passes /absinthe-sign on to sapd and refuses at once for 5 s after a failure. */
     static int64_t dead_until_ms;
-    NSString *base = oneios_anisette_base_url();
-    const char *urlc = [base stringByAppendingString:@"/absinthe-sign"].UTF8String;
-    char host[64] = "";
-    char path[512] = "";
-    uint16_t port = 0u;
-    if (urlc == NULL || !oneios_anisette_is_loopback_url(urlc) ||
-        !oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, path, sizeof(path)))
-        return nil;
     if (oneios_monotonic_ms() < __atomic_load_n(&dead_until_ms, __ATOMIC_RELAXED))
         return nil;
+    const char *env = getenv("ONEIOS_NAC_URL");
+    NSString *sapd = env && env[0] ? [NSString stringWithUTF8String:env] : @"http://127.0.0.1:8099";
     BOOL is_main = oneios_is_main_thread();
-    for (int attempt = 0; attempt < (is_main ? 1 : 4); attempt++) {
+    int connect_ms = is_main ? 80 : 1000;
+    int64_t deadline_ms = oneios_monotonic_ms() + (is_main ? 250LL : 25000LL);
+    long status = 0;
+    int err = 0;
+    NSData *sig = nil;
+    /* sapd is started again after a crash, and a session that Apple ended is made anew by a second try. */
+    for (int attempt = 0; attempt < (is_main ? 1 : 3) && sig == nil; attempt++) {
         if (attempt > 0)
-            usleep(5500000);
-        long status = 0;
-        NSData *sig = oneios_loopback_http_request(port, path, @"POST", @{@"Content-Type": @"application/octet-stream"},
-                                                   body ?: [NSData data], is_main ? 80 : 1000, is_main ? 250 : 40000,
-                                                   16384u, &status, NULL);
-        if (status == 200 && sig.length > 0)
-            return sig;
-        if (status != 503)
+            usleep(1000000);
+        sig = oneios_nac_post(sapd, @"/absinthe-sign", body, connect_ms, deadline_ms - oneios_monotonic_ms(), &status,
+                              &err);
+        if (sig == nil && err == 0 && status != 500)
             break;
     }
-    if (!is_main)
-        __atomic_store_n(&dead_until_ms, oneios_monotonic_ms() + 30000LL, __ATOMIC_RELAXED);
-    os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: no iCloud (NAC) signature from sapd: is the SAPD kit complete?");
-    return nil;
+    if (sig == nil && err != 0) {
+        long relay_status = 0;
+        int relay_err = 0;
+        sig = oneios_nac_post(oneios_anisette_base_url() ?: @"", @"/absinthe-sign", body, connect_ms,
+                              deadline_ms - oneios_monotonic_ms(), &relay_status, &relay_err);
+    }
+    if (sig == nil) {
+        if (!is_main)
+            __atomic_store_n(&dead_until_ms, oneios_monotonic_ms() + 60000LL, __ATOMIC_RELAXED);
+        os_log_error(OS_LOG_DEFAULT,
+                     "OneiOSAppleID: no iCloud (NAC) signature: sapd answered %ld, connect error %d (0 and 0: too slow)",
+                     status, err);
+    }
+    return sig;
 }
 
 id oneios_signin_build_baa(NSDictionary *hdrs)

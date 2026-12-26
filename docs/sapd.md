@@ -27,8 +27,7 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
    `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
    from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
-   rebuilding the image. The runtime's copies of the shims and of `oneios-anisetted` also replace those of an older
-   kit or image add-on, because a runtime update leaves both in place. `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
+   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
    or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
    Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
@@ -276,8 +275,9 @@ line `sapd[nac]: per-device identity bound (uuid=… serial=…)` records it.
 
 `setup.icloud.com` refuses a login without `X-MMe-Nas-Qualify` (HTTP 400, `x-apple-reason-code: 3005`). In Settings,
 `accountsd`, `appleaccountd`, `ind` and `familycircled`, `liboneios-appleid.dylib` answers `AAURLSessionContext` and
-`AAAbsintheSigner` (and `AKAbsintheSigner` in AuthKit) with sapd's signature, over `oneios-anisetted`'s
-`/absinthe-sign`. It waits while the engine warms up. Without a signature the header is left out. The same shim puts
+`AAAbsintheSigner` (and `AKAbsintheSigner` in AuthKit) with sapd's signature, on `127.0.0.1:8099`
+(`ONEIOS_NAC_URL`), or over `oneios-anisetted`'s relay when sapd does not run. One signature gets 25 seconds at most.
+Without one the header is left out, Apple refuses the login and Settings says so. The same shim puts
 one device identity, the one the Anisette data belongs to, on the GrandSlam and iCloud requests, and lets sign-out
 finish without `backupd` and Find My. The hooks are ported from `tiann/iauth@88c16e9` (GPL-3.0-or-later,
 `tools/sapd/compat/OneiOSSignInCompat.mm`). iCloud Drive stays off in `accountsd`: `bird` needs file ACLs, which

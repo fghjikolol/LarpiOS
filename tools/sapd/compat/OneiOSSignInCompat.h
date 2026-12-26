@@ -34,8 +34,8 @@ BOOL oneios_signin_anisette_available(void);
 NSDictionary *oneios_signin_anisette_headers(void);
 /* The device identity that the Anisette data belongs to, as {client, device, user}, or nil. */
 NSDictionary *oneios_signin_gsa_identity(void);
-/* sapd's Absinthe/NAC signature of an iCloud request body (X-MMe-Nas-Qualify), or nil. Waits for sapd's engine to
- * warm up, so call it off the main thread; on the main thread it tries once, briefly. */
+/* sapd's Absinthe/NAC signature of an iCloud request body (X-MMe-Nas-Qualify), or nil. Takes up to 25 s,
+ * so call it off the main thread; on the main thread it tries once, briefly. */
 NSData *oneios_signin_nac_signature(NSData *body);
 /* Build an AKBAAAttestationData (with setClientOrHostExcludesBAA:YES) from Anisette headers, or nil. */
 id oneios_signin_build_baa(NSDictionary *hdrs);

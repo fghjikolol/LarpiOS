@@ -122,7 +122,7 @@ typedef void (^OkErr)(BOOL, NSError *);
 }
 @end
 
-static std::atomic<int> g_sign_calls{0}, g_sign_refuse{0};
+static std::atomic<int> g_sign_calls{0}, g_sign_refuse{0}, g_sign_status{500};
 
 // Answers "/" and "/absinthe-sign" as oneios-anisetted does.
 static uint16_t serve(void) {
@@ -153,7 +153,7 @@ static uint16_t serve(void) {
                 g_sign_calls++;
                 if (g_sign_refuse > 0) {
                     g_sign_refuse--;
-                    status = "503 Service Unavailable";
+                    status = std::to_string(g_sign_status) + " Refused";
                     body = "{}";
                 } else {
                     body = "sig:" + in.substr(in.find("\r\n\r\n") + 4);
@@ -176,7 +176,9 @@ static uint16_t g_port;
 // Before the shim's own constructor: it reads the address once.
 __attribute__((constructor(101))) static void early(void) {
     g_port = serve();
-    setenv("ONEIOS_ANISETTE_URL", ("http://127.0.0.1:" + std::to_string(g_port)).c_str(), 1);
+    const std::string url = "http://127.0.0.1:" + std::to_string(g_port);
+    setenv("ONEIOS_ANISETTE_URL", url.c_str(), 1);
+    setenv("ONEIOS_NAC_URL", url.c_str(), 1);
 }
 
 static NSMutableURLRequest *req(NSString *url) {
@@ -204,7 +206,7 @@ int main(void) {
         [other ak_addClientInfoHeader];
         CHECK([[other valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:@"iphone"]);
 
-        // The iCloud signature. sapd's engine is still warming up for the first request.
+        // The iCloud signature. The first handshake with Apple fails.
         __block NSDictionary *headers = nil;
         g_sign_refuse = icloud ? 1 : 0;
         dispatch_async(q, ^{
@@ -233,6 +235,26 @@ int main(void) {
                                       }];
         CHECK(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)));
         CHECK(icloud ? [sig isEqualToData:want] : sig == nil);
+
+        // Without the engine (503) there is one try and an answer at once, and then none for a minute.
+        if (icloud) {
+            g_sign_status = 503;
+            g_sign_refuse = 1000;
+            const int before = g_sign_calls;
+            for (int i = 0; i < 3; i++) {
+                const double t0 = CFAbsoluteTimeGetCurrent();
+                __block BOOL called = NO;
+                [[AAURLSessionContext new] _additionalAbsintheHeadersForData:[NSData data]
+                                                                  withFlowID:nil
+                                                                  completion:^(NSDictionary *h, NSError *e) {
+                                                                      called = !h && !e;
+                                                                      dispatch_semaphore_signal(sem);
+                                                                  }];
+                CHECK(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)));
+                CHECK(called && CFAbsoluteTimeGetCurrent() - t0 < 2);
+            }
+            CHECK(g_sign_calls == before + 1);
+        }
 
         // The token exchange, and only that.
         AALoginAccountRequest *login = [AALoginAccountRequest new];
