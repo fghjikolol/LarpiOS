@@ -21,7 +21,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/x86" "$RUNNER_TEMP/kit"
-          tools/oneios-tool/target/release/oneios-tool sapd kit-fetch --out "$RUNNER_TEMP/kit" 2>&1 | tail -25
+          tools/oneios-tool/target/release/oneios-tool sapd kit-fetch --release sapd-kit-0.1.120 --out "$RUNNER_TEMP/kit" 2>&1 | tail -25
           cp -a "$RUNNER_TEMP/kit/sapd-home/." "$RUNNER_TEMP/x86/"
           cp -a "$RUNNER_TEMP/x86" "$RUNNER_TEMP/arm"
           tools/oneios-tool/target/release/oneios-tool sapd nac-fetch --out "$RUNNER_TEMP/arm/fp-engines" 2>&1 | tail -5 || echo "::error::nac-fetch failed"
