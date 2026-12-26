@@ -209,15 +209,15 @@ fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<
     Ok(())
 }
 
+/// OneiOS's own shims and Anisette daemon from the runtime's add-on, over those of the kit or the image. Both of those
+/// stay on the phone when the runtime is updated, so an older copy would hide the runtime's fixes (a 0.1.118 or 0.1.119
+/// kit kept the `liboneios-appleid.dylib` that crashes Settings and akd, #576). True when it adds the daemon.
 fn supplement_from_runtime(
     image: &Path,
     runtime_dir: Option<&Path>,
     payload: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<bool> {
     let Some(runtime) = runtime_dir else { return Ok(false) };
-    if OPTIONAL_COMPAT.iter().all(|(rel, _)| payload.contains_key(*rel)) {
-        return Ok(false);
-    }
     let build = json::load(image.join("manifest.json"))
         .ok()
         .and_then(|m| m.get("build").and_then(json::Value::as_str).map(str::to_owned));
@@ -241,12 +241,12 @@ fn supplement_from_runtime(
         Ok(true)
     })? {
         for (rel, addon_rel) in OPTIONAL_COMPAT {
-            if !payload.contains_key(rel) && (name == addon_rel || name == format!("oneios/sapd/{rel}")) {
+            if name == addon_rel || name == format!("oneios/sapd/{rel}") {
                 verify_binary(rel, &data, None)?;
-                if rel == ANISETTE_DAEMON {
+                let old = payload.insert(rel.to_owned(), data);
+                if rel == ANISETTE_DAEMON && old.is_none() {
                     added_anisette = true;
                 }
-                payload.insert(rel.to_owned(), data);
                 break;
             }
         }
@@ -819,6 +819,48 @@ mod tests {
         assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
         let cache = document(&out.join("launchd.plist")).unwrap();
         assert!(cache.get("LaunchDaemons").unwrap().get(ANISETTE_JOB).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_shims_replace_older_ones_of_the_kit_and_of_the_image() {
+        let (dir, mut files) = fixture("runtime-newer-shims");
+        let (old, newer) = (files[3].2.clone(), files[2].2.clone());
+        // The same dylib with one byte more, so the two can be told apart.
+        let mut fixed = old.clone();
+        fixed.push(0);
+        let runtime_dir = dir.join("runtime");
+        fs::create_dir_all(runtime_dir.join("kernel")).unwrap();
+        let rt_addon = vec![(APPLEID_ADDON_PATH.to_owned(), 0o755, fixed.clone())];
+        fs::write(runtime_dir.join("kernel/gpuaddon"), addon::pack(&rt_addon).unwrap()).unwrap();
+        let staged = |out: &Path| fs::read(out.join("payload/lib/liboneios-appleid.dylib")).unwrap();
+
+        // An image add-on that carries the shim and the daemon.
+        files.push((format!("oneios/sapd/{ANISETTE_DAEMON}"), 0o755, newer.clone()));
+        files.push((APPLEID_ADDON_PATH.to_owned(), 0o755, old.clone()));
+        fs::write(dir.join("kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
+        let out = dir.join("out-image");
+        assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (image add-on)");
+        assert_eq!(staged(&out), old);
+        let state = prepare_with_runtime(&dir, &dir, &out, None, Some(&runtime_dir), &[ASSET]).unwrap();
+        assert_eq!((state, staged(&out)), ("ready (image add-on)", fixed.clone()));
+        // The daemon is not in this runtime, so the image's stays.
+        assert!(out.join("payload/oneios-anisetted").is_file());
+
+        // A staged kit.
+        fs::remove_file(dir.join("kernel.kc.gpuaddon")).unwrap();
+        fs::remove_dir_all(dir.join("overlay/userland/sapd")).unwrap();
+        let kit_dir = dir.join("sapd-kit");
+        fs::create_dir_all(kit_dir.join("lib")).unwrap();
+        fs::create_dir_all(kit_dir.join(SAPD_ASSETS_DIR)).unwrap();
+        fs::write(kit_dir.join(SAPD_DAEMON), &files[2].2).unwrap();
+        fs::write(kit_dir.join(MESCAL_DYLIB), &old).unwrap();
+        fs::write(kit_dir.join(APPLEID_DYLIB), &old).unwrap();
+        fs::write(kit_dir.join(ANISETTE_DAEMON), &newer).unwrap();
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
+        let out = dir.join("out-kit");
+        let state = prepare_with_runtime(&dir, &dir, &out, Some(&kit_dir), Some(&runtime_dir), &[ASSET]).unwrap();
+        assert_eq!((state, staged(&out)), ("ready (staged kit)", fixed));
         fs::remove_dir_all(dir).unwrap();
     }
 
