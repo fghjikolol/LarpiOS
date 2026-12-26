@@ -1,0 +1,44 @@
+# Can OneiOS's signer make an iCloud (NAC) signature? Its own two Apple requests, with a made-up device and no account.
+name: nac test
+on:
+  push:
+    branches: ['s25-nactest']
+permissions:
+  contents: read
+jobs:
+  nac:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build guest sapd --component host 2>&1 | tail -15
+          find out tools/sapd/target/release -maxdepth 3 -name 'sapd*' -type f | head
+      - name: Apple's files
+        run: |
+          set -euo pipefail
+          s=tools/sapd/target/release/sapd
+          export LD_LIBRARY_PATH="$PWD/out/unicorn/host"
+          mkdir -p "$RUNNER_TEMP/x86"
+          "$s" assets fetch --flavor macos "$RUNNER_TEMP/x86"
+          cp -a "$RUNNER_TEMP/x86" "$RUNNER_TEMP/arm"
+          tools/oneios-tool/target/release/oneios-tool sapd nac-fetch --out "$RUNNER_TEMP/arm/fp-engines" 2>&1 | tail -5 || echo "::error::nac-fetch failed"
+          find "$RUNNER_TEMP/x86" "$RUNNER_TEMP/arm" -type f | xargs ls -la
+      - name: Sign
+        run: |
+          s=tools/sapd/target/release/sapd
+          export LD_LIBRARY_PATH="$PWD/out/unicorn/host"
+          for e in x86 arm; do for id in none state; do
+            t="$RUNNER_TEMP/$e-$id"; mkdir -p "$t"
+            [ $id = none ] || echo '{"device_id":"3F2504E0-4F89-41D3-9A0C-0305E82C3301","hw_hex":"00112233445566778899aabbccddeeff00112233"}' > "$t/state.json"
+            HOME="$t" SAPD_HOME="$RUNNER_TEMP/$e" ONEIOS_ADI_DIR="$t" "$s" serve > "$t/log" 2>&1 &
+            p=$!; sleep 12
+            for n in 1 2; do
+              r=$(head -c 690 /dev/zero | tr '\0' 'a' | curl -sS -m 150 -o "$t/out$n" -w '%{http_code} %{size_download} bytes %{time_total}s' --data-binary @- http://127.0.0.1:8099/absinthe-sign 2>&1)
+              echo "::notice::$e $id #$n: $r $(head -c 300 "$t/out$n" | tr -cd ' -~' | head -c 200)"
+            done
+            curl -sS -m 5 http://127.0.0.1:8099/health; kill $p; wait $p 2>/dev/null; sed 's/^/  /' "$t/log" | tail -25
+          done; done
