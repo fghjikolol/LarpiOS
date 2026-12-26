@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Put rebuilt xnuhost, ikernel, oneios-tool, the settings list and liboneios-appleid.dylib into the official runtime package.
+"""Put rebuilt xnuhost, ikernel, oneios-tool, the settings list, the switch script and liboneios-appleid.dylib into the official runtime package.
 Every other file stays byte for byte.
 
   s25-package.py OFFICIAL.tar.zst NEW_DIR VERSION COMMIT OUT.tar.zst
@@ -10,6 +10,7 @@ OFFICIAL = "ca9a050d712f346a3751b54aa94900758e4fe9c4948c0446226c42e6bba6e9f1"  #
 SWAP = ("bin/xnuhost", "bin/ikernel", "bin/oneios-tool")
 ADDONS = ("kernel/gpuaddon", "kernel/24A446/gpuaddon", "kernel/24C69/gpuaddon")
 SHIM = "addons/liboneios-appleid.dylib"
+SCRIPT = "scripts/oneios_switch.sh"  # the case steps
 CATALOG = "lib/switches.json"  # what the app's Switches screen shows
 
 
@@ -107,10 +108,14 @@ def main():
     body = open(f"{new_dir}/switches.json", "rb").read()
     before, after = (json.loads(b) for b in (old[CATALOG][1], body))
     added = [s for s in after["switches"] if s not in before["switches"]]
-    print("::notice::settings added:", json.dumps(added))
-    assert len(added) == 1 and "cell-slot" in json.dumps(added[0]), "not only cell-slot is new"
-    assert [s for s in after["switches"] if s not in added] == before["switches"], "another setting changed"
+    print("::notice::settings added or changed:", json.dumps(added))
+    ours = ('"cell-slot"', '"s25-case-cpu-cap"')
+    assert len(added) == 2 and all(any(k in json.dumps(s) for s in added) for k in ours), "not only our two settings"
+    kept = [s for s in before["switches"] if '"s25-case-cpu-cap"' not in json.dumps(s)]
+    assert [s for s in after["switches"] if s not in added] == kept, "another setting changed"
     fresh[CATALOG] = body
+    fresh[SCRIPT] = open(f"{new_dir}/oneios_switch.sh", "rb").read()
+    assert fresh[SCRIPT].startswith(b"#!/system/bin/sh") and b"s25_gpu_step" in fresh[SCRIPT], "not the new switch script"
     shim = open(f"{new_dir}/liboneios-appleid.dylib", "rb").read()
     new_hash = cdhash(shim)
     for path in ADDONS:
@@ -142,7 +147,7 @@ def main():
     subprocess.run(["zstd", "-q", "-f", "-19", "--long=27", "-T0", "-o", out], input=packed.getvalue(), check=True)
     result, files = check(unpack(out))
     changed = sorted(p for p in files if files[p][1] != old[p][1])
-    assert changed == sorted([*SWAP, CATALOG, *ADDONS, *(a + ".cdhashes" for a in ADDONS), "runtime.json"]) and len(files) == len(old), changed
+    assert changed == sorted([*SWAP, CATALOG, SCRIPT, *ADDONS, *(a + ".cdhashes" for a in ADDONS), "runtime.json"]) and len(files) == len(old), changed
     digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
     print(f"::notice::{out.rsplit('/', 1)[-1]} {result['version']}: {len(files)} files, changed {changed}, sha256 {digest}")
 

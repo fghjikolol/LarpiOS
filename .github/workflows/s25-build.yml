@@ -118,6 +118,7 @@ jobs:
           test -s "$dst/xnuhost" && test -s "$dst/ikernel" && test -s "$dst/oneios-tool"
           file "$dst/xnuhost" "$dst/ikernel" "$dst/oneios-tool"
           "$ONEIOS_TOOL" switches --json > "$dst/switches.json"
+          cp runtime/scripts/oneios_switch.sh "$dst/"
           git rev-parse HEAD > "$dst/commit"
           (cd "$dst" && sha256sum xnuhost ikernel oneios-tool > SHA256SUMS && cat SHA256SUMS)
       - name: Name the compiler
@@ -137,7 +138,7 @@ jobs:
       - name: Put them into the official 0.1.120 package
         env:
           # OneOS drops what follows the "-" and replaces an equal version by the official release. .1 is above 0.1.120.
-          VERSION: 0.1.120.1-s25.4
+          VERSION: 0.1.120.1-s25.5
         run: |
           set -euo pipefail
           name=oneios-runtime-0.1.120-arm64.tar.zst

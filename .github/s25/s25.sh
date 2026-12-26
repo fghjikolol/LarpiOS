@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Run on the phone as root, with iOS stopped:  sh s25.sh VERB [ARCHIVE]
-#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | signin-kit | iauth-off | ios-log
+#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | signin-kit | iauth-off | heat | ios-log
 # It changes only native-cellular, cell-slot and ikernel-jailbreak in xnuhost.conf, /var/jb of iOS, and what OneiOS's own
 # "repair iKernel" changes. A failed change puts xnuhost.conf back.
 D=${ONEIOS_STAGE:-/data/local/tmp/oneios}
@@ -28,7 +28,7 @@ ready() {
     running && die "iOS is running. Return to One UI first."
     case "$(version)" in
         0.1.114-s25.[2-9]*|0.1.116-s25.[1-9]*|0.1.117-s25.[1-9]*|0.1.120-s25.[1-9]*|0.1.120.1-s25.[1-9]*) ;;
-        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.4 in the OneOS app first." ;;
+        *) die "the installed runtime is '$(version)'. Install oneios-runtime-0.1.120.1-s25.5 in the OneOS app first." ;;
     esac
 }
 
@@ -78,7 +78,7 @@ cellular_on() {
     esac
     if [ -n "$slot" ]; then
         case "$(version)" in
-            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.4 in the OneOS app first." ;;
+            0.1.117-s25.1) die "0.1.117-s25.1 cannot choose a SIM. Install oneios-runtime-0.1.120.1-s25.5 in the OneOS app first." ;;
             0.1.117-*|0.1.120-*|0.1.120.1-*) set_conf cell-slot "$slot"; say "Mobile data will use SIM $slot." ;;
         esac
     else
@@ -149,10 +149,10 @@ signin_check() {
     kit=$D/sapd-kit
     img=$D/image/kernel.kc.gpuaddon
     case "$(version)" in
-        0.1.120.1-s25.3) fix "runtime 0.1.120.1-s25.3 can load for ever after the password. Install 0.1.120.1-s25.4." ;;
+        0.1.120.1-s25.3) fix "runtime 0.1.120.1-s25.3 can load for ever after the password. Install 0.1.120.1-s25.5." ;;
         0.1.120.1-s25.*) say "ok   runtime $(version)" ;;
-        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.4." ;;
-        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.4." ;;
+        *-s25.*) fix "runtime $(version): OneOS replaces it by the official one. Install 0.1.120.1-s25.5." ;;
+        *) fix "runtime $(version) is the official one, without the iCloud sign-in. Install 0.1.120.1-s25.5." ;;
     esac
     where=; signer=0
     # An image add-on that has the sign-in service is used before the kit.
@@ -287,6 +287,26 @@ iauth_off() {
     fi
 }
 
+# How warm the phone is and what holds its speed down, now. Reads only; best while iOS runs.
+heat() {
+    node() { cat "$1" 2>/dev/null; }
+    deg() { t=$(node "$1"); case "$t" in ''|*[!0-9]*) echo "?" ;; *) echo "$((t / 10)).$((t % 10)) C" ;; esac; }
+    mhz() { case "$1" in ''|*[!0-9]*) echo "?" ;; *) echo "$(($1 / $2)) MHz" ;; esac; }
+    bat=/sys/class/power_supply/battery gpu=/sys/class/kgsl/kgsl-3d0
+    say "runtime: $(version)"
+    running && say "iOS: running" || say "iOS: stopped (start it and run this again for useful numbers)"
+    say "case $(deg $bat/lrp), battery $(deg $bat/temp)"
+    say "heat step: $(node "$D/control/cpu-cap.level") (0 none; 1, 2, 3 from 42, 44, 46 C)"
+    set25=$(value s25-case-cpu-cap)
+    say "setting s25-case-cpu-cap: ${set25:-not set (on)}"
+    say "screen rate chosen (display-hz): $(value display-hz)"
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        say "CPU ${p##*/}: now $(mhz "$(node "$p/scaling_cur_freq")" 1000), limit $(mhz "$(node "$p/scaling_max_freq")" 1000) of $(mhz "$(node "$p/cpuinfo_max_freq")" 1000)"
+    done
+    say "One UI's limits when iOS started: $(awk '/scaling_max_freq/ { printf "%d MHz ", $2 / 1000 }' "$D/control/base/clocks" 2>/dev/null)"
+    say "GPU: now $(mhz "$(node $gpu/gpuclk)" 1000000), limit $(mhz "$(node $gpu/max_gpuclk)" 1000000), busy $(node $gpu/gpu_busy_percentage)"
+}
+
 # iOS's own log of the last session, only the parts about AirDrop and the always-on display.
 ios_log() {
     cache=$ROOT/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e
@@ -306,9 +326,10 @@ case "${1:-}" in
     signin-check) signin_check ;;
     iauth-off) iauth_off ;;
     signin-kit) signin_kit ;;
+    heat) heat ;;
     cellular-on) ready; cellular_on "${2:-}"; say "DONE. Start iOS, wait a minute, then turn Wi-Fi off in iOS and open a page." ;;
     cellular-off) ready; change native-cellular 0; say "DONE. Mobile data in iOS is off again." ;;
     jailbreak-on) ready; jailbreak_on "${2:-}" ;;
     jailbreak-off) ready; change ikernel-jailbreak 0; say "DONE. Sileo and its packages stay on the phone but no longer load." ;;
-    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, signin-kit, iauth-off, ios-log" ;;
+    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, signin-kit, iauth-off, heat, ios-log" ;;
 esac
