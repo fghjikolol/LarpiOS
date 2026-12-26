@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Run on the phone as root, with iOS stopped:  sh s25.sh VERB [ARCHIVE]
-#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | ios-log
+#   status | cellular-on [1|2] | cellular-off | jailbreak-on ARCHIVE | jailbreak-off | signin-check | iauth-off | ios-log
 # It changes only native-cellular, cell-slot and ikernel-jailbreak in xnuhost.conf, /var/jb of iOS, and what OneiOS's own
 # "repair iKernel" changes. A failed change puts xnuhost.conf back.
 D=${ONEIOS_STAGE:-/data/local/tmp/oneios}
@@ -173,7 +173,7 @@ signin_check() {
     off=$(grep -oE '(oneios-(anisette|appleid-compat|sapd-inject|service-addon)|sheng-gpu-addon)=0' "$CONF" 2>/dev/null | tr '\n' ' ')
     [ -z "$off" ] || fix "turned off in xnuhost.conf: $off"
     if [ -f "$JB/usr/lib/TweakInject/AuthCompat.dylib" ] || [ -f "$JB/usr/libexec/idroid-anisetted" ]; then
-        fix "iauth (iDroid Apple Auth) is still installed. Remove it in Sileo, then restart iOS."
+        fix "iauth (iDroid Apple Auth) is still installed. Stop iOS and run s25-iauth-off.bat."
         tweaks=$(value ikernel-tweaks)
         [ -n "$tweaks" ] || { [ -e "$JB/.oneios_tweaks_enabled" ] && tweaks=1; }
         case "$tweaks" in
@@ -184,6 +184,68 @@ signin_check() {
         say "ok   iauth is not installed"
     fi
     [ "$bad" = 0 ] && say "DONE. Nothing to fix." || say "DONE. See the FIX lines."
+}
+
+# Takes iauth (dev.idroid.ext.appleauth) out of the stopped iOS without Sileo or dpkg. Its files are moved to
+# $D/iauth-removed, not deleted. Other packages, the iOS data and the signed-in accounts stay as they are.
+IAUTH=dev.idroid.ext.appleauth
+iauth_off() {
+    [ "$(id -u)" = 0 ] || die "this needs root: KernelSU > Superuser > Shell > allow"
+    [ -d "$ROOT/private/var" ] || die "no prepared iKernel iOS on this phone"
+    running && die "iOS is running. Return to One UI first."
+    [ ! -L "$JB" ] || die "/var/jb is a link. Not touching it."
+    [ -d "$JB" ] || { say "DONE. iauth is not installed: this iOS has no /var/jb at all."; return; }
+    keep=$D/iauth-removed
+    n=2
+    while [ -e "$keep" ]; do keep=$D/iauth-removed-$n; n=$((n + 1)); done
+    count=0
+    out() { # <path under /var/jb>
+        [ -e "$JB/$1" ] || [ -L "$JB/$1" ] || return 0
+        mkdir -p "$keep/${1%/*}" && mv "$JB/$1" "$keep/$1" || die "could not move /var/jb/$1. The rest is in $keep"
+        say "  removed /var/jb/$1"
+        count=$((count + 1))
+    }
+    for f in usr/lib/TweakInject/AuthCompat.dylib usr/lib/TweakInject/AuthCompat.plist \
+        usr/libexec/idroid-anisetted usr/libexec/idroid-nacd usr/libexec/idroid-auth-selftest \
+        Library/LaunchDaemons/dev.idroid.ext.anisetted.plist Library/LaunchDaemons/dev.idroid.ext.nacd.plist \
+        var/db/idroid-auth tmp/.run-auth-selftest; do
+        out "$f"
+    done
+    # The loader has the same name as ElleKit's. Only iauth's own names this service.
+    if [ -f "$JB/usr/lib/TweakInject.dylib" ] && grep -a -q 'com\.apple\.fpsd' "$JB/usr/lib/TweakInject.dylib"; then
+        out usr/lib/TweakInject.dylib
+    fi
+    for db in Library/dpkg var/lib/dpkg; do
+        [ ! -L "$JB/$db" ] || continue
+        for f in "$JB/$db/info/$IAUTH".*; do
+            [ ! -e "$f" ] || out "$db/info/${f##*/}"
+        done
+        st=$JB/$db/status
+        if [ -f "$st" ] && [ ! -L "$st" ] && grep -q "^Package: $IAUTH\$" "$st"; then
+            mkdir -p "$keep/$db" && cat "$st" > "$keep/$db/status" || die "could not copy the package list"
+            awk -v p="Package: $IAUTH" 'BEGIN { RS = ""; ORS = "\n\n" } { n = split($0, l, "\n"); mine = 0
+                for (i = 1; i <= n; i++) if (l[i] == p) mine = 1
+                if (!mine) print }' "$keep/$db/status" > "$keep/$db/status.new" || die "could not edit the package list"
+            [ "$(grep -c '^Package: ' "$keep/$db/status.new")" = "$(($(grep -c '^Package: ' "$keep/$db/status") - 1))" ] ||
+                die "the package list did not come out right. It is unchanged."
+            cat "$keep/$db/status.new" > "$st" || { cat "$keep/$db/status" > "$st"; die "could not write the package list"; }
+            say "  removed it from the package list"
+            count=$((count + 1))
+        fi
+    done
+    # A /var/jb that held nothing else goes too, or a later jailbreak-on would refuse it.
+    if [ "$count" != 0 ] && [ ! -e "$JB/.oneios_jb_enabled" ] && [ ! -e "$JB/usr/bin/dpkg" ]; then
+        for d in usr/lib/TweakInject usr/lib usr/libexec usr Library/LaunchDaemons Library var/db var tmp .; do
+            rmdir "$JB/$d" 2>/dev/null
+        done
+        rmdir "$JB" 2>/dev/null
+    fi
+    if [ "$count" = 0 ]; then
+        say "DONE. iauth is not installed. Nothing was changed."
+    else
+        sync
+        say "DONE. iauth is gone. Its files are in $keep; you can delete that folder later."
+    fi
 }
 
 # iOS's own log of the last session, only the parts about AirDrop and the always-on display.
@@ -203,9 +265,10 @@ case "${1:-}" in
     status) status ;;
     ios-log) ios_log ;;
     signin-check) signin_check ;;
+    iauth-off) iauth_off ;;
     cellular-on) ready; cellular_on "${2:-}"; say "DONE. Start iOS, wait a minute, then turn Wi-Fi off in iOS and open a page." ;;
     cellular-off) ready; change native-cellular 0; say "DONE. Mobile data in iOS is off again." ;;
     jailbreak-on) ready; jailbreak_on "${2:-}" ;;
     jailbreak-off) ready; change ikernel-jailbreak 0; say "DONE. Sileo and its packages stay on the phone but no longer load." ;;
-    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, ios-log" ;;
+    *) die "say what to do: status, cellular-on, cellular-off, jailbreak-on ARCHIVE, jailbreak-off, signin-check, iauth-off, ios-log" ;;
 esac
