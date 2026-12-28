@@ -755,6 +755,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-drm-gpu-blit",
     "decoder",
     "decoder-codecs",
+    "decoder-av1-seq",
     "astc",
     "gpu-blob-entries",
     "gpu-down",
@@ -1121,6 +1122,8 @@ pub struct Config {
     /// decoder (auto), decoder-codecs (h264,hevc,vp9,av1; bits of oneencoder::proto::DECODER_CODECS): the video decoder
     pub decoder: Decoder,
     pub decoder_codecs: u32,
+    /// Keep only the last leading AV1 sequence header when av1C and the sample both supply one.
+    pub decoder_av1_seq: bool,
     /// gpu-blob-entries=N (65532, 78c4b86; 16384 before): the most entries of a guest 3D blob the device takes
     pub gpu_blob_entries: u32,
     /// gpu-down (governor): when the GPU level leaves the top
@@ -1594,6 +1597,7 @@ impl Config {
             display_drm_gpu_blit: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
+            decoder_av1_seq: false,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
             gpu_down: GpuDown::Governor,
             gpu_kgsl_ui_rb: false,
@@ -1964,6 +1968,7 @@ impl Config {
             }
             "decoder" => self.decoder = named(Decoder::parse(value))?,
             "decoder-codecs" => self.decoder_codecs = named(oneencoder::switches::parse_codecs(value))?,
+            "decoder-av1-seq" => self.decoder_av1_seq = flag(value)?,
             "gpu-blob-entries" => self.gpu_blob_entries = number(value, 16384, i64::from(GPU_BLOB_ENTRIES))?,
             "gpu-down" => self.gpu_down = named(GpuDown::parse(value))?,
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
@@ -2386,6 +2391,10 @@ impl Config {
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
+        take!(self, image, "decoder-av1-seq", decoder_av1_seq);
+        if !self.given("decoder-av1-seq") && !image.given("decoder-av1-seq") && device.given("decoder-av1-seq") {
+            self.decoder_av1_seq = device.decoder_av1_seq;
+        }
         take!(self, image, "astc", astc);
         take!(self, image, "gpu-blob-entries", gpu_blob_entries);
         take!(self, image, "gpu-down", gpu_down);
@@ -3386,6 +3395,7 @@ impl Config {
             | "touch-rim-mm"
             | "pen"
             | "encoder"
+            | "decoder-av1-seq"
             | "session-mode"
             | "wifi"
             | "gpu-level"
@@ -3560,6 +3570,7 @@ fn device_key(key: &str) -> bool {
             | "ios16-serial"
             | "pen"
             | "encoder"
+            | "decoder-av1-seq"
             | "session-mode"
             | "wifi"
             | "gpu-level"
