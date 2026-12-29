@@ -632,6 +632,7 @@ static TABLE: [HostDevice; 27] = [
             "perf-mode=balanced",
             "still-screen-fps=60",
             "screen-off-saver=1",
+            "charge-heat-limit=1",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

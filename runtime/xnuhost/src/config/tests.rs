@@ -2040,7 +2040,7 @@ fn host_device() {
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 60_000));
     // perf_mode.rs: only this phone has a mode by itself; a nap is never a default.
     assert_eq!((c.perf_mode, c.still_screen_fps, c.screen_off_saver), (PerfMode::Balanced, 60, true));
-    assert_eq!(c.screen_off_nap, 0);
+    assert!(c.charge_heat_limit && c.screen_off_nap == 0);
     let user = rig.finish_sets(Some(&props), None, &["perf-mode=fast", "still-screen-fps=0"]).unwrap();
     assert_eq!((user.perf_mode, user.still_screen_fps, user.screen_off_saver), (PerfMode::Fast, 0, true));
     assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
@@ -2051,7 +2051,7 @@ fn host_device() {
             && c.host_line.contains(
                 "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
             )
-            && c.host_line.contains("screen-off-saver=1, ONEIOS_THERMAL_SOC_TRIPS=1")
+            && c.host_line.contains("screen-off-saver=1, charge-heat-limit=1, ONEIOS_THERMAL_SOC_TRIPS=1")
             && c.host_line.contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
@@ -2098,7 +2098,7 @@ fn host_device() {
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
     (c.perf_mode, c.still_screen_fps) = (off.perf_mode, off.still_screen_fps);
-    c.screen_off_saver = off.screen_off_saver;
+    (c.screen_off_saver, c.charge_heat_limit) = (off.screen_off_saver, off.charge_heat_limit);
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
@@ -4455,7 +4455,7 @@ fn cell_slot_is_automatic_or_one_of_two() {
 fn heat_and_battery_settings_default_to_nothing_and_the_users_choice_wins_over_the_phones() {
     let none = Config::new();
     assert_eq!((none.perf_mode, none.still_screen_fps, none.screen_off_saver), (PerfMode::Off, 0, false));
-    assert_eq!(none.screen_off_nap, 0);
+    assert_eq!((none.screen_off_nap, none.charge_heat_limit), (0, false));
     let mut c = Config::new();
     args(&mut c, &["--set", "perf-mode=cool", "--set", "still-screen-fps=0", "--set", "screen-off-nap=10"]).unwrap();
     assert_eq!((c.perf_mode, c.still_screen_fps, c.screen_off_nap), (PerfMode::Cool, 0, 10));
@@ -4467,6 +4467,7 @@ fn heat_and_battery_settings_default_to_nothing_and_the_users_choice_wins_over_t
         ("still-screen-fps", "121"),
         ("screen-off-nap", "241"),
         ("screen-off-saver", "maybe"),
+        ("charge-heat-limit", "40"),
     ] {
         assert!(c.set(key, bad).is_err(), "{key}={bad}");
     }

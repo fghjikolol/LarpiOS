@@ -246,6 +246,18 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        auto: Some("on for the Galaxy S25"),
+        part: "fork",
+        line: false,
+        ..text(
+            conf("charge-heat-limit", BOOL, "0", None),
+            "Heat and battery",
+            "Charge slower when hot",
+            "In a takeover session Samsung's charging limit goes to 60 of 100 while the case is above 40 C and to 10 above \
+             43 C. It never exceeds One UI's own limit, which comes back with One UI.",
+        )
+    },
+    Switch {
         part: "fork",
         line: false,
         ..text(

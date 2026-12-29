@@ -417,6 +417,94 @@ equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 832000000
 cleanup
 echo 'thermal-cap test: pass (another phone takes a mode with its own case steps)'
 
+# The charging limit (charge-heat-limit): the base S25 by itself, others when asked, never above One UI's value.
+charge_fixture() { # <One UI's limit>
+    printf '%s\n' "$1" > "$FIXTURE/sys/class/power_supply/battery/siop_level"
+    cat >> "$FIXTURE/bin/sleep" <<'CHARGE_SLEEP'
+cat "$t/sys/class/power_supply/battery/siop_level" >> "$t/charge-seen"
+CHARGE_SLEEP
+}
+charge_seen() { # the values it went through, once each
+    got=$(uniq "$FIXTURE/charge-seen" | tr '\n' ' ')
+    [ "$got" = "$1" ] || fail "charging went '$got', expected '$1'"
+}
+restore_one_ui() {
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+        fail "the return's write-back failed: $OUTPUT"
+}
+new_fixture 390 300
+s25_fixture
+charge_fixture 100
+printf '400 300\n430 300\n420 300\n410 300\n410 300\n410 300\n390 300\n380 300\n380 300\n380 300\n380 300\n' > "$FIXTURE/thermal-next"
+run_cap
+charge_seen '100 60 10 60 100 '
+contains 'charging: limit 60 of 100 at case 40.0 C'
+equals_file "$stage/control/base/charge" '/sys/class/power_supply/battery/siop_level 100'
+restore_one_ui
+printf '%s\n' "$OUTPUT" | grep -q 'charging:' && fail 'a limit already given back was written again'
+cleanup
+
+# A session that ends hot: the return gives One UI's limit back.
+new_fixture 440 300
+s25_fixture
+charge_fixture 80
+lines 3 '440 300' > "$FIXTURE/thermal-next"
+run_cap
+charge_seen '10 '
+restore_one_ui
+contains 'charging: /sys/class/power_supply/battery/siop_level 10 -> 80'
+equals_file "$FIXTURE/sys/class/power_supply/battery/siop_level" 80
+echo '/sys/class/power_supply/battery/online 0' > "$stage/control/base/charge"
+restore_one_ui
+contains 'is not a limit: not written'
+[ ! -e "$FIXTURE/sys/class/power_supply/battery/online" ] || fail 'the return wrote another node'
+cleanup
+
+# One UI's own lower limit stays; the setting off, another phone, another sensor or a phone without the node: no write.
+new_fixture 440 300
+s25_fixture
+charge_fixture 5
+lines 3 '440 300' > "$FIXTURE/thermal-next"
+run_cap
+charge_seen '5 '
+cleanup
+for none in off other sensor node; do
+    new_fixture 440 300
+    [ "$none" = other ] || s25_fixture
+    [ "$none" != off ] || printf 'charge-heat-limit=0\n' > "$stage/config/xnuhost.conf"
+    [ "$none" = node ] || charge_fixture 100
+    if [ "$none" = sensor ]; then
+        rm "$FIXTURE/sys/class/power_supply/battery/lrp"
+        mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+        echo 440 > "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+    fi
+    : > "$FIXTURE/thermal-next"
+    run_cap
+    [ "$none" = node ] || charge_seen '100 '
+    [ ! -e "$stage/control/base/charge" ] || fail "$none: a charging limit was recorded"
+    [ ! -e "$FIXTURE/sys/class/power_supply/battery/siop_level" ] || [ "$none" != node ] || fail 'the node was made'
+    cleanup
+done
+new_fixture 440 300
+mkdir -p "$stage/config"
+printf 'charge-heat-limit=1\n' > "$stage/config/xnuhost.conf"
+charge_fixture 100
+: > "$FIXTURE/thermal-next"
+run_cap
+charge_seen '10 '
+cleanup
+# With the case steps off the charger still follows the case, and the clocks do not.
+new_fixture 460 300
+s25_fixture
+printf 's25-case-cpu-cap=0\n' > "$stage/config/xnuhost.conf"
+charge_fixture 100
+: > "$FIXTURE/thermal-next"
+run_cap
+charge_seen '10 '
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+echo 'thermal-cap test: pass (charging slows with the case, never above One UI limit, and is given back)'
+
 # The real switch can only pick DRM when a matching runtime opts in and a card
 # exists. A user config or a hosted session must never be switched out from
 # under Android's display service.
