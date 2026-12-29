@@ -688,6 +688,7 @@ pub fn dispatch_gnss_callback(
         }
         CB_LOCATION => {
             let fix = decode_gnss_location(r)?;
+            super::perf_mode::used(super::perf_mode::Use::Location);
             on_event(GnssEvent::Location(fix));
         }
         CB_NMEA => {
