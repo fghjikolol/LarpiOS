@@ -4,6 +4,7 @@
 #   1. Android 16/17 audioserver return deadlock (#534, #510, #524)
 #   2. Display composer discovery and start/restart (#486, #514, #507, #505), HIDL registration (#625, #628)
 #   3. Android 14 shmem_enabled sysfs write via shell builtin echo + readback (#503)
+#   5. A session paused with the screen off runs again before it is asked to end; the charging limit goes back
 set -eu
 
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -582,3 +583,47 @@ contains "kernel: [20249.923598] wacom_w90xx 60-0056: [sec_input] enabled_store:
 not_contains "returned -11"
 cleanup
 echo "return-failsafes test: pass (4: the OOM killer's dmesg line survives the session's binder lines)"
+
+# --- Test 5: a session that is paused with the screen off (screen-off-nap) runs again before SIGTERM, and a charging
+# limit goes back ---
+new_fixture
+XPID=99999999
+CGD="$FIXTURE/sys/fs/cgroup/oneios_session"
+mkdir -p "$FIXTURE/proc/$XPID/ns" "$FIXTURE/proc/$XPID/fd" "$CGD" "$FIXTURE/sys/class/power_supply/battery"
+ln -s "mnt:[4026532999]" "$FIXTURE/proc/$XPID/ns/mnt"
+echo xnuhost > "$FIXTURE/proc/$XPID/comm"
+echo "$XPID" > "$CTL/xnuhost.pid"
+echo "mnt:[4026532999]" > "$CTL/mntns"
+echo "$XPID" > "$CGD/cgroup.procs"
+echo 1 > "$CGD/cgroup.freeze"
+echo 10 > "$FIXTURE/sys/class/power_supply/battery/siop_level"
+echo '/sys/class/power_supply/battery/siop_level 100' > "$BASE/charge"
+# The helper that paused it, and another program that has a pid of its file by now.
+mkdir -p "$FIXTURE/proc/99999997" "$FIXTURE/proc/99999998"
+printf '/data/local/tmp/oneios/runtime/bin/xnuhost\0--screen-nap\0' > "$FIXTURE/proc/99999997/cmdline"
+printf '/system/bin/other\0' > "$FIXTURE/proc/99999998/cmdline"
+echo "99999997 99999998" > "$CTL/nap.pid"
+# xnuhost ends on its SIGTERM only when it runs. (The stand-in for kill signals nothing: it writes down what was asked.)
+cat > "$FIXTURE/bin/kill" <<'NAP_KILL'
+#!/bin/sh
+t=$ONEIOS_TEST_ROOT
+cg=$t/sys/fs/cgroup/oneios_session
+frozen=$(cat "$cg/cgroup.freeze" 2>/dev/null)
+echo "$* frozen=$frozen" >> "$t/state/kill.log"
+if [ "$*:$frozen" = "-TERM 99999999:0" ]; then
+    rm -rf "$t/proc/99999999"
+    : > "$cg/cgroup.procs"
+fi
+exit 0
+NAP_KILL
+chmod 700 "$FIXTURE/bin/kill"
+run_return || { printf '%s\n' "$OUTPUT" >&2; fail "5: the return of a paused session failed"; }
+contains "naps: iOS was paused with the screen off: it runs again, to end"
+not_contains "SIGKILL to what is left"
+contains "charging: /sys/class/power_supply/battery/siop_level 10 -> 100"
+contains "One UI restored in place"
+grep -q '^-TERM 99999999 frozen=0$' "$FIXTURE/state/kill.log" || fail "5: xnuhost was asked to end while paused"
+grep -q '^-9 99999997 ' "$FIXTURE/state/kill.log" || fail "5: the nap helper was left running"
+if grep -q '99999998' "$FIXTURE/state/kill.log"; then fail "5: a program that is not the helper was killed"; fi
+cleanup
+echo "return-failsafes test: pass (5: a paused session runs again before it ends, and charging goes back)"

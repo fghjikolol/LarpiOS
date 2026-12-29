@@ -2146,6 +2146,38 @@ case "$MODE" in
             s25_gpu_step
             return 0
         }
+        # Naps (screen-off-nap): while xnuhost says that nothing needs iOS, a helper on this side pauses the session for 25 of
+        # every 30 s (xnuhost --screen-nap, runtime/xnuhost/src/screen_nap.rs). It ends by itself with that word, a button or
+        # the session. One that died with iOS paused: iOS runs again here, within half a second; twice so, or three
+        # helpers that could not nap, and there are none for the rest of the session.
+        NAP_CG="$T/sys/fs/cgroup/oneios_session/cgroup.freeze"
+        NAP_PID="" NAP_BAD=0 NAP_NEXT=0
+        nap_step() { # <1: iOS may be paused>
+            if [ -n "$NAP_PID" ]; then
+                n_st=""
+                { read -r n_a n_b n_st n_r < "/proc/$NAP_PID/stat"; } 2>/dev/null || :
+                case "$n_st" in ''|Z|X) ;; *) return 0 ;; esac
+                wait "$NAP_PID" 2>/dev/null; n_rc=$?
+                NAP_PID=""
+                rm -f "$CTL/nap.pid"
+                n_fz=""
+                { read -r n_fz < "$NAP_CG"; } 2>/dev/null || :
+                if [ "$n_fz" = 1 ]; then
+                    echo 0 2>/dev/null > "$NAP_CG"
+                    NAP_BAD=$((NAP_BAD + 2))
+                    csay "naps: the helper died with iOS paused: it runs again"
+                elif [ "$n_rc" = 1 ]; then
+                    NAP_BAD=$((NAP_BAD + 1))
+                fi
+                [ "$NAP_BAD" -lt 3 ] || csay "naps: none for the rest of the session"
+            fi
+            [ "$1" = 1 ] && [ "$NAP_BAD" -lt 3 ] && [ "$t" -ge "$NAP_NEXT" ] || return 0
+            NAP_NEXT=$((t + 10))
+            "$STAGE/runtime/bin/xnuhost" --screen-nap </dev/null &
+            NAP_PID=$!
+            echo "$NAP_PID" > "$CTL/nap.pid"
+            csay "naps: nothing needs iOS and its screen is off (helper $NAP_PID)"
+        }
         # A performance mode (perf-mode; docs/s25.md, "Base S25: Cool, Balanced and Fast"): xnuhost says in
         # session/power.state which shares of the tops it leaves, "<CPU %> <GPU %> <1: iOS may be paused> <words>". The
         # session can write that file, so two numbers from 25 to 100 and a flag are all that is taken from it, and the heat
@@ -2163,6 +2195,7 @@ case "$MODE" in
             [ "$m_g" -ge 25 ] || m_g=25
             old_mode_cpu=$MODE_CPU
             MODE_CPU=$m_c MODE_GPU=$m_g MODE_WORDS=$m_w
+            nap_step "$m_n"
             [ "$MODE_CPU" = "$old_mode_cpu" ] || cap_write || return 1
             s25_gpu_step
             return 0

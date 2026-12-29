@@ -648,6 +648,11 @@ pub fn main() -> i32 {
     if argv.get(1).map(String::as_str) == Some("--volume-hold") {
         return crate::volume_hold::main(&argv[2..]);
     }
+    // --screen-nap: pauses iOS while the screen has long been off (screen_nap.rs), started by the switch's heat watcher.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if argv.get(1).map(String::as_str) == Some("--screen-nap") {
+        return crate::screen_nap::main(&argv[2..]);
+    }
     // --prop-wait: the OneOS stop loop's wait on Android's properties (propwait.rs), before anything of a session.
     if argv.get(1).map(String::as_str) == Some("--prop-wait") {
         return crate::propwait::main(&argv[2..]);

@@ -59,6 +59,8 @@ pub mod ramfix;
 pub mod ready;
 /// The return's graceful-shutdown state machine.
 pub mod ret;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod screen_nap;
 /// The session, the main loop, the stop.
 pub mod session;
 /// Trapped system registers.
