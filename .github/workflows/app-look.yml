@@ -1,0 +1,81 @@
+# A look at OneiOS.app's performance rows in Apple's simulator, with a made-up session. It builds nothing that ships.
+name: app look
+on:
+  push:
+    branches: ['look-*']
+permissions:
+  contents: read
+concurrency:
+  group: look-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  look:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build it for the simulator
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          app="$RUNNER_TEMP/OneiOS.app" src=userland/OneiOSApp/LinuxUIKit
+          mkdir -p "$app"
+          cp "$src/Info.plist" "$app/"
+          plutil -replace CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$app/Info.plist"
+          plutil -replace DTPlatformName -string iphonesimulator "$app/Info.plist"
+          plutil -remove UIRequiredDeviceCapabilities "$app/Info.plist"
+          xcrun --sdk iphonesimulator clang -target x86_64-apple-ios26.0-simulator -O2 -g -Wall -Wextra -fobjc-arc \
+            "$src/main.m" "$src/OneiOSAppsTab.m" "$src/OneiOSImport.m" look/driver.m -I"$src" \
+            -framework Foundation -framework UIKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
+            -framework NetworkExtension -framework UniformTypeIdentifiers -lz -Wl,-undefined,dynamic_lookup -o "$app/OneiOS"
+          codesign -f -s - "$app"
+      - name: Start a simulator
+        run: |
+          xcrun simctl list runtimes
+          id=$(xcrun simctl list devices available | sed -n 's/^ *iPhone 1[67][^(]*(\([0-9A-F-]*\)) .*/\1/p' | head -n 1)
+          [ -n "$id" ] || { xcrun simctl list devices available; exit 1; }
+          echo "SIM=$id" >> "$GITHUB_ENV"
+          xcrun simctl boot "$id"
+          xcrun simctl bootstatus "$id" -b
+      - name: Look
+        run: |
+          run=/private/var/oneios/run
+          sudo mkdir -p "$run"
+          sudo chown -R "$(id -u)" /private/var/oneios
+          chmod -R a+rwx /private/var/oneios
+          cp look/telemetry.json "$run/telemetry.json"
+          xcrun simctl install "$SIM" "$RUNNER_TEMP/OneiOS.app"
+          shot() { xcrun simctl io "$SIM" screenshot --type=png "$RUNNER_TEMP/$1.png" > /dev/null 2>&1; }
+          xcrun simctl launch "$SIM" org.oneios.ControlCenter
+          start=$SECONDS
+          till() { [ $((SECONDS - start)) -ge "$1" ] || sleep $(($1 - SECONDS + start)); }
+          till 14; shot 1-start
+          till 30; shot 2-performance
+          till 38
+          # The host: it takes the request, answers it, and shows the new mode.
+          request=$(cat "$run/perf_mode.request"); rm "$run/perf_mode.request"
+          echo "REQUEST $request"
+          id=$(sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p' <<< "$request")
+          echo "{\"version\":1,\"ok\":true,\"saved\":true,\"message\":\"perf-mode is now cool\",\"request_id\":\"$id\"}" > "$run/reply.tmp"
+          mv "$run/reply.tmp" "$run/perf_mode.response.json"
+          sed 's/"mode":"balanced","effective":"balanced"/"mode":"cool","effective":"cool"/' look/telemetry.json > "$run/t.tmp"
+          mv "$run/t.tmp" "$run/telemetry.json"
+          till 50; shot 3-cool
+          till 66; shot 4-naps
+          till 75; echo "REQUEST $(cat "$run/perf_mode.request")"
+          till 84; shot 5-no-answer
+          cat "$run/look.log"
+          for f in "$RUNNER_TEMP"/[1-5]-*.png; do
+            n=$(basename "$f" .png)
+            sips -Z 1000 -s format jpeg -s formatOptions 55 "$f" --out "$RUNNER_TEMP/$n.jpg" > /dev/null
+            echo "PICTURE $n"; base64 -b 180 -i "$RUNNER_TEMP/$n.jpg"; echo "END $n"
+          done
+          tail -n 1 "$run/look.log" | grep -Fx done
+      - name: Crashes
+        if: failure()
+        run: |
+          cat /private/var/oneios/run/look.log || true
+          ls -t ~/Library/Logs/DiagnosticReports | head -5
+          f=$(ls -t ~/Library/Logs/DiagnosticReports/OneiOS*.ips 2>/dev/null | head -n 1); [ -z "$f" ] || head -c 9000 "$f"
