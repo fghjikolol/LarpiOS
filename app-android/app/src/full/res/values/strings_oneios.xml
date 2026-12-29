@@ -570,7 +570,7 @@
     <string name="updates_paused_title">Automatic updates are paused</string>
     <string name="updates_paused_line">This runtime stays until you change it. Tap to resume.</string>
     <string name="updates_resume_title">Resume automatic updates</string>
-    <string name="updates_resume_message">OneiOS looks for new versions again and installs a newer runtime by itself. It also replaces a test build.</string>
+    <string name="updates_resume_message">If you resume, OneiOS looks for new versions again and installs a newer runtime by itself. That replaces a test build, too.</string>
     <string name="updates_resume">Resume</string>
     <string name="settings_whats_new_title">What\'s New / Changelog</string>
     <string name="settings_whats_new_summary">View release notes for OneiOS %1$s and recent OneiOS releases</string>
