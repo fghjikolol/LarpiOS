@@ -1436,18 +1436,24 @@ from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `oneios-tool release
 
 ## The S25 test build of this fork
 
-This is not a release. A push to a branch named `s25-*` runs `.github/workflows/s25-build.yml`. It rebuilds
-`bin/xnuhost` and the phone's `bin/oneios-tool`, writes `lib/switches.json` from the branch's catalog, and puts these
-three into the official 0.1.125 package. The result is the run's artifact `oneios-runtime-s25`, kept for 14 days.
+This is not a release. A push to a branch named `s25-*` runs `.github/workflows/s25-build.yml`. It puts what the branch
+changes into the official 0.1.125 package, and nothing else. The result is the run's artifact `oneios-runtime-s25`, kept
+for 14 days. Three jobs:
 
-The job checks its own recipe first. It builds the untouched 0.1.125 with the compiler of the official package (rustc
-1.100.1), in folders with the names that the official programs contain, and stops unless both programs come out byte for
-byte. Then it builds the branch the same way. It also stops unless the official package has its published SHA-256,
-`oneios-tool package manifest` writes that package's `runtime.json` again byte for byte, no other file changed, and the
-catalog gained only `cell-slot`.
+- `programs` checks its own recipe first. It builds the untouched 0.1.125 with the compiler of the official package (rustc
+  1.100.1), in folders with the names that the official programs contain, and stops unless every program comes out byte for
+  byte. Then it builds the branch the same way. A program that the branch does not change comes out like the official one;
+  the others go on, with `lib/switches.json` from the branch's catalog.
+- `ios-parts` builds `OneiOS.app` and `liboneios-boot-guard.dylib` on a Mac with `oneios-tool build ikernel guest`. Xcode
+  26.6 has the iOS SDK that the official ones were linked for (26.5), but another linker, so they are not compared byte for
+  byte. `oneios-tool ios macho-check` checks that iOS can load them.
+- `package` puts these files and the changed session scripts into the official package. It stops unless that package has
+  its published SHA-256, `oneios-tool package manifest` writes its `runtime.json` again byte for byte, no other file
+  changed, and every setting of the official catalog is still there.
 
-Its version is `0.1.125.1-s25.N`. OneOS compares the numbers before the `-`, so the official 0.1.125 does not replace
-it, and 0.1.126 does.
+Its version is `0.1.125.2-s25.N`. OneOS compares the numbers before the `-`, so the official 0.1.125 does not replace
+it, and 0.1.126 does. The same fork's `s25-app*` branches hold the matching OneOS app, whose **Pause automatic updates**
+keeps such a build on the phone.
 
 ## Versions
 
