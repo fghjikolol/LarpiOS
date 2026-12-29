@@ -5390,6 +5390,7 @@ pub fn on_process_exit() {
 
 pub fn reset_after_fork() {
     car_touch::reset_after_fork();
+    crate::frame_pace::reset_after_fork();
     g_swap_parsed.store(0, Ordering::Relaxed);
     g_touch_thread_boosted.store(false, Ordering::Relaxed);
     // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
@@ -6772,6 +6773,7 @@ fn motion_properties(node: c_int, rq: &Request) {
 }
 
 fn input_from_host(in_: &hostlink::Input) {
+    crate::frame_pace::input(in_.kind);
     if in_.kind == hostlink::input::kSensor && in_.a == hostlink::kAmbientLight as u32 {
         update_ambient_light(in_.x, in_.y, in_.z, in_.time_ns);
         return;
@@ -9219,6 +9221,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         hostlink::g_refresh_hz.load(Ordering::Relaxed),
                         panel_is_on,
                     );
+                    crate::frame_pace::begin(hostlink::g_refresh_hz.load(Ordering::Relaxed), panel_is_on);
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {
                     // SwapEnd(swap state)

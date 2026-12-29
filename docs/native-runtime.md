@@ -693,6 +693,12 @@ must reuse the root without extracting the image again.
 - **Panel fallback and power:** connects to `ikernel: panel link on ADDR`. `IDFB` RGBA frames are converted to B,G,R,X
   across a persistent worker strip pool (`strips.rs`, never single-threaded per frame) into `display::scanout_write`.
   `IDPW` drives `onebridges::brightness` (backlight and touch IC power, restored on exit).
+- **Frame pace:** `IDFP` on the panel link (host to iOS, four `u32`: the most frames a second in use, the most on a still
+  screen, the milliseconds without input that make it still, 0) limits how often iOS starts a frame. ikernel holds
+  `SwapBegin` on an even grid of the asked rate (`frame_pace.rs`), never longer than one frame of 24 a second, and a
+  touch, pen, key, wheel or pointer record ends the wait. `0 0 0` is no limit; without the record nothing runs. A new
+  link gets the last one again. xnuhost sends it for `perf-mode` and `still-screen-fps` ([s25.md](s25.md)). iPhone
+  sessions only. Host-tested; not booted.
 - **Touch and side keys:** reads `/dev/input/event*` in one `poll` loop without `EVIOCGRAB` (side keys keep reaching
   One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`),
   and protocol A for a touchscreen without `ABS_MT_SLOT` (contacts ended by `SYN_MT_REPORT`, matched to slots by

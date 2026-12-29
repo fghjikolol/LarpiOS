@@ -41,6 +41,7 @@ mod exec_target;
 mod fairplay_keys;
 mod fairplay_relay;
 mod features;
+mod frame_pace;
 mod fsevents;
 mod gen;
 mod global;
