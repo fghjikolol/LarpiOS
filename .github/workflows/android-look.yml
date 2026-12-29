@@ -13,7 +13,7 @@ defaults:
   run:
     shell: bash
 env:
-  APK_RUN: '52538560016'
+  APK_RUN: '52550554282'
   IMAGE: system-images;android-34;google_apis;x86_64
   APP: com.akshaynexus.oneios
   UI: com.fahadali.oneos.ui
