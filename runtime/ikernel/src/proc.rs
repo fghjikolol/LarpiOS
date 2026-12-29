@@ -421,6 +421,7 @@ struct Table {
     backboard_swaps: AtomicU32,     // 1 once backboardd's swap worker published readiness
     backboard_restarted: AtomicU32, // 1 once startup hang recovery has claimed its single restart
     springboard_guard: AtomicU32,   // one claim per native session, shared by launchd and all its children
+    springboard_watch: AtomicI64,   // low_power_watch_survived: the last start with that helper, -1 once it is out
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
@@ -1145,7 +1146,27 @@ fn image_dylibs(
     out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> (usize, Option<&'static CStr>) {
     let n = profile_dylibs(program, env, added, out);
-    add_low_power_watch(program.to_bytes(), LOW_POWER_WATCH.load(Ordering::Relaxed), n, out)
+    let path = program.to_bytes();
+    let wanted = LOW_POWER_WATCH.load(Ordering::Relaxed)
+        && path == crate::home_cores::kSpringBoard
+        // SAFETY: the shared process table lives until the end of the native session.
+        && unsafe { table_ptr().as_ref() }
+            .is_some_and(|t| low_power_watch_survived(&t.springboard_watch, steady_now_ns()));
+    add_low_power_watch(path, wanted, n, out)
+}
+
+/// A helper that SpringBoard cannot load, or that ends it, must not keep iOS from starting. launchd starts SpringBoard
+/// again within seconds; a start less than a minute after one with the helper takes it out for the rest of the session.
+/// `last`: that start on CLOCK_MONOTONIC in ns, 0 before the first, -1 once the helper is out.
+fn low_power_watch_survived(last: &AtomicI64, now: i64) -> bool {
+    const SETTLED_NS: i64 = 60_000_000_000;
+    let before = last.load(Ordering::Acquire);
+    let survived = before == 0 || (before > 0 && now - before >= SETTLED_NS);
+    if before >= 0 && !survived {
+        logf!("ikernel: SpringBoard ended soon after its start: no Low Power Mode watch in this session");
+    }
+    last.store(if survived { now.max(1) } else { -1 }, Ordering::Release);
+    survived
 }
 
 fn add_low_power_watch(
@@ -5982,6 +6003,20 @@ pub(crate) mod tests {
         let mut full = slots(&used);
         assert_eq!(add_low_power_watch(board, true, 4, &mut full), (4, None));
         assert_eq!(full, slots(&used));
+    }
+
+    #[test]
+    fn a_springboard_that_ends_soon_after_its_start_goes_on_without_the_low_power_watch() {
+        const S: i64 = 1_000_000_000;
+        let last = AtomicI64::new(0);
+        assert!(low_power_watch_survived(&last, 40 * S));
+        // A respring an hour later keeps it, and so does one a minute after that.
+        assert!(low_power_watch_survived(&last, 3640 * S));
+        assert!(low_power_watch_survived(&last, 3700 * S));
+        // It died at once: launchd's next start, and every one after it, has no helper.
+        assert!(!low_power_watch_survived(&last, 3711 * S));
+        assert!(!low_power_watch_survived(&last, 3722 * S));
+        assert!(!low_power_watch_survived(&last, 90_000 * S));
     }
 
     #[test]
