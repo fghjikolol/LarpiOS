@@ -102,6 +102,8 @@ pub struct Paths {
     /// Root of the S26 iOS 24C69 guest, for read-only CommCenter data-SIM selection sync.
     pub s26_slot_preferences_root: Option<String>,
     pub native_cellular_apn: Option<String>,
+    /// `cell-slot=`: the SIM slot of iOS's mobile data (0: automatic).
+    pub cell_slot: u8,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -170,6 +172,7 @@ impl Default for Paths {
             s25_pdn: false,
             s26_slot_preferences_root: None,
             native_cellular_apn: None,
+            cell_slot: 0,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -389,6 +392,7 @@ impl Bridge {
             && !self.paths.scratch.is_empty();
         let cell_env = std::env::var("ONEIOS_CELL_DATA").ok();
         let mut data = DataOptions::new(self.paths.baseband_enabled, cell_env.as_deref(), None);
+        data.slot = self.paths.cell_slot;
         let owner = if native_pdn {
             CellOwner::NativePdn
         } else if self.paths.cell_iradio && data.enabled {
@@ -504,6 +508,7 @@ impl Bridge {
                 native_pdn.then(|| self.paths.scratch.clone()),
                 self.paths.s26_slot_preferences_root.clone(),
                 self.paths.native_cellular_apn.clone(),
+                self.paths.cell_slot,
             );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
