@@ -110,7 +110,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
 
     fun shouldShowBanner(ctx: Context, update: AppUpdate? = state.update): Boolean {
         val active = state.busy || state.phase == Phase.FAILED || state.phase == Phase.CONFIRM
-        return AppUpdatePolicy.shouldShowBanner(update, BuildConfig.VERSION_CODE, snoozedKey(ctx), active)
+        return AppUpdatePolicy.shouldShowBanner(update, BuildConfig.VERSION_CODE, snoozedKey(ctx), active, UpdateCheck.paused(ctx))
     }
 
     fun priority(ctx: Context) = OneiosUpdates.priority(
@@ -171,6 +171,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
             UpdateCheck.run(app, force)
             return
         }
+        if (!force && UpdateCheck.paused(app)) return
         if (force) clearSnooze(app)
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()

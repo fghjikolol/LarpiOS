@@ -161,9 +161,15 @@ internal object OneiosStepRow {
         card.addView(d, lp)
     }
 
+    /**
+     * What the screens offer. Paused: no newer release; a kernel that the staged runtime waits for is the phone's own
+     * state, and an app install that the user started still shows ([AppUpdater.priority]).
+     */
     fun updates(ctx: Context, steps: OneiosSteps.View = OneiosSteps.of(input(ctx))) =
-        steps.updates(UpdateCheck.latestRuntime(ctx), BuildConfig.VERSION_CODE, AppUpdater.state.update, OneiosJob.gpuUnsupported == null)
-            .forPriority(AppUpdater.priority(ctx))
+        steps.updates(
+            UpdateCheck.latestRuntime(ctx).takeUnless { UpdateCheck.paused(ctx) }, BuildConfig.VERSION_CODE,
+            AppUpdater.state.update, OneiosJob.gpuUnsupported == null,
+        ).forPriority(AppUpdater.priority(ctx))
 
     /** Resolve the engine once for the page, its checklist and its primary action. */
     fun state(ctx: Context): OneiosJob.State {

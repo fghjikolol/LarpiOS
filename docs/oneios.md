@@ -527,6 +527,12 @@ reuses OneOS's One UI layouts and components:
   `LogJob`, `OneiosJob` checks, read-only `oneios-tool` queries) and only blocks while a mutating setup, write, delete,
   or switch job is active. Also provides a **What's New / Changelog** viewer in Settings and About, shown once after an
   app upgrade when matching release notes are available.
+  **Pause automatic updates** (Settings → Updates, and the iOS page's menu; `UpdateCheck.setPaused`) stops all of it until
+  it is resumed: no look on launch or on a page, no banner or **Update available** row, and `OneiosAuto` starts no runtime
+  download and no kernel build. **Check for app updates**, **What's New** and installing a chosen runtime still work, a
+  kernel that the user built is still put in, and iOS 27.3 picked for a new install still follows. The iOS page shows
+  **Automatic updates are paused** meanwhile, and a tap there resumes them. A download that already runs goes on; cancel
+  it on its step.
 
 - **Systems card & iOS page (`OneiosActivity`):** Displays phone/stage status, runtime engine selector (**Hosted XNU**
   vs **iKernel (Native)** with iKernel and GPU host availability), automatic hourly update banner for
