@@ -127,4 +127,35 @@ class OneiosNativeKitTest {
             calls,
         )
     }
+
+    @Test
+    fun legacyImageSidecarMissingNacAndHyphenStrippedDetailTriggerAtomicReplace() {
+        for (detail in listOf(
+            "image/kernel.kc.gpuaddon is missing oneios-anisetted, oneios-fairplayd or AOSKit_x86_64 (refresh the SAPD kit for Apple ID)",
+            "image/kernel.kc.gpuaddon is missing oneiosanisetted, oneiosfairplayd or AOSKit_x86_64 (refresh the SAPD kit for Apple ID)",
+        )) {
+            val stale = OneiosPatches.IDS.map { id ->
+                if (id == "sapd-service") "patch sapd-service missing $detail"
+                else "patch $id applied test"
+            }
+            val calls = mutableListOf<Pair<Verb, List<String>>>()
+            val line = OneiosNativeKit.ensure(installed) { verb, args ->
+                calls += verb to args
+                when (verb) {
+                    Verb.PATCHES -> if (calls.size == 1) stale else report()
+                    Verb.SAPD_KIT -> listOf("kit placed 16 files in sapd-kit")
+                    else -> error("unexpected $verb")
+                }
+            }
+            assertEquals("kit placed 16 files in sapd-kit", line)
+            assertEquals(
+                listOf(
+                    Verb.PATCHES to emptyList(),
+                    Verb.SAPD_KIT to listOf(OneiosRoot.SAPD_KIT_DIR, "replace"),
+                    Verb.PATCHES to emptyList(),
+                ),
+                calls,
+            )
+        }
+    }
 }

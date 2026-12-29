@@ -30,10 +30,18 @@ object OneiosNativeKit {
         if (before.item("conf")?.state != State.APPLIED) return null
         // With no sidecar the scanner cannot inspect any members. With a GPU-only
         // add-on it sees the two missing components and cannot inspect the assets.
-        // Also refresh a stale pre-v0.1.115 sapd-kit that has sapd-ios/mescal/assets
-        // but is missing oneios-anisetted (OneiOS #574).
+        // Also refresh a stale sapd-kit or legacy image add-on/overlay that lacks oneios-anisetted,
+        // oneios-fairplayd, or NAC slices (AOSKit_x86_64 / AppleAccount_26A434). Match both
+        // hyphenated and hyphen-stripped tokens in case an older oneios_root.sh ran clean_text.
         val staleAnisette = before.item("sapd-service")?.let {
-            it.state == State.MISSING && it.detail.contains("oneios-anisetted")
+            it.state == State.MISSING && (
+                it.detail.contains("oneios-anisetted") ||
+                    it.detail.contains("oneiosanisetted") ||
+                    it.detail.contains("oneios-fairplayd") ||
+                    it.detail.contains("oneiosfairplayd") ||
+                    it.detail.contains("AOSKit_x86_64") ||
+                    it.detail.contains("refresh the SAPD kit")
+                )
         } == true
         val absent = when (before.item("addon")?.state) {
             State.MISSING -> pieces.all { before.item(it)?.state == State.UNKNOWN }

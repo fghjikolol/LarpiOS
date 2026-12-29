@@ -854,7 +854,9 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             upgrade?.step(Stage.ACTIVATE)
             val done = must(root(app, OneiosRoot.Verb.FINISH, listOf("kernel", kcSha256.lowercase(java.util.Locale.ROOT), bid) + more))
             // An iOS 16.5 set: what root did with the A56's GPU addon too (its a56-gpu line).
-            OneiosKernelUpdate.activatedText(bid, done.reply.results)
+            val activated = OneiosKernelUpdate.activatedText(bid, done.reply.results)
+            val healed = healAddonsAfterUpdate(app)
+            if (healed == null) activated else "$activated; $healed"
         }
 
     /** Root's last word for another build's pairing files (`kb-24B156`); none for 24A446's `kb/`, as before. */
@@ -895,7 +897,8 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             )
             upgrade?.step(Stage.POSTCHECK)
             say("Checking iOS 27.3 before switching…")
-            result
+            val healed = healAddonsAfterUpdate(app)
+            if (healed == null) result else "$result; $healed"
         }
 
     /** Deletes the iOS copy the 27.3 update replaced. Root checks iOS 27.3 first and refuses during a session. */

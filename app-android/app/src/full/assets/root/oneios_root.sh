@@ -1557,9 +1557,9 @@ image_check() {
 }
 
 # One line of the tool's own words for the app: no control characters, no leading or trailing space,
-# 200 characters at most.
+# 200 characters at most. Use POSIX [:cntrl:] (Android toybox `tr -d '\001-\037\177'` strips `-`!).
 clean_text() {
-    printf '%s' "$1" | tr -d '\001-\037\177' | cut -c1-200 | sed 's/^ *//; s/ *$//'
+    printf '%s' "$1" | tr -d '[:cntrl:]' | cut -c1-200 | sed 's/^ *//; s/ *$//'
 }
 
 do_patches() {
