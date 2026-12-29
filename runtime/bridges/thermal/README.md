@@ -232,10 +232,12 @@ policies, the X4's boost frequency, two samples). Not run on the phone.
 
 **Charging.** The line shows the charge current and status; the bridge does not and will not change charging (nothing
 is written, nothing under `/sys/power`). Samsung's charger already limits current by the case sensor `lrp` (37-39 C,
-46 C). Limiting it further during a session (Samsung's `batt_slate_mode`, `siop_level` or a charge-current limit
-node) would be the OneOS fork's job, set at the switch and restored at the return, like its CPU caps; worth asking
-for only if the line shows the case still rising with a large `Charging` current while the guest is idle [not
-decided; the nodes named are Samsung's usual ones, not read on this phone].
+46 C). Limiting it further is the switch's, as its CPU caps are: with `charge-heat-limit=1` (by itself on `galaxy-s25`,
+2026-12-29) `oneios_switch.sh --cpu-cap` sets `/sys/class/power_supply/battery/siop_level`, which SSRM in system_server
+writes in One UI, to 60 at 40 C of `lrp` and to 10 at 43 C, and back 2 C below for three readings. One UI's value is the
+most it writes, is kept in `control/base/charge` before the first write, and is written back by the return. A phone
+without a numeric `siop_level` or without `lrp` keeps the charger's own rules [the node is Samsung's usual one: its
+presence and what 60 and 10 come to in mA are not read on any phone here]. Host-tested; not booted.
 
 ## Messages
 

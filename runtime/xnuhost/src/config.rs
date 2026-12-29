@@ -731,6 +731,7 @@ const GIVEN_KEYS: &[&str] = &[
     "still-screen-fps",
     "screen-off-saver",
     "screen-off-nap",
+    "charge-heat-limit",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -1058,6 +1059,8 @@ pub struct Config {
     pub screen_off_saver: bool,
     /// screen-off-nap=0..=240 minutes (0: never): after that long with the screen off, iOS is paused in short naps.
     pub screen_off_nap: u32,
+    /// charge-heat-limit=0|1 (0; the base S25's row: 1): the switch slows charging while the case is warm. Only checked here.
+    pub charge_heat_limit: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1569,6 +1572,7 @@ impl Config {
             still_screen_fps: 0,
             screen_off_saver: false,
             screen_off_nap: 0,
+            charge_heat_limit: false,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1907,6 +1911,7 @@ impl Config {
             }
             "screen-off-saver" => self.screen_off_saver = flag(value)?,
             "screen-off-nap" => self.screen_off_nap = number(value, 0, i64::from(NAP_MAX_MIN))?,
+            "charge-heat-limit" => self.charge_heat_limit = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2507,6 +2512,10 @@ impl Config {
         take!(self, image, "screen-off-nap", screen_off_nap);
         if !self.given("screen-off-nap") && !image.given("screen-off-nap") && device.given("screen-off-nap") {
             self.screen_off_nap = device.screen_off_nap;
+        }
+        take!(self, image, "charge-heat-limit", charge_heat_limit);
+        if !self.given("charge-heat-limit") && !image.given("charge-heat-limit") && device.given("charge-heat-limit") {
+            self.charge_heat_limit = device.charge_heat_limit;
         }
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
@@ -3412,7 +3421,8 @@ impl Config {
             | "perf-mode"
             | "still-screen-fps"
             | "screen-off-saver"
-            | "screen-off-nap" => self.given(key) || image.given(key),
+            | "screen-off-nap"
+            | "charge-heat-limit" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -3586,6 +3596,7 @@ fn device_key(key: &str) -> bool {
             | "still-screen-fps"
             | "screen-off-saver"
             | "screen-off-nap"
+            | "charge-heat-limit"
             | "touch-rotate"
             | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
@@ -4325,6 +4336,7 @@ impl Config {
             "still-screen-fps" => self.still_screen_fps.to_string(),
             "screen-off-saver" => on(self.screen_off_saver),
             "screen-off-nap" => self.screen_off_nap.to_string(),
+            "charge-heat-limit" => on(self.charge_heat_limit),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),

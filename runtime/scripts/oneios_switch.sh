@@ -1998,9 +1998,10 @@ case "$MODE" in
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
-        CASE_POLICY=standard CASE_L1=450 CASE_L2=470 CASE_L3=500
+        CASE_POLICY=standard CASE_L1=450 CASE_L2=470 CASE_L3=500 S25_BASE=0
         if [ "$(getprop ro.product.model)" = SM-S931B ]; then
             CASE_POLICY=off
+            case "$(getprop ro.product.device):$(getprop ro.soc.model)" in pa1q:SM8750) S25_BASE=1 ;; esac
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
                 0:*|no:*|false:*|off:*) ;;
                 *:pa1q:SM8750:lrp) CASE_POLICY=s25-lrp CASE_L1=420 CASE_L2=440 CASE_L3=460 ;;
@@ -2241,6 +2242,52 @@ case "$MODE" in
             done
             return 0
         }
+        # The charger warms the same case (charge-heat-limit; by itself on the base S25). SSRM's node for it, a limit from
+        # 0 to 100 that system_server writes and nobody does in a takeover: 60 at 40 C and 10 at 43 C, given back 2 C
+        # below for three readings. One UI's value is in control/base/charge for the return before the first write, and is
+        # never exceeded. Only by Samsung's case sensor: a board's runs hotter. Nothing else of the session rests on it.
+        CHARGE_NODE=/sys/class/power_supply/battery/siop_level
+        CHARGE_ON=0 CHARGE_LEVEL=0 CHARGE_LOW=0 CHARGE_BAD=0 CHARGE_AT="" CHARGE_OLD=""
+        case "$(takeover_conf charge-heat-limit):$CASE_N" in
+            1:lrp|yes:lrp|true:lrp|on:lrp) CHARGE_ON=1 ;;
+            :lrp) CHARGE_ON=$S25_BASE ;;
+        esac
+        if [ "$CHARGE_ON" = 1 ]; then
+            { read -r CHARGE_OLD < "$T$CHARGE_NODE"; } 2>/dev/null || CHARGE_OLD=""
+            case "$CHARGE_OLD" in
+                [0-9]|[1-9][0-9]|100)
+                    CHARGE_AT=$CHARGE_OLD
+                    { echo "$CHARGE_NODE $CHARGE_OLD" > "$CTL/base/charge.tmp" && mv -f "$CTL/base/charge.tmp" "$CTL/base/charge"; } 2>/dev/null ||
+                        { CHARGE_ON=0; csay "charging: One UI's limit could not be saved: not limited here"; } ;;
+                *) CHARGE_ON=0; csay "charging: no limit to set on this phone ($CHARGE_NODE reads '${CHARGE_OLD:-nothing}'): the charger's own rules only" ;;
+            esac
+        fi
+        charge_step() { # after each reading of the case; without one the limit stays as it is
+            [ "$CHARGE_ON" = 1 ] && [ -n "$CASE" ] || return 0
+            if [ "$CASE" -ge 430 ]; then
+                CHARGE_LEVEL=2 CHARGE_LOW=0
+            elif [ "$CASE" -ge 400 ] && [ "$CHARGE_LEVEL" = 0 ]; then
+                CHARGE_LEVEL=1 CHARGE_LOW=0
+            else
+                case "$CHARGE_LEVEL" in 2) ch_back=410 ;; *) ch_back=380 ;; esac
+                if [ "$CHARGE_LEVEL" != 0 ] && [ "$CASE" -le "$ch_back" ]; then CHARGE_LOW=$((CHARGE_LOW + 1)); else CHARGE_LOW=0; fi
+                if [ "$CHARGE_LOW" -ge 3 ]; then CHARGE_LEVEL=$((CHARGE_LEVEL - 1)) CHARGE_LOW=0; fi
+            fi
+            case "$CHARGE_LEVEL" in 0) ch_want=$CHARGE_OLD ;; 1) ch_want=60 ;; *) ch_want=10 ;; esac
+            [ "$ch_want" -le "$CHARGE_OLD" ] || ch_want=$CHARGE_OLD
+            [ "$ch_want" != "$CHARGE_AT" ] || return 0
+            read -r st < "$CTL/state" 2>/dev/null || st=""
+            case "$st" in starting|running) ;; *) return 0 ;; esac
+            [ ! -e "$CTL/cpu-cap.off" ] || return 0
+            if echo "$ch_want" 2>/dev/null > "$T$CHARGE_NODE"; then
+                { read -r got < "$T$CHARGE_NODE"; } 2>/dev/null || got="?"
+                CHARGE_AT=$ch_want CHARGE_BAD=0
+                csay "charging: limit $got of 100 at case $(tdeg "$CASE") (One UI's $CHARGE_OLD)"
+            else
+                CHARGE_BAD=$((CHARGE_BAD + 1))
+                [ "$CHARGE_BAD" -lt 3 ] || { CHARGE_ON=0; csay "charging: $CHARGE_NODE refused three writes: the charger's own rules only"; }
+            fi
+        }
         LEVEL=0 PCT=100 HEAT_PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         BOOT_PACE_ON=0 BOOT_PCT=100 BOOT_PACE_SECS=${ONEIOS_BOOT_CPU_CAP_SECS:-40}
@@ -2312,15 +2359,16 @@ case "$MODE" in
                 BOOT_PACE_ON=0 BOOT_PCT=100
                 csay "boot pace: lifted after $t s (restoring CPU policies to 100 % of top)"
             fi
-            if [ "$CASE_POLICY" != off ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
+            if [ "$CASE_POLICY" != off ] || [ "$CHARGE_ON" = 1 ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
             { read -r b < "$CELL_F"; } 2>/dev/null || b=""
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
             if [ -n "$c" ]; then
                 CASE=$c
-                cap_case_step
+                [ "$CASE_POLICY" = off ] || cap_case_step
             else
                 CASE="" CASE_LOW=0
             fi
+            charge_step
             case "${b#-}" in
                 ''|*[!0-9]*)
                     [ -n "$bad" ] || csay "the cell's reading is not a number (cell '$b', case '$c'): its level stays $BATTERY_LEVEL"
