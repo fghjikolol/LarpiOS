@@ -173,13 +173,11 @@ fn host_device() {
     // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     for profile in t {
-        for setting in ["native-cellular=1", "decoder-av1-seq=1"] {
-            assert_eq!(
-                profile.config.contains(&setting),
-                profile.name == "galaxy-s25-ultra",
-                "{} {setting}",
-                profile.name
-            );
+        for (setting, phones) in [
+            ("native-cellular=1", &["galaxy-s25-ultra"][..]),
+            ("decoder-av1-seq=1", &["galaxy-s25-ultra", "galaxy-s25"]),
+        ] {
+            assert_eq!(profile.config.contains(&setting), phones.contains(&profile.name), "{} {setting}", profile.name);
         }
     }
     assert!(

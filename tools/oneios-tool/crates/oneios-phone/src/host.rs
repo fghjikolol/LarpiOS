@@ -114,6 +114,7 @@ pub const TABLE: &[HostDevice] = &[
             "hw-backend-thermal=treble",
             "hw-backend-fallback=1",
             "encoder=auto",
+            "decoder-av1-seq=1",
             "session-mode=takeover",
             "display-ack=send",
             "clocks-top=oneui",
@@ -971,6 +972,7 @@ mod tests {
         assert_eq!(line(&f), "host: xiaomi-mi-a3 (Xiaomi Mi A3 (laurel_sprout, SM6125)), matched by ro.product.model=Mi A3; defaults: gpu=auto, panel-fallback=720x1560@60, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend=treble, hw-backend-fallback=1, ram-gpu-reserve=1024M, ram-tasks=200, ram-tasks-awake=100, ram-task-cost=2M, ram-session-reserve=512M, sensors-hz=25, ONEIOS_BRIGHT_MAX=2047");
         let f = parse("ro.product.model=SM-S931B\nro.product.device=pa1q\nro.soc.model=SM8750\n");
         assert!(line(&f).contains("clocks-top=oneui, gpu-level=deadline, gpu-anim-hold-ms=400, cpu-ui-hold-ms=100"));
+        assert!(line(&f).contains("encoder=auto, decoder-av1-seq=1, session-mode=takeover"));
         assert!(line(&f).contains(
             "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
         ));

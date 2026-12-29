@@ -1416,10 +1416,12 @@ fn s25_ultra_av1_uses_the_stream_header_unless_overridden() {
     assert!(helper_uses_stream_header(&native));
     assert!(native.host_line.contains("decoder-av1-seq=1"));
     assert_eq!(native.decoder_codecs, oneencoder::switches::ALL_CODECS);
-    for (model, soc) in [("SM-S928B", "SM8650"), ("SM-S931B", "SM8750"), ("SM-S936B", "SM8750")] {
+    for (model, soc, same_decoder) in
+        [("SM-S928B", "SM8650", false), ("SM-S931B", "SM8750", true), ("SM-S936B", "SM8750", false)]
+    {
         let other = host_props(&dir, model, model, soc);
         let cfg = rig.finish(Some(&other), None, Some("engine=ikernel")).unwrap();
-        assert!(!helper_uses_stream_header(&cfg), "{model}");
+        assert_eq!(helper_uses_stream_header(&cfg), same_decoder, "{model}");
     }
 
     fs::create_dir(dir.join("config")).unwrap();
@@ -2073,6 +2075,7 @@ fn host_device() {
     assert!(c.clocks_top_oneui && c.gpu_level == GpuLevel::Deadline);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms), (400, 100));
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 60_000));
+    assert!(c.decoder_av1_seq);
     // perf_mode.rs: only this phone has a mode by itself; a nap is never a default.
     assert_eq!((c.perf_mode, c.still_screen_fps, c.screen_off_saver), (PerfMode::Balanced, 60, true));
     assert!(c.charge_heat_limit && c.screen_off_nap == 0);
@@ -2132,6 +2135,7 @@ fn host_device() {
     c.clocks_top_oneui = false;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
+    c.decoder_av1_seq = false;
     (c.perf_mode, c.still_screen_fps) = (off.perf_mode, off.still_screen_fps);
     (c.screen_off_saver, c.charge_heat_limit) = (off.screen_off_saver, off.charge_heat_limit);
     c.boot_args = off.boot_args.clone();

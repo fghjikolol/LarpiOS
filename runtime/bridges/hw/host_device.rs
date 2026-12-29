@@ -621,6 +621,8 @@ static TABLE: [HostDevice; 27] = [
             "hw-backend-thermal=treble",
             "hw-backend-fallback=1",
             "encoder=auto",
+            // [I] As galaxy-s25-ultra (#666): the same SM8750 and Qualcomm AV1 component. Not reported on this phone yet.
+            "decoder-av1-seq=1",
             "session-mode=takeover",
             "display-ack=send",
             "clocks-top=oneui",

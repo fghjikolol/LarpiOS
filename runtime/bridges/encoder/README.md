@@ -343,7 +343,7 @@ first frames saved to PATH (decoder-dump=1)`. `encctl decode PATH` replays one w
 `a_dump_is_an_ivf_encctl_reads`.
 
 The [Galaxy S25 Ultra profile](../../../docs/hardware.md#galaxy-s25-ultra-av1-playback)
-enables `decoder-av1-seq=1` for both engines. Other profiles default to `0`. xnuhost calls
+and the base S25's enable `decoder-av1-seq=1` for both engines. Other profiles default to `0`. xnuhost calls
 `switches::set_decoder_av1_seq` before starting the helper, which receives `av1-seq`.
 When the guest prefixes a sample with the container's `av1C` sequence header and the sample has
 its own, `Core::feed` keeps the last header and any temporal delimiter. `decoder::stream_headers`
