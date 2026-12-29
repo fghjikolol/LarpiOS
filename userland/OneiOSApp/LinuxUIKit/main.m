@@ -48,6 +48,7 @@ static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
 static NSString *const kOneiOSPrivacyDisplayReqFile = @"privacy_display.request";
 static NSString *const kOneiOSPenButtonReqFile = @"pen_button.request";
 static NSString *const kOneiOSTouchRotateReqFile = @"touch_rotate.request";
+static NSString *const kOneiOSPerfModeReqFile = @"perf_mode.request";
 static NSString *const kOneiOSRecentLogFile = @"recent.log";
 
 /* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
@@ -63,6 +64,8 @@ static NSString *const kOneiOSTelemetryUpdatedNotification = @"org.oneios.Teleme
 static const double kUltraDefaultTopOffset = -5.5;
 static const double kUltraDefaultCompactScale = 0.50;
 static const NSUInteger kSparklineMaxSamples = 120;
+/* The live metrics of the Overview's first section; the performance rows of a phone that has them follow. */
+static const NSInteger kOverviewMetricRows = 7;
 
 /* -------------------------------------------------------------------------- */
 /* Safe JSON accessors & HIG typography / Liquid Glass helpers                */
@@ -427,6 +430,50 @@ static NSString *oneios_trigger_touch_rotate(NSInteger degrees, NSString *reques
     return nil;
 }
 
+/* One of the two: a mode, or the minutes after which iOS naps with the screen off (0: never). */
+static NSString *oneios_trigger_perf_mode(NSString *mode, NSNumber *napMinutes, NSString *requestID) {
+    NSMutableDictionary *request = [@{
+        @"action": @"perf_mode",
+        @"request_id": requestID ?: @"",
+        @"source": @"org.oneios.ControlCenter",
+        @"version": @1,
+    } mutableCopy];
+    if (mode) request[@"mode"] = mode;
+    if (napMinutes) request[@"nap_minutes"] = napMinutes;
+    NSError *jsonError = nil;
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:request options:0 error:&jsonError];
+    if (!payload) {
+        return [NSString stringWithFormat:@"Performance request failed (%@).",
+                                          jsonError.localizedDescription ?: @"JSON error"];
+    }
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSPerfModeReqFile];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:reqPath]) {
+        return @"Host has not collected the previous performance request.";
+    }
+    NSString *fileErr = nil;
+    if (!oneios_atomic_write_data(reqPath, payload, &fileErr)) {
+        return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
+                                          fileErr ?: @"no active OneiOS session"];
+    }
+    return nil;
+}
+
+static NSString *oneios_perf_mode_label(NSString *mode) {
+    if ([mode isEqualToString:@"cool"]) return @"Cool";
+    if ([mode isEqualToString:@"balanced"]) return @"Balanced";
+    if ([mode isEqualToString:@"fast"]) return @"Fast";
+    return @"Off";
+}
+
+/* The rows that this phone's session has under the live telemetry: none without performance modes. */
+static NSArray<NSString *> *oneios_perf_rows(NSDictionary *snap) {
+    NSDictionary *perf = as_dict(snap[@"perf_mode"]);
+    NSMutableArray<NSString *> *rows = [NSMutableArray array];
+    if ([as_number(perf[@"available"]) boolValue]) [rows addObject:@"mode"];
+    if ([as_number(perf[@"nap_available"]) boolValue]) [rows addObject:@"nap"];
+    return rows;
+}
+
 static NSString *oneios_pen_action_label(NSString *action) {
     NSString *value = action.length ? action.lowercaseString : @"none";
     if ([value isEqualToString:@"action_button"]) return @"Action Button";
@@ -652,6 +699,13 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     NSString *_touchError;
     NSString *_touchNote;
     NSNumber *_touchPendingDegrees;
+    /* The performance rows on screen: changed only where the whole table reloads, or UIKit's row counts disagree. */
+    NSArray<NSString *> *_perfRows;
+    NSString *_perfRequestID;
+    NSString *_perfError;
+    NSString *_perfNote;
+    NSString *_perfPendingMode;
+    NSNumber *_perfPendingNap;
 }
 
 - (instancetype)init {
@@ -659,6 +713,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     if (self) {
         self.title = @"OneiOS";
         _actionStatusText = @"Saved Wi-Fi import is strictly opt-in.";
+        _perfRows = @[];
         _bridgeDefs = @[
             @[ @"wifi", @"Wi-Fi", @"wifi" ],
             @[ @"bt", @"Bluetooth", @"antenna.radiowaves.left.and.right" ],
@@ -887,7 +942,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     if (_wifiRequestID) [self checkWifiReply];
     if (_penRequestID) [self checkPenReply];
     if (_touchRequestID) [self checkTouchReply];
+    if (_perfRequestID) [self checkPerfReply];
     if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
+        OneiOSTelemetryStore *store = [OneiOSTelemetryStore sharedStore];
+        _perfRows = store.hostConnected ? oneios_perf_rows(store.snapshot) : @[];
         [self.tableView reloadData];
     }
 }
@@ -902,7 +960,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
     switch (section) {
-        case 0: return 7; /* Live Telemetry */
+        case 0: return kOverviewMetricRows + (NSInteger)_perfRows.count; /* Live Telemetry, Performance, Naps */
         case 1: return (NSInteger)_bridgeDefs.count; /* Hardware Bridges */
         case 2: return 2; /* Display */
         case 3: return 2; /* Touch & S Pen: side button, touch rotation */
@@ -925,6 +983,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
+    if (section == 0 && _perfRows.count) {
+        return _perfError ?: _perfNote ?: @"Cool shows 60 frames a second and makes the least heat. Balanced shows 120 while "
+                                          @"you touch the screen. Fast is Android's own speed. iOS's Low Power Mode is Cool.";
+    }
     if (section == 2) return _privacyError ?: @"S26 Ultra panel privacy control.";
     if (section == 3) return _touchError ?: _penError ?: _touchNote ?: @"Action Button follows the side button's press-and-hold; other actions trigger on press.";
     if (section == 4) return _actionStatusText;
@@ -934,6 +996,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
     BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
+
+    if (indexPath.section == 0 && indexPath.row >= kOverviewMetricRows) {
+        return [self perfCellForRow:_perfRows[(NSUInteger)(indexPath.row - kOverviewMetricRows)] snapshot:snap];
+    }
 
     if (indexPath.section == 0) {
         static NSString *const kMetricId = @"MetricCell";
@@ -1260,6 +1326,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
     if (indexPath.section == 2 || indexPath.section == 3 || indexPath.section == 4) return 50.0;
+    if (indexPath.section == 0 && indexPath.row >= kOverviewMetricRows) return 50.0;
     return UITableViewAutomaticDimension;
 }
 
@@ -1267,6 +1334,16 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0 && indexPath.row >= kOverviewMetricRows) {
+        if (_perfRequestID || ![OneiOSTelemetryStore sharedStore].hostConnected) return;
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        if ([_perfRows[(NSUInteger)(indexPath.row - kOverviewMetricRows)] isEqualToString:@"mode"]) {
+            [self promptPerfModeFromCell:cell];
+        } else {
+            [self promptNapsFromCell:cell];
+        }
+        return;
+    }
     if (indexPath.section == 3 && indexPath.row == 1) {
         NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
         BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
@@ -1485,6 +1562,148 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         popover.sourceRect = sourceCell ? sourceCell.bounds : self.view.bounds;
     }
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+#pragma mark - Performance and naps (perf_mode.request)
+
+- (UITableViewCell *)perfCellForRow:(NSString *)row snapshot:(NSDictionary *)snap {
+    static NSString *const kPerfId = @"PerfCell";
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:kPerfId];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kPerfId];
+        cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    NSDictionary *perf = as_dict(snap[@"perf_mode"]);
+    if ([row isEqualToString:@"mode"]) {
+        NSString *chosen = oneios_perf_mode_label(_perfPendingMode ?: as_string(perf[@"mode"]));
+        BOOL lowPower = [as_number(perf[@"low_power"]) boolValue];
+        cell.textLabel.text = @"Performance";
+        cell.detailTextLabel.text = lowPower ? @"Cool (Low Power Mode)" : chosen;
+        cell.imageView.image = oneios_symbol(@"gauge.with.dots.needle.50percent", UIImageSymbolScaleMedium)
+            ?: oneios_symbol(@"speedometer", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemOrangeColor;
+    } else {
+        NSInteger minutes = (_perfPendingNap ?: as_number(perf[@"nap_minutes"])).integerValue;
+        cell.textLabel.text = @"Naps with Screen Off";
+        cell.detailTextLabel.text = minutes > 0 ? [NSString stringWithFormat:@"After %ld min", (long)minutes] : @"Off";
+        cell.imageView.image = oneios_symbol(@"moon.zzz.fill", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemIndigoColor;
+    }
+    cell.selectionStyle = _perfRequestID ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+
+- (void)reloadPerfRows {
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)finishPerfRequest:(NSString *)requestID error:(NSString *)error note:(NSString *)note {
+    if (![_perfRequestID isEqualToString:requestID]) return;
+    _perfRequestID = nil;
+    _perfPendingMode = nil;
+    _perfPendingNap = nil;
+    _perfError = error;
+    _perfNote = error ? nil : note;
+    [self reloadPerfRows];
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+}
+
+- (void)checkPerfReply {
+    NSString *requestID = _perfRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:@"perf_mode.response.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        BOOL ok = [as_number(reply[@"ok"]) boolValue];
+        NSString *note = [as_number(reply[@"saved"]) boolValue]
+            ? @"Done. It also holds for the next session."
+            : @"Done, for this session only: the setting could not be saved.";
+        NSString *error = ok ? nil : (as_string(reply[@"message"]) ?: @"The performance update failed.");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishPerfRequest:requestID error:error note:note];
+        });
+    });
+}
+
+- (void)sendPerfMode:(NSString *)mode napMinutes:(NSNumber *)minutes {
+    if (_perfRequestID) return;
+    NSString *requestID = NSUUID.UUID.UUIDString;
+    _perfRequestID = requestID;
+    _perfPendingMode = mode;
+    _perfPendingNap = minutes;
+    _perfError = nil;
+    [self reloadPerfRows];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = oneios_trigger_perf_mode(mode, minutes, requestID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [self finishPerfRequest:requestID error:error note:nil];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [self finishPerfRequest:requestID error:@"Host did not confirm the change." note:nil];
+            });
+        });
+    });
+}
+
+- (void)presentSheet:(UIAlertController *)sheet fromCell:(UITableViewCell *)sourceCell {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
+    if (popover) {
+        popover.sourceView = sourceCell ?: self.view;
+        popover.sourceRect = sourceCell ? sourceCell.bounds : self.view.bounds;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptPerfModeFromCell:(UITableViewCell *)sourceCell {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Performance"
+                         message:@"It changes at once and holds for the next session. The limits for a hot phone stay "
+                                 @"on in every mode."
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSArray<NSString *> *choice in @[
+             @[ @"cool", @"Cool: 60 frames, the least heat" ],
+             @[ @"balanced", @"Balanced: 120 frames while you touch" ],
+             @[ @"fast", @"Fast: the most speed and heat" ],
+         ]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:choice[1]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            [weakSelf sendPerfMode:choice[0] napMinutes:nil];
+        }]];
+    }
+    [self presentSheet:sheet fromCell:sourceCell];
+}
+
+- (void)promptNapsFromCell:(UITableViewCell *)sourceCell {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Naps with Screen Off (Experimental)"
+                         message:@"On battery with the screen off, iOS pauses for 25 of every 30 seconds. Any button "
+                                 @"wakes it at once. Alarms, messages and calls can come up to half a minute late. It "
+                                 @"never pauses while sound plays, an app follows your location or a download runs."
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *minutes in @[ @0, @2, @10, @30 ]) {
+        NSString *title = minutes.integerValue ? [NSString stringWithFormat:@"After %@ minutes", minutes] : @"Off";
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            [weakSelf sendPerfMode:nil napMinutes:minutes];
+        }]];
+    }
+    [self presentSheet:sheet fromCell:sourceCell];
 }
 
 - (void)finishPenRequest:(NSString *)requestID error:(NSString *)error {
