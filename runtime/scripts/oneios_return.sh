@@ -321,6 +321,19 @@ end_helper() { # <pid file> <mode word>
         is_ours "$p" "oneios_switch.sh $2" && kill -9 "$p" 2>/dev/null
     done
 }
+# Naps (oneios_switch.sh --cpu-cap starts xnuhost --screen-nap with the screen off): iOS may be paused at this moment. Its
+# tasks must run again before the SIGTERM below, or the 20 s for it pass with nothing flushed. The watcher that could
+# start another helper is gone by here, and a helper sees this state and ends by itself. Writing 0 changes nothing for a
+# session that is not paused.
+end_naps() {
+    for p in $(cat "$CTL/nap.pid" 2>/dev/null); do
+        is_ours "$p" "/xnuhost --screen-nap" && kill -9 "$p" 2>/dev/null
+    done
+    [ -e "$CG/cgroup.freeze" ] || return 0
+    was=$(cat "$CG/cgroup.freeze" 2>/dev/null)
+    echo 0 2>/dev/null > "$CG/cgroup.freeze" || say "naps: $CG/cgroup.freeze could not be written (it reads ${was:-nothing})"
+    [ "$was" != 1 ] || say "naps: iOS was paused with the screen off: it runs again, to end"
+}
 # The stop loop's wait (xnuhost --prop-wait, its child, which sleeps on init's properties for up to 60 s): ended at
 # once, so the loop sees control/stop-loop.off now. Only a process whose command line is that wait.
 end_waiter() {
@@ -778,6 +791,7 @@ end_helper "$CTL/usb-watch.pid" --usb-watch
 # ends by itself on this state; before One UI's clocks are written back below, it must be gone.
 true 2>/dev/null > "$CTL/cpu-cap.off"
 end_helper "$CTL/cpu-cap.pid" --cpu-cap
+end_naps
 wp=$(cat "$CTL/watcher.pid" 2>/dev/null)
 [ "$wp" = "$$" ] || [ "$wp" = "$PPID" ] || end_helper "$CTL/watcher.pid" --watch
 XP=$(cat "$CTL/xnuhost.pid" 2>/dev/null)

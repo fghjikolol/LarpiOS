@@ -505,6 +505,66 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3
 cleanup
 echo 'thermal-cap test: pass (charging slows with the case, never above One UI limit, and is given back)'
 
+# Naps: xnuhost's word starts the helper on this side. One that dies with iOS paused, or cannot nap, is not tried for ever.
+nap_fixture() { # <what the stand-in helper does>
+    s25_chip_fixture 25 45000
+    mkdir -p "$FIXTURE/sys/fs/cgroup/oneios_session" "$stage/runtime/bin"
+    echo 0 > "$FIXTURE/sys/fs/cgroup/oneios_session/cgroup.freeze"
+    printf '#!/bin/sh\necho "$*" >> "%s/nap-starts"\n%s\n' "$FIXTURE" "$1" > "$stage/runtime/bin/xnuhost"
+    chmod 700 "$stage/runtime/bin/xnuhost"
+    lines 200 '350 300' > "$FIXTURE/thermal-next"
+    # The loop's clock runs ahead of the helper's: each step waits for a helper that is on its way out.
+    cat >> "$FIXTURE/bin/sleep" <<'NAP_SLEEP'
+np=$(cat "$t/data/local/tmp/oneios/control/nap.pid" 2>/dev/null)
+n=0
+while [ -n "$np" ] && [ -e "$t/nap-ends" ] && [ "$n" -lt 500 ]; do
+    st=$(sed 's/.*) //; s/ .*//' "/proc/$np/stat" 2>/dev/null) || st=""
+    case "$st" in ''|Z|X) break ;; esac
+    /bin/sleep 0.01
+    n=$((n + 1))
+done
+NAP_SLEEP
+}
+starts() { [ ! -e "$FIXTURE/nap-starts" ] && echo 0 || grep -cx -- --screen-nap "$FIXTURE/nap-starts"; }
+freezer="sys/fs/cgroup/oneios_session/cgroup.freeze"
+
+nap_fixture 'exit 0'
+echo '50 100 0 balanced/off' | mode_steps
+run_cap
+[ "$(starts)" = 0 ] || fail 'a nap started without the word for it'
+cleanup
+
+nap_fixture 'echo 1 > "$ONEIOS_TEST_ROOT/sys/fs/cgroup/oneios_session/cgroup.freeze"; kill -9 $$'
+touch "$FIXTURE/nap-ends"
+echo '50 100 1 balanced/off' | mode_steps
+run_cap
+equals_file "$FIXTURE/$freezer" 0
+[ "$(starts)" = 2 ] || fail "a helper that dies with iOS paused was started $(starts) times"
+[ "$(printf '%s\n' "$OUTPUT" | grep -c 'died with iOS paused: it runs again')" = 2 ] || fail 'a dead helper was not said'
+contains 'naps: none for the rest of the session'
+cleanup
+
+nap_fixture 'exit 1'
+touch "$FIXTURE/nap-ends"
+echo '50 100 1 balanced/off' | mode_steps
+run_cap
+[ "$(starts)" = 3 ] || fail "a helper that cannot nap was started $(starts) times"
+contains 'naps: none for the rest of the session'
+cleanup
+
+# One that naps goes on beside the watcher, which starts no second one, and a new dark time gets a new one.
+nap_fixture 'while grep -q "^[0-9]* [0-9]* 1 " "$ONEIOS_TEST_ROOT/data/local/tmp/oneios/session/power.state"; do /bin/sleep 0.02; done; exit 0'
+{ lines 60 '50 100 1 balanced/off'; lines 60 '65 100 0 balanced/on'; lines 40 '50 100 1 balanced/off'; echo '65 100 0 balanced/on'; } | mode_steps
+cat >> "$FIXTURE/bin/sleep" <<'NAP_GATE'
+[ "$s" != 100 ] || touch "$t/nap-ends"
+[ "$s" != 110 ] || rm -f "$t/nap-ends"
+NAP_GATE
+run_cap
+[ "$(starts)" = 2 ] || fail "two dark times started $(starts) helpers"
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1950000
+cleanup
+echo 'thermal-cap test: pass (naps start with their word, once each, and a dead helper leaves iOS running)'
+
 # The real switch can only pick DRM when a matching runtime opts in and a card
 # exists. A user config or a hosted session must never be switched out from
 # under Android's display service.
