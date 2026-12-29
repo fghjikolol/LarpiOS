@@ -21,9 +21,8 @@ jobs:
       BASE: 0.1.125
       BASE_SHA256: 757c5f31f5c23507660f3c8002c728942b7efe6d0d7ca2d7ca5c6381c68bbc1f
       # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.125.
-      VERSION: 0.1.125.1-s25.1
+      VERSION: 0.1.125.1-s25.2
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_DEBUG: '0'
       SETUP_QEMU: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,10 +32,13 @@ jobs:
         run: .github/scripts/setup-build.sh
       - name: Use the compiler of the official package
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none --no-self-update
+          rustup toolchain install 1.100.1 --profile minimal --component rust-src \
+            --target aarch64-linux-android,aarch64-unknown-none --no-self-update
           rustc +1.100.1 -vV | grep -x 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf'
           echo RUSTUP_TOOLCHAIN=1.100.1 >> "$GITHUB_ENV"
       - name: Build oneios-tool for this machine
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
         run: |
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
           echo "ONEIOS_TOOL=$PWD/tools/oneios-tool/target/release/oneios-tool" >> "$GITHUB_ENV"
@@ -47,14 +49,6 @@ jobs:
           sh runtime/tests/pdn.sh
           cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost -p oneios-switches -p onecell --lib -- \
             cell baseband pdn slot base_s25 switch catalog
-      - name: Build xnuhost
-        run: |
-          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          "$ONEIOS_TOOL" build --progress off runtime "$RUNNER_TEMP/new"
-      - name: Build oneios-tool for the phone
-        run: |
-          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          "$ONEIOS_TOOL" build --progress off package phone-tool "$BASE" "$RUNNER_TEMP/new"
       - name: Unpack the official package
         run: |
           name=oneios-runtime-$BASE-arm64.tar.zst
@@ -69,28 +63,67 @@ jobs:
           commit=$("$ONEIOS_TOOL" json get "$RUNNER_TEMP/official/runtime.json" git.commit)
           "$ONEIOS_TOOL" package manifest "$RUNNER_TEMP/stage" "$BASE" "$commit" 0 "$min" 0
           cmp "$RUNNER_TEMP/stage/runtime.json" "$RUNNER_TEMP/official/runtime.json"
+          echo "BASE_COMMIT=$commit" >> "$GITHUB_ENV"
+      - name: Set up the folders of the official build
+        run: |
+          # The programs contain the names of the folders they were built in. In the same folders, with the same compiler,
+          # the same source gives the same bytes. The next step checks that.
+          named() { grep -aohE "$1" "$RUNNER_TEMP/official/bin/xnuhost" | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'; }
+          toolchain=$(named '/home/[a-z0-9_-]+/\.rustup/toolchains/[a-z0-9._-]+-x86_64-unknown-linux-gnu')
+          repo=$(named '/[A-Za-z0-9_/-]+/external/virglrenderer')
+          home=${toolchain%/.rustup/*} repo=${repo%/external/virglrenderer}
+          case "$home:$repo" in
+            /home/?*:/?*/?*) ;;
+            *) echo "::error::the official xnuhost names no build folders"; exit 1 ;;
+          esac
+          sudo mkdir -p "${toolchain%/*}" "$repo"
+          sudo chown -R "$(id -u):$(id -g)" "$home" "$repo"
+          cp -a "$(rustc --print sysroot)" "$toolchain"
+          git clone -q "file://$PWD" "$repo"
+          cp -a external "$repo/"
+          git -C "$repo" fetch -q --depth 1 https://github.com/akshaynexus/OneiOS "$BASE_COMMIT"
+          { echo "OFFICIAL_HOME=$home"; echo "OFFICIAL_REPO=$repo"; echo "OFFICIAL_TOOLCHAIN=$toolchain"; } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build.sh" <<'BUILD'
+          # build.sh COMMIT OUT: xnuhost and the phone's oneios-tool of COMMIT
+          set -eu
+          cd "$OFFICIAL_REPO"
+          git checkout -q --detach "$1"
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$1")
+          export SOURCE_DATE_EPOCH HOME="$OFFICIAL_HOME" CARGO_HOME="$OFFICIAL_HOME/.cargo" PATH="$OFFICIAL_TOOLCHAIN/bin:$PATH"
+          "$ONEIOS_TOOL" build --progress off runtime "$2"
+          "$ONEIOS_TOOL" build --progress off package phone-tool "$BASE" "$2"
+          BUILD
+      - name: Build the untouched official source
+        run: |
+          sh "$RUNNER_TEMP/build.sh" "$BASE_COMMIT" "$RUNNER_TEMP/same"
+          same='' other=''
+          for f in "$RUNNER_TEMP"/same/bin/*; do
+            f=${f##*/}
+            if cmp -s "$RUNNER_TEMP/same/bin/$f" "$RUNNER_TEMP/official/bin/$f"; then same="$same $f"; else other="$other $f"; fi
+          done
+          echo "::notice::the untouched $BASE, built here: byte for byte the official$same; not the same:${other:- none}"
+          bad=''
+          for f in xnuhost oneios-tool; do
+            cmp "$RUNNER_TEMP/same/bin/$f" "$RUNNER_TEMP/official/bin/$f" && continue
+            bad="$bad $f"
+            for d in same official; do
+              readelf -SW "$RUNNER_TEMP/$d/bin/$f" > "$RUNNER_TEMP/$d.sections"
+              strings -a -n 8 "$RUNNER_TEMP/$d/bin/$f" | LC_ALL=C sort -u > "$RUNNER_TEMP/$d.strings"
+            done
+            diff "$RUNNER_TEMP/same.sections" "$RUNNER_TEMP/official.sections" | head -60 || true
+            diff "$RUNNER_TEMP/same.strings" "$RUNNER_TEMP/official.strings" | cut -c1-300 | head -80 || true
+          done
+          [ -z "$bad" ] || { echo "::error::this recipe does not give the official programs:$bad"; exit 1; }
+      - name: Build this branch the same way
+        run: sh "$RUNNER_TEMP/build.sh" "$GITHUB_SHA" "$RUNNER_TEMP/new"
       - name: Put the rebuilt programs in
         run: |
           stage="$RUNNER_TEMP/stage" old="$RUNNER_TEMP/official" new="$RUNNER_TEMP/new"
           say() { echo "::notice::$*"; }
           fail() { echo "::error::$*"; exit 1; }
           sh runtime/package/elf-check.sh "$new/bin/xnuhost" "$new/bin/oneios-tool"
-          words() {
-            strings -a -n 10 "$1" | grep -oE '[A-Za-z_][A-Za-z0-9_./-]{9,60}' |
-              grep -vE 'rust|cargo|/src/|\.rs|_ZN|Cs[a-z0-9]|Nt' | LC_ALL=C sort -u
-          }
           for f in bin/xnuhost bin/oneios-tool; do
-            was=$(stat -c %s "$old/$f")
-            now=$(stat -c %s "$new/$f")
-            say "$f: $was -> $now bytes, $(grep -aoE 'rustc/[0-9a-f]{40}' "$new/$f" | sort -u | tr '\n' ' ')"
-            # A build without one of its parts would be smaller, and would no longer name what that part names.
-            [ $((now * 100)) -gt $((was * 97)) ] || fail "$f is much smaller than the official one"
-            [ $((now * 100)) -lt $((was * 103)) ] || fail "$f is much larger than the official one"
-            words "$old/$f" > "$RUNNER_TEMP/words-was"
-            words "$new/$f" > "$RUNNER_TEMP/words-now"
-            LC_ALL=C comm -23 "$RUNNER_TEMP/words-was" "$RUNNER_TEMP/words-now" > "$RUNNER_TEMP/words-gone"
-            say "$f: $(wc -l < "$RUNNER_TEMP/words-was") words, $(wc -l < "$RUNNER_TEMP/words-gone") gone:" \
-              "$(tr '\n' ' ' < "$RUNNER_TEMP/words-gone" | cut -c1-1500)"
+            say "$f: $(stat -c %s "$old/$f") -> $(stat -c %s "$new/$f") bytes"
             install -m 755 "$new/$f" "$stage/$f"
           done
           for word in cell-slot 'S25 (SM-S931)'; do
