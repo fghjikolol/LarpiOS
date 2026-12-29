@@ -216,8 +216,9 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   hotspot configuration entitlement for [saved Wi-Fi selection](../../docs/userland.md#import-a-saved-wi-fi-network).
   `oneios-tool build ikernel guest --guest-parts status-bar` builds only the signed
   [2× notch helper](../../docs/userland.md#split-status-bar) in `guest/usr/libexec/`.
-  `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
-  [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
+  `oneios-tool build ikernel guest --guest-parts boot-guard` builds only the signed SpringBoard library with the
+  [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) and the
+  [Low Power Mode watch](../../docs/userland.md#s25-fe-startup-recovery).
   With a full macOS SDK, `build runtime`, `build package` and `build all` with `--with-ikernel` also build
   the universal macOS graphics bundle, audio driver, DNS daemon and input helper. To build just those files, run
   `oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.

@@ -11,7 +11,7 @@
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
 //! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
-//! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
+//! - `boot-guard`: SpringBoard startup guard and Low Power Mode watch (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
 //! - `passcode`: opt-in software passcode (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-passcode.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `oneinstaller`: legacy standalone installer, built only when explicitly selected.
@@ -3779,23 +3779,37 @@ pub(crate) fn plan_units(
                 });
             }
             GuestPart::BootGuard => {
-                let source = repo_root.join("userland/boot-guard/oneios_boot_guard.c");
+                let dir = repo_root.join("userland/boot-guard");
                 let path = oneios_package::pack::IKERNEL_BOOT_GUARD;
                 units.push(GuestUnit {
                     cache_key: "boot-guard".into(),
-                    label: "SpringBoard startup guard".into(),
-                    sources: vec![require_file(&source)?],
-                    extra_inputs: vec![],
+                    label: "SpringBoard startup guard and Low Power Mode watch".into(),
+                    sources: vec![
+                        require_file(&dir.join("oneios_boot_guard.c"))?,
+                        require_file(&dir.join("oneios_low_power.m"))?,
+                    ],
+                    extra_inputs: vec![require_file(&dir.join("oneios_low_power.h"))?],
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: Path::new("guest").join(path),
                     expected_arch: "arm64e",
                     min_ios: ios_min.to_owned(),
                     target: target27.clone(),
-                    flags: ["-O2", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-install_name", &format!("/{path}")]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                     sign_id: "org.oneios.BootGuard".into(),
                 });
             }
@@ -5477,6 +5491,8 @@ int main(void) {
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
             ("userland/boot-guard/oneios_boot_guard.c", ""),
+            ("userland/boot-guard/oneios_low_power.m", ""),
+            ("userland/boot-guard/oneios_low_power.h", ""),
             ("userland/ikernel-passcode/passcode.m", ""),
             ("userland/ikernel-passcode/store.h", ""),
             ("userland/ikernel-passcode/store.m", ""),
@@ -5703,7 +5719,9 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(bar.dest_rel, Path::new("guest/usr/libexec/idroid-status-bar.dylib"));
         assert_eq!(bar.target, "arm64e-apple-ios16.0");
         let guard = by_key("boot-guard");
-        assert_eq!(guard.sources, [dir.join("userland/boot-guard/oneios_boot_guard.c")]);
+        let guard_dir = dir.join("userland/boot-guard");
+        assert_eq!(guard.sources, [guard_dir.join("oneios_boot_guard.c"), guard_dir.join("oneios_low_power.m")]);
+        assert_eq!(guard.extra_inputs, [guard_dir.join("oneios_low_power.h")]);
         assert_eq!(guard.expected_arch, "arm64e");
         assert_eq!(guard.target, "arm64e-apple-ios27.0");
         assert_eq!(guard.sign_id, "org.oneios.BootGuard");
@@ -5716,9 +5734,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-fobjc-arc",
                 "-dynamiclib",
                 "-install_name",
-                "/usr/local/lib/liboneios-boot-guard.dylib"
+                "/usr/local/lib/liboneios-boot-guard.dylib",
+                "-framework",
+                "Foundation"
             ]
         );
         let island = by_key("ultra-island");
