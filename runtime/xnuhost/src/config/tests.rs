@@ -2639,6 +2639,8 @@ fn session_mode() {
     assert!(c.set("s25-case-cpu-cap", "1").is_ok() && c.s25_case_cpu_cap);
     assert!(c.set("s25-case-cpu-cap", "2").is_err());
     assert!(c.set("s25-case-cpu-cap", "0").is_ok() && !c.s25_case_cpu_cap);
+    assert!(c.s25_soc_cap && c.set("s25-soc-cap", "cold").is_err());
+    assert!(c.set("s25-soc-cap", "0").is_ok() && !c.s25_soc_cap);
     assert!(c.set("takeover-reclaim", "0").is_ok() && !c.takeover_reclaim);
     assert!(c.set("takeover-swappiness", "20").is_ok() && c.takeover_swappiness == Some(20));
     assert!(c.set("takeover-swappiness", "keep").is_ok() && c.takeover_swappiness.is_none());

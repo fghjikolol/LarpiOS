@@ -250,6 +250,81 @@ equals_file "$stage/control/cpu-cap.level" 0
 cleanup
 echo 'thermal-cap test: pass (S25 case steps do not act on an unverified fallback sensor)'
 
+# The chip steps of the base S25 (s25-soc-cap): the S26 Ultra's thresholds for CPU and GPU, iKernel only.
+lines() { # <count> <line>
+    li=0
+    while [ "$li" -lt "$1" ]; do echo "$2"; li=$((li + 1)); done
+}
+s25_chip_fixture() { # <zones> <millidegrees>
+    new_fixture 350 300
+    s25_fixture
+    s25_gpu
+    echo ikernel > "$stage/control/base/engine"
+    add_soc_zones "$1" "$2"
+}
+
+s25_chip_fixture 25 45000
+lines 6 '350 300' > "$FIXTURE/thermal-next"
+printf '45000\n71000\n79000\n86000\n86000\n86000\n' > "$FIXTURE/soc-next"
+run_cap
+contains 'S25 chip: 71000 mC'
+contains 'level 1 (80 % of each policy'
+contains 'S25 GPU: 80% of top: /sys/kernel/gpu/gpu_max_clock=900000000'
+contains 'level 2 (60 % of each policy'
+contains 'S25 GPU: 60% of top: /sys/kernel/gpu/gpu_max_clock=660000000'
+contains 'level 3 (50 % of each policy'
+contains 'S25 GPU: 50% of top: /sys/kernel/gpu/gpu_max_clock=525000000'
+contains 'stricter cap from soc'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 525000000
+[ ! -e "$stage/session/return.request" ] || fail 'S25 chip heat alone requested return'
+cleanup
+echo 'thermal-cap test: pass (S25 chip steps cap CPU and GPU at 70, 78 and 85 C and never ask for return)'
+
+s25_chip_fixture 25 86000
+lines 80 '350 300' > "$FIXTURE/thermal-next"
+{ lines 26 82000; lines 26 75000; lines 28 67000; } > "$FIXTURE/soc-next"
+run_cap
+contains 'S25 GPU: 100% of top'
+equals_file "$stage/control/cpu-cap.level" 0
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+cleanup
+echo 'thermal-cap test: pass (S25 chip steps come back one at a time)'
+
+# The case's step holds when it is the stricter one, and the chip's when that is.
+s25_chip_fixture 25 71000
+printf '460\n' > "$FIXTURE/sys/class/power_supply/battery/lrp"
+lines 8 '460 300' > "$FIXTURE/thermal-next"
+lines 8 71000 > "$FIXTURE/soc-next"
+run_cap
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1650000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 660000000
+cleanup
+echo 'thermal-cap test: pass (S25 takes the stricter of its case and chip steps)'
+
+s25_chip_fixture 5 95000
+lines 6 '350 300' > "$FIXTURE/thermal-next"
+run_cap
+contains 'S25 chip steps: off, only 5 readable sensors'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+[ ! -e "$stage/session/return.request" ] || fail 'missing S25 sensors requested return'
+cleanup
+s25_chip_fixture 25 95000
+printf 's25-soc-cap=0\n' > "$stage/config/xnuhost.conf"
+lines 3 '350 300' > "$FIXTURE/thermal-next"
+run_cap
+contains 'S25 chip steps: off (s25-soc-cap)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+s25_chip_fixture 25 95000
+echo xnu > "$stage/control/base/engine"
+lines 3 '350 300' > "$FIXTURE/thermal-next"
+run_cap
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+echo 'thermal-cap test: pass (S25 chip steps end without sensors, with s25-soc-cap=0 and outside iKernel)'
+
 # The real switch can only pick DRM when a matching runtime opts in and a card
 # exists. A user config or a hosted session must never be switched out from
 # under Android's display service.
