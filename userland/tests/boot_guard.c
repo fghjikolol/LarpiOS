@@ -11,7 +11,7 @@ static callback timer, main_work;
 static uint64_t finished, blanked, delay;
 static int exited, failed_read, failed_register, cancelled, acknowledge_during_read;
 static pid_t current_pid;
-static const char *program;
+static const char *program, *watch_word;
 
 #define NOTIFY_STATUS_OK 0
 #define DISPATCH_TIME_NOW 0
@@ -21,6 +21,7 @@ static const char *program;
 #define dispatch_get_main_queue() 1
 #define dispatch_get_global_queue(priority, flags) 2
 #define getprogname() program
+#define getenv(name) (assert(!strcmp(name, "ONEIOS_LOW_POWER_WATCH")), watch_word)
 #define getpid() current_pid
 #define _exit(status) (exited = (status))
 #define write(fd, data, length) (length)
@@ -84,6 +85,11 @@ int main(void)
     program = "backboardd";
     start_guard();
     assert(!timer);
+    program = "SpringBoard"; watch_word = "only";
+    start_guard();
+    assert(!timer); // loaded for Low Power Mode alone
+    watch_word = "guard"; begin(); tick(); tick(); assert(exited == 1);
+    watch_word = NULL;
     begin(); finished = 1; tick(); assert(!timer && !main_work && !exited);
     begin(); blanked = 1; tick(); assert(!timer && !exited);
     begin(); failed_register = 1; tick(); assert(!timer && !cancelled);

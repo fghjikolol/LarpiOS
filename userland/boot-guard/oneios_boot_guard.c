@@ -2,7 +2,7 @@
 // Report 142 (#621) reached BackBoard's boot animation and then stopped.
 // A working scanout alone cannot tell us whether SpringBoard started. Check
 // the same Darwin states as oneios-bootstat and require a blocked main queue.
-// iKernel loads this into the first SpringBoard only, never its replacement.
+// iKernel arms this in the first SpringBoard only, never its replacement.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -72,6 +72,10 @@ static void start_guard(void)
 {
     const char *name = getprogname();
     if (!name || strcmp(name, "SpringBoard") != 0)
+        return;
+    // iKernel also loads this library for oneios_low_power.m alone, and says so: then there is no guard.
+    const char *watch = getenv("ONEIOS_LOW_POWER_WATCH");
+    if (watch && strcmp(watch, "only") == 0)
         return;
     owner = getpid();
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC),

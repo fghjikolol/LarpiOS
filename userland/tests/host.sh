@@ -46,6 +46,8 @@ B=$W/build
 mkdir -p "$B"
 "$CC" -std=c11 -DONEIOS_HOST_TEST -Wall -Wextra -Werror "$HERE/boot_guard.c" -o "$B/boot-guard" &&
   "$B/boot-guard" && ok "SpringBoard startup recovery" || bad "SpringBoard startup recovery"
+"$CC" -std=c11 -Wall -Wextra -Werror "$HERE/low_power.c" -o "$B/low-power" &&
+  "$B/low-power" && ok "Low Power Mode word for xnuhost" || bad "Low Power Mode word for xnuhost"
 FLAGS="-std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -DONEIOS_HOST_TEST -O1 -Wall -Wextra -Werror"
 [ "$(uname -s)" != Darwin ] || FLAGS="$FLAGS -D_DARWIN_C_SOURCE"   # flock, setgroups, O_NOFOLLOW are BSD's
 for name in oneios-init oneios-bootstat oneios-seed oneios-thermal; do
