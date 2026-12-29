@@ -16,6 +16,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 pub use crate::ikernel_host::options::{detect_guest_os, GuestOs, GuestOsSetting, InputModeSetting};
+use crate::ikernel_host::perf_mode::{PerfMode, NAP_MAX_MIN};
 /// xh_parse_size, xh_meminfo_value, xh_proc_values: xh-core's (the same rules; a size that overflows is refused).
 pub use xh_core::fs::{meminfo_value, proc_values};
 use xh_core::log::Level;
@@ -726,6 +727,10 @@ const GIVEN_KEYS: &[&str] = &[
     "native-cellular-apn",
     "s26-cellular",
     "cell-slot",
+    "perf-mode",
+    "still-screen-fps",
+    "screen-off-saver",
+    "screen-off-nap",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -1043,6 +1048,15 @@ pub struct Config {
     pub s26_cellular: bool,
     /// The SIM slot of iOS's mobile data: 1 or 2, or 0 (the native modem then needs one unambiguous card).
     pub cell_slot: u8,
+    /// perf-mode=off|cool|balanced|fast (off; the base S25's row: balanced): ikernel_host/perf_mode.rs.
+    pub perf_mode: PerfMode,
+    /// still-screen-fps=0|24..=120 (0; the base S25's row: 60): the most frames iOS starts in a second once nothing has
+    /// touched the screen for four seconds. 0: the panel's rate.
+    pub still_screen_fps: u32,
+    /// screen-off-saver=0|1 (0; the base S25's row: 1): lower CPU ceiling and Wi-Fi power saving while the screen is off.
+    pub screen_off_saver: bool,
+    /// screen-off-nap=0..=240 minutes (0: never): after that long with the screen off, iOS is paused in short naps.
+    pub screen_off_nap: u32,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1548,6 +1562,10 @@ impl Config {
             native_cellular_apn: None,
             s26_cellular: false,
             cell_slot: 0,
+            perf_mode: PerfMode::Off,
+            still_screen_fps: 0,
+            screen_off_saver: false,
+            screen_off_nap: 0,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1876,6 +1894,15 @@ impl Config {
                     _ => return Err(SetError::BadValue),
                 }
             }
+            "perf-mode" => self.perf_mode = named(PerfMode::parse(value))?,
+            "still-screen-fps" => {
+                self.still_screen_fps = match number(value, 0, 120)? {
+                    n @ (0 | 24..=120) => n,
+                    _ => return Err(SetError::BadValue),
+                }
+            }
+            "screen-off-saver" => self.screen_off_saver = flag(value)?,
+            "screen-off-nap" => self.screen_off_nap = number(value, 0, i64::from(NAP_MAX_MIN))?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2456,6 +2483,22 @@ impl Config {
         take!(self, image, "native-cellular-apn", native_cellular_apn);
         take!(self, image, "s26-cellular", s26_cellular);
         take!(self, image, "cell-slot", cell_slot);
+        take!(self, image, "perf-mode", perf_mode);
+        if !self.given("perf-mode") && !image.given("perf-mode") && device.given("perf-mode") {
+            self.perf_mode = device.perf_mode;
+        }
+        take!(self, image, "still-screen-fps", still_screen_fps);
+        if !self.given("still-screen-fps") && !image.given("still-screen-fps") && device.given("still-screen-fps") {
+            self.still_screen_fps = device.still_screen_fps;
+        }
+        take!(self, image, "screen-off-saver", screen_off_saver);
+        if !self.given("screen-off-saver") && !image.given("screen-off-saver") && device.given("screen-off-saver") {
+            self.screen_off_saver = device.screen_off_saver;
+        }
+        take!(self, image, "screen-off-nap", screen_off_nap);
+        if !self.given("screen-off-nap") && !image.given("screen-off-nap") && device.given("screen-off-nap") {
+            self.screen_off_nap = device.screen_off_nap;
+        }
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -3355,7 +3398,11 @@ impl Config {
             | "native-cellular"
             | "native-cellular-apn"
             | "s26-cellular"
-            | "cell-slot" => self.given(key) || image.given(key),
+            | "cell-slot"
+            | "perf-mode"
+            | "still-screen-fps"
+            | "screen-off-saver"
+            | "screen-off-nap" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -3524,6 +3571,10 @@ fn device_key(key: &str) -> bool {
             | "native-cellular-apn"
             | "s26-cellular"
             | "cell-slot"
+            | "perf-mode"
+            | "still-screen-fps"
+            | "screen-off-saver"
+            | "screen-off-nap"
             | "touch-rotate"
             | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
@@ -4259,6 +4310,10 @@ impl Config {
                     self.cell_slot.to_string()
                 }
             }
+            "perf-mode" => self.perf_mode.as_str().to_string(),
+            "still-screen-fps" => self.still_screen_fps.to_string(),
+            "screen-off-saver" => on(self.screen_off_saver),
+            "screen-off-nap" => self.screen_off_nap.to_string(),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),

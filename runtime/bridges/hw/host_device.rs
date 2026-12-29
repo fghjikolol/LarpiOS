@@ -628,6 +628,10 @@ static TABLE: [HostDevice; 27] = [
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=60000",
+            // docs/s25.md, "Base S25: Cool, Balanced and Fast": [I], host-tested.
+            "perf-mode=balanced",
+            "still-screen-fps=60",
+            "screen-off-saver=1",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

@@ -450,6 +450,7 @@ fn serve(
         }
         let r = rec.as_mut().expect("recording");
         let got = r.backend.read(&mut mono); // up to 100 ms
+        super::perf_mode::used(super::perf_mode::Use::Microphone);
         let now = Instant::now();
         let stopping = stopped.load(Ordering::Acquire);
         // A failed read ends this helper. Let a pending request start its replacement.

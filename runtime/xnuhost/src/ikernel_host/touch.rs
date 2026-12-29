@@ -117,15 +117,15 @@ pub fn set_persist_path(path: Option<String>) {
     *PERSIST_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
-/// `text` (an xnuhost.conf) with its `touch-rotate` line set to `deg`: the first such line is replaced in place, later
+/// `text` (an xnuhost.conf) with its `key` line set to `value`: the first such line is replaced in place, later
 /// ones dropped, else one is added at the end. Comments and every other line stay as they are.
-pub fn conf_with_touch_rotate(text: &str, deg: u32) -> String {
-    let line = format!("touch-rotate={deg}");
+pub fn conf_with(text: &str, key: &str, value: &str) -> String {
+    let line = format!("{key}={value}");
     let mut out = String::with_capacity(text.len() + line.len() + 1);
     let mut done = false;
     for l in text.lines() {
         let t = l.trim_start();
-        if !t.starts_with('#') && t.split('=').next().unwrap_or("").trim() == "touch-rotate" {
+        if !t.starts_with('#') && t.split('=').next().unwrap_or("").trim() == key {
             if !done {
                 out.push_str(&line);
                 out.push('\n');
@@ -143,9 +143,9 @@ pub fn conf_with_touch_rotate(text: &str, deg: u32) -> String {
     out
 }
 
-/// Saves `deg` as `touch-rotate` in the session's config so the next session starts with it (a temp file and a rename:
+/// Saves a setting chosen in iOS in the session's config so the next session starts with it (a temp file and a rename:
 /// a cut write leaves the old file). Returns the file written.
-pub fn save_touch_rotate(deg: u32) -> Result<String, String> {
+pub fn save_setting(key: &str, value: &str) -> Result<String, String> {
     let Some(path) = PERSIST_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return Err("no separate config file in this layout".into());
     };
@@ -154,14 +154,17 @@ pub fn save_touch_rotate(deg: u32) -> Result<String, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{path}: {e}")),
     };
-    let tmp = format!("{path}.touch-rotate.tmp");
-    std::fs::write(&tmp, conf_with_touch_rotate(&old, deg)).and_then(|_| std::fs::rename(&tmp, &path)).map_err(
-        |e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{path}: {e}")
-        },
-    )?;
+    let tmp = format!("{path}.{key}.tmp");
+    std::fs::write(&tmp, conf_with(&old, key, value)).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{path}: {e}")
+    })?;
     Ok(path)
+}
+
+/// Saves `deg` as `touch-rotate`.
+pub fn save_touch_rotate(deg: u32) -> Result<String, String> {
+    save_setting("touch-rotate", &deg.to_string())
 }
 
 /// Rotates normalized `(x, y)` in `0..=1` by `rotate_deg` (matching `ikernel/src/iokit.rs`'s `--touch-rotate`).
@@ -1424,16 +1427,16 @@ pub(crate) mod tests {
 
     #[test]
     fn conf_touch_rotate_line_is_replaced_or_added_and_the_rest_kept() {
-        assert_eq!(conf_with_touch_rotate("", 90), "touch-rotate=90\n");
+        assert_eq!(conf_with("", "touch-rotate", "90"), "touch-rotate=90\n");
         assert_eq!(
-            conf_with_touch_rotate("# mine\nengine=ikernel\ntouch-rotate=0\nram=all", 270),
+            conf_with("# mine\nengine=ikernel\ntouch-rotate=0\nram=all", "touch-rotate", "270"),
             "# mine\nengine=ikernel\ntouch-rotate=270\nram=all\n"
         );
         assert_eq!(
-            conf_with_touch_rotate("# touch-rotate=90 was wrong\ntouch-rotate = 90\nx=1\ntouch-rotate=180\n", 0),
+            conf_with("# touch-rotate=90 was wrong\ntouch-rotate = 90\nx=1\ntouch-rotate=180\n", "touch-rotate", "0"),
             "# touch-rotate=90 was wrong\ntouch-rotate=0\nx=1\n"
         );
-        assert_eq!(conf_with_touch_rotate("x=1\n", 180), "x=1\ntouch-rotate=180\n");
+        assert_eq!(conf_with("x=1\n", "touch-rotate", "180"), "x=1\ntouch-rotate=180\n");
     }
 
     #[test]

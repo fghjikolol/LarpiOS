@@ -198,6 +198,54 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        auto: Some("balanced on the Galaxy S25"),
+        line: false,
+        ..text(
+            conf("perf-mode", Kind::Choice(&["off", "cool", "balanced", "fast"]), "off", None),
+            "Heat and battery",
+            "Performance mode",
+            "cool: 60 frames a second and slower clocks. balanced: 120 frames while you use the screen, the clocks at two \
+             thirds. fast: Android's own clocks. Also in the OneiOS app in iOS, where it changes at once. Heat limits apply \
+             in every mode.",
+        )
+    },
+    Switch {
+        also: &["0"],
+        auto: Some("60 on the Galaxy S25"),
+        line: false,
+        ..text(
+            conf("still-screen-fps", Kind::Int { min: 24, max: 120 }, "0", None),
+            "Heat and battery",
+            "Frames on a still screen",
+            "After four seconds without a touch, iOS draws at most this many frames a second (24 to 120) until the next \
+             touch. 0: always the panel's rate. Does nothing in the fast mode.",
+        )
+    },
+    Switch {
+        auto: Some("on for the Galaxy S25"),
+        line: false,
+        ..text(
+            conf("screen-off-saver", BOOL, "0", None),
+            "Heat and battery",
+            "Save power with the screen off",
+            "With the screen off, the Wi-Fi chip may sleep between packets, and a performance mode holds the CPU lower.",
+        )
+    },
+    Switch {
+        line: false,
+        warning: Some(
+            "Experimental. Alarms, messages and calls can come up to half a minute late while the phone is on battery \
+             with its screen off.",
+        ),
+        ..text(
+            conf("screen-off-nap", Kind::Int { min: 0, max: 240 }, "0", None),
+            "Heat and battery",
+            "Naps with the screen off (minutes)",
+            "After this many minutes with the screen off and no charger, iOS is paused for 25 of every 30 seconds. Any \
+             button wakes it. Not while sound plays, an app follows your location or a download runs. 0: never.",
+        )
+    },
+    Switch {
         part: "fork",
         line: false,
         ..text(

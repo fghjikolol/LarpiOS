@@ -1647,14 +1647,27 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     if { [ "${SOC_ON:-0}" = 1 ] || [ "${S25_SOC:-0}" = 1 ]; } && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
         PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
     fi
-    if [ "${BOOT_PACE_ON:-0}" = 1 ] && [ "${BOOT_PCT:-100}" -lt "$PCT" ]; then
-        PCT=$BOOT_PCT CAP_SOURCE=boot
+    # A performance mode (mode_tick, in --cpu-cap) lowers the tops, and a heat step is a share of what it leaves, as the S26
+    # Ultra's steps are of its session tops: a mode adds to a step and never lifts one. HEAT_PCT: the share without a mode.
+    HEAT_PCT=$PCT
+    if [ "${MODE_CPU:-100}" != 100 ]; then
+        PCT=$((PCT * MODE_CPU / 100))
+        [ "$PCT" -ge 25 ] || PCT=25
+        if [ "$HEAT_PCT" = 100 ]; then CAP_SOURCE="mode $MODE_WORDS"; else CAP_SOURCE="$CAP_SOURCE, of mode $MODE_WORDS"; fi
+    fi
+    if [ "${BOOT_PACE_ON:-0}" = 1 ]; then
+        [ "$HEAT_PCT" -le "${BOOT_PCT:-100}" ] || HEAT_PCT=$BOOT_PCT
+        if [ "${BOOT_PCT:-100}" -lt "$PCT" ]; then PCT=$BOOT_PCT CAP_SOURCE=boot; fi
     fi
 }
 
-s25_gpu_pct() { # the GPU's share of its top on the base S25: the strictest of the case's, the cell's and the chip's
-    case "$CASE_LEVEL" in 0) GPCT=100 ;; 1) GPCT=85 ;; 2) GPCT=70 ;; *) GPCT=55 ;; esac
-    case "$BATTERY_LEVEL" in 0) ;; 1) [ "$GPCT" -le 70 ] || GPCT=70 ;; *) GPCT=55 ;; esac
+gpu_share() { # GPCT, the GPU's share of its top: a mode's, and on the base S25 the strictest of it, the case's, the cell's and the chip's
+    GPCT=${MODE_GPU:-100}
+    [ "$CASE_POLICY" = s25-lrp ] || return 0
+    case "$CASE_LEVEL" in 0) g_case=100 ;; 1) g_case=85 ;; 2) g_case=70 ;; *) g_case=55 ;; esac
+    case "$BATTERY_LEVEL" in 0) g_cell=100 ;; 1) g_cell=70 ;; *) g_cell=55 ;; esac
+    [ "$GPCT" -le "$g_case" ] || GPCT=$g_case
+    [ "$GPCT" -le "$g_cell" ] || GPCT=$g_cell
     [ "${S25_SOC:-0}" != 1 ] || [ "$GPCT" -le "$SOC_PCT" ] || GPCT=$SOC_PCT
 }
 
@@ -2030,7 +2043,10 @@ case "$MODE" in
                     out="$out cpufreq_max_limit:not-written"
                 fi
             fi
-            echo "$LEVEL" 2>/dev/null > "$CTL/cpu-cap.level"
+            # The return restarts a phone whose clocks it cannot give back at a level above 0: a mode's ceiling is one too.
+            cap_lv=$LEVEL
+            [ "$cap_lv" != 0 ] || [ "$MODE_CPU" = 100 ] || cap_lv=1
+            echo "$cap_lv" 2>/dev/null > "$CTL/cpu-cap.level"
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
@@ -2085,11 +2101,13 @@ case "$MODE" in
             fi
             return 0
         }
-        # The base S25's GPU follows the same two readings. A phone that refuses the node keeps its CPU cap: said once.
+        # The GPU's share (gpu_share): on the base S25 it follows the same readings as the CPU's, elsewhere only a mode moves
+        # it. A phone that refuses the node keeps its CPU cap: said once. The S26 Ultra's GPU is its chip rule's (soc_tick).
         S25_GPU=100 S25_GPU_BAD=0
         s25_gpu_step() {
-            [ "$CASE_POLICY" = s25-lrp ] && [ "$S25_GPU_BAD" -lt 3 ] || return 0
-            s25_gpu_pct
+            [ "$CASE_POLICY" = s25-lrp ] || [ "$MODE_GPU:$S25_GPU" != 100:100 ] || return 0
+            [ "$SOC_ON" != 1 ] && [ "$S25_GPU_BAD" -lt 3 ] || return 0
+            gpu_share
             [ "$GPCT" != "$S25_GPU" ] || return 0
             if gpu_cap_write "$GPCT" "S25 GPU"; then
                 S25_GPU=$GPCT S25_GPU_BAD=0
@@ -2127,22 +2145,51 @@ case "$MODE" in
             s25_gpu_step
             return 0
         }
-        # One CAP_EVERY: a warm chip is read every 0.25 s (SOC_RECOVER_TICKS counts those), a cool one every second.
-        s25_wait() {
-            j=0
+        # A performance mode (perf-mode; docs/s25.md, "Base S25: Cool, Balanced and Fast"): xnuhost says in
+        # session/power.state which shares of the tops it leaves, "<CPU %> <GPU %> <1: iOS may be paused> <words>". The
+        # session can write that file, so two numbers from 25 to 100 and a flag are all that is taken from it, and the heat
+        # steps hold under any of them. No file (no mode, or xnuhost ended): the whole tops.
+        MODE_CPU=100 MODE_GPU=100 MODE_WORDS=none
+        mode_tick() { # false when the session is over
+            m_c="" m_g="" m_n="" m_w="" m_r=""
+            { read -r m_c m_g m_n m_w m_r < "$SESSION/power.state"; } 2>/dev/null || :
+            case "$m_c:$m_g:$m_n:$m_r" in
+                100:100:[01]:|100:[2-9][0-9]:[01]:|[2-9][0-9]:100:[01]:|[2-9][0-9]:[2-9][0-9]:[01]:)
+                    case "$m_w" in ''|none|*[!a-z/-]*) m_w=unnamed ;; esac ;;
+                *) m_c=100 m_g=100 m_n=0 m_w=none ;;
+            esac
+            [ "$m_c" -ge 25 ] || m_c=25
+            [ "$m_g" -ge 25 ] || m_g=25
+            old_mode_cpu=$MODE_CPU
+            MODE_CPU=$m_c MODE_GPU=$m_g MODE_WORDS=$m_w
+            [ "$MODE_CPU" = "$old_mode_cpu" ] || cap_write || return 1
+            s25_gpu_step
+            return 0
+        }
+        # One CAP_EVERY in short steps. A warm chip of the base S25 is read every 0.25 s (SOC_RECOVER_TICKS counts those), a
+        # cool one every second. A mode's file is read twice a second, so a screen that lights up has its clocks by then.
+        fine_wait() {
+            j=0 chip_at=0
             while [ "$j" -lt 8 ]; do
                 read -r st < "$CTL/state" 2>/dev/null || st=""
                 case "$st" in starting|running) ;; *) return 0 ;; esac
-                s25_soc_tick || return 1
-                if [ "$SOC_LEVEL" -gt 0 ] || [ "$SOC_MAX" -ge 60000 ]; then
+                [ "$j" = 0 ] || mode_tick || return 1
+                if [ "$S25_SOC" = 1 ] && [ "$j" -ge "$chip_at" ]; then
+                    s25_soc_tick || return 1
+                    chip_at=$((j + 4))
+                fi
+                if [ "$S25_SOC" = 1 ] && { [ "$SOC_LEVEL" -gt 0 ] || [ "$SOC_MAX" -ge 60000 ]; }; then
+                    chip_at=0
                     sleep 0.25; j=$((j + 1))
+                elif [ "$MODE_WORDS" != none ]; then
+                    sleep 0.5; j=$((j + 2))
                 else
                     sleep 1; j=$((j + 4))
                 fi
             done
             return 0
         }
-        LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
+        LEVEL=0 PCT=100 HEAT_PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         BOOT_PACE_ON=0 BOOT_PCT=100 BOOT_PACE_SECS=${ONEIOS_BOOT_CPU_CAP_SECS:-40}
         case "$BOOT_PACE_SECS" in ''|*[!0-9]*) BOOT_PACE_SECS=40 ;; esac
@@ -2172,7 +2219,7 @@ case "$MODE" in
         LIMIT_RELEASED=0 LIMIT_ERR=0
         cap_release_cpufreq_limit() {
             [ "$CPUFREQ_MAX_LIMIT_WATCH" = 1 ] && [ "$CPUFREQ_MAX_LIMIT_FALLBACK" = 0 ] || return 0
-            [ "$LEVEL" = 0 ] && [ "$PCT" = 100 ] && [ "$BATTERY_LEVEL" = 0 ] && [ "$CASE_LEVEL" = 0 ] &&
+            [ "$LEVEL" = 0 ] && [ "$HEAT_PCT" = 100 ] && [ "$BATTERY_LEVEL" = 0 ] && [ "$CASE_LEVEL" = 0 ] &&
                 [ "$asked" = 0 ] && [ -z "$bad" ] || return 0
             [ "$SOC_ON" = 0 ] || { [ -e "$CTL/cpu-cap.soc-ready" ] && [ "$SOC_LEVEL" = 0 ]; } || return 0
             cur=""
@@ -2206,6 +2253,7 @@ case "$MODE" in
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || { csay "control/cpu-cap.off: the cap ends at level $LEVEL"; exit 0; }
+            mode_tick || exit 0
             c="" b=""
             OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL OLD_BOOT_PACE=$BOOT_PACE_ON
             if [ "$BOOT_PACE_ON" = 1 ] && [ "$t" -ge "$BOOT_PACE_SECS" ]; then
@@ -2244,16 +2292,17 @@ case "$MODE" in
             t=$((t + CAP_EVERY))
             cap_pct
             cap_release_cpufreq_limit || exit 0
-            [ "$PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
+            [ "$HEAT_PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
             if [ "$SOC_ON" = 1 ]; then
                 j=0
                 while [ "$j" -lt 8 ]; do
+                    case "$j" in 2|4|6) mode_tick || exit 0 ;; esac
                     soc_tick || exit 0
                     sleep 0.25
                     j=$((j + 1))
                 done
-            elif [ "$S25_SOC" = 1 ]; then
-                s25_wait || exit 0
+            elif [ "$S25_SOC" = 1 ] || [ "$MODE_WORDS" != none ]; then
+                fine_wait || exit 0
             else
                 sleep $CAP_EVERY
             fi

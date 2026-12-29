@@ -246,6 +246,20 @@ impl CellNotifier {
     }
 }
 
+/// Lets the Wi-Fi chip save power while the screen is off (`perf_mode.rs`). Weak, as [`CellNotifier`].
+#[derive(Clone)]
+pub struct RadioSaver(Weak<Ctl>);
+
+impl RadioSaver {
+    pub fn saving(&self, on: bool) {
+        if let Some(ctl) = self.0.upgrade() {
+            if !ctl.stop.load(Ordering::Acquire) {
+                ctl.enqueue(Cmd::Saving(on));
+            }
+        }
+    }
+}
+
 /// Active `ikernel` takeover network uplink handle. Stops and restores host state on [`NetUplink::stop`] or `Drop`.
 ///
 /// It starts unassociated and serves iOS's live Wi-Fi control (power, scan, join, leave and the IEEE 802.11
@@ -416,6 +430,7 @@ impl NetUplink {
             sink: sink.clone(),
             root_parent: root_parent.filter(|p| !p.is_empty()).map(str::to_owned),
             extra_dns,
+            saving: false,
             lease: None,
             acquiring: None,
             plan,
@@ -501,6 +516,11 @@ impl NetUplink {
             .as_ref()
             .map(|c| CellNotifier(CellNotifyTarget::Wifi(Arc::downgrade(&c.ctl))))
             .or_else(|| self.pdn_only.as_ref().map(PdnOnly::notifier))
+    }
+
+    /// None without a Wi-Fi control: mobile data alone has no such setting.
+    pub fn radio_saver(&self) -> Option<RadioSaver> {
+        self.control.as_ref().map(|c| RadioSaver(Arc::downgrade(&c.ctl)))
     }
 
     /// Replans through legacy discovery only if IRadio failed before owning a live bearer.
@@ -3407,6 +3427,8 @@ trait Radio: Send {
     fn cell_changed(&mut self, _bearer: HostLink) {}
     /// IRadio did not start; only an idle IRadio-owned route may switch to legacy discovery.
     fn iradio_start_failed(&mut self) {}
+    /// The screen went dark (`on`) or lit up: One UI's power saving back while nobody waits for the network.
+    fn saving(&mut self, _on: bool) {}
     /// The way back to One UI: restores everything this session changed.
     fn teardown(&mut self);
 }
@@ -3422,6 +3444,8 @@ enum Cmd {
     Cell(HostLink),
     /// IRadio failed before taking ownership; allow only an idle IRadio plan to discover legacy cellular.
     IRadioStartFailed,
+    /// The chip may save power, or must not ([`RadioSaver`]).
+    Saving(bool),
 }
 
 impl Cmd {
@@ -3935,6 +3959,7 @@ impl Worker {
             Cmd::Disconnect => self.disconnect(),
             Cmd::Cell(bearer) => self.radio.cell_changed(bearer),
             Cmd::IRadioStartFailed => self.radio.iradio_start_failed(),
+            Cmd::Saving(on) => self.radio.saving(on),
             Cmd::Sup(selection, ev) => {
                 if selection != self.radio.selection() {
                     return;
@@ -4806,6 +4831,8 @@ struct RealRadio {
     lease: Option<LeaseTimer>,
     acquiring: Option<AcquireRetry>,
     torn_down: bool,
+    /// The screen is off and the chip has One UI's power saving back.
+    saving: bool,
 }
 
 impl Drop for RealRadio {
@@ -5035,7 +5062,9 @@ impl Radio for RealRadio {
                 return None;
             }
         }
-        let ps = disable_power_save(&self.ifname, &mut self.restore, true);
+        // A join behind a dark screen leaves the saving on: `saving(false)` ends it with the screen's light.
+        let ps =
+            if self.saving { PsOutcome::default() } else { disable_power_save(&self.ifname, &mut self.restore, true) };
         let allmulti = if link.is_some() {
             match set_iface_allmulti(&self.ifname, true) {
                 Ok(prev) => {
@@ -5159,6 +5188,32 @@ impl Radio for RealRadio {
         }
         logi!("ikernel: net uplink: IRadio failed to start; falling back to legacy cellular discovery");
         self.replan(self.plan.wifi.clone());
+    }
+
+    /// Only what this session changed, and only back to One UI's own value: a phone whose power saving One UI had off
+    /// itself keeps it off.
+    fn saving(&mut self, on: bool) {
+        if self.torn_down || self.saving == on {
+            return;
+        }
+        self.saving = on;
+        let done = if on {
+            for (path, val) in &self.restore.saved_runtime_pm {
+                let _ = std::fs::write(path, val);
+            }
+            match (&self.restore.saved_ps, ifindex_of(&self.ifname)) {
+                (Some((_, before)), Some(ifindex)) => {
+                    nl80211_set_power_save(ifindex, *before).map_or_else(|e| format!("errno {}", -e), |()| "on".into())
+                }
+                _ => "as One UI had it".into(),
+            }
+        } else {
+            for (path, _) in &self.restore.saved_runtime_pm {
+                let _ = std::fs::write(path, "on\n");
+            }
+            format!("off={}", disable_power_save(&self.ifname, &mut self.restore, true).describe())
+        };
+        logi!("ikernel: net uplink: screen {}: Wi-Fi power saving {}", if on { "off" } else { "on" }, done);
     }
 
     fn teardown(&mut self) {

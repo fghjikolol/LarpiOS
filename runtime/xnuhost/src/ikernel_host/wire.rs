@@ -6,7 +6,7 @@
 //!
 //! | Link | Transport | Server -> client | Client -> server |
 //! |---|---|---|---|
-//! | panel | TCP 127.0.0.1:port | 16-byte 'IDFB' (+ RGBA), 'IDPW', 'IDSR', 'IDCX' (+ 36 B f32x9) | 20-byte 'IDTC', 'IDTM', 'IDKY', 'IDCR', 'IDSN', 'IDNP', 'IDCO'; 48-byte 'IDDM'; 80-byte 'IDCM' |
+//! | panel | TCP 127.0.0.1:port | 16-byte 'IDFB' (+ RGBA), 'IDPW', 'IDSR', 'IDCX' (+ 36 B f32x9) | 20-byte 'IDTC', 'IDTM', 'IDKY', 'IDCR', 'IDSN', 'IDNP', 'IDCO', 'IDFP'; 48-byte 'IDDM'; 80-byte 'IDCM' |
 //! | audio | TCP port + 1 | 16-byte 'IDAU', then interleaved PCM | nothing |
 //! | battery | Unix stream (--battery-socket) | nothing | 40-byte 'IDBT' |
 //! | torch | Unix stream (--torch-socket) | 12-byte 'IDTR' | 16-byte 'IDTS' |
@@ -34,6 +34,7 @@ pub const IDDM: u32 = tag(b"IDDM");
 pub const IDCM: u32 = tag(b"IDCM");
 pub const IDNP: u32 = tag(b"IDNP");
 pub const IDCO: u32 = tag(b"IDCO");
+pub const IDFP: u32 = tag(b"IDFP");
 pub const IDAU: u32 = tag(b"IDAU");
 pub const IDBT: u32 = tag(b"IDBT");
 pub const IDTS: u32 = tag(b"IDTS");
@@ -276,6 +277,12 @@ pub fn color_opt_in(enable: bool) -> [u8; 20] {
     record(IDCO, [u32::from(enable), 0, 0, 0])
 }
 
+/// 'IDFP': the most frames iOS may start in a second, in use and on a screen without input for `after_ms` (0: the panel's
+/// rate). An ikernel that does not know the record reads past it.
+pub fn frame_pace(active: u32, still: u32, after_ms: u32) -> [u8; 20] {
+    record(IDFP, [active, still, after_ms, 0])
+}
+
 /// A device motion sample: attitude quaternion (x, y, z, w), rotation rate (rad/s), user acceleration (g).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DeviceMotion {
@@ -325,6 +332,7 @@ pub enum ClientMsg {
     CompassMotion(CompassSample),
     NoPictures(bool),
     ColorOptIn(bool),
+    FramePace { active: u32, still: u32, after_ms: u32 },
 }
 
 impl ClientMsg {
@@ -351,6 +359,7 @@ impl ClientMsg {
             IDSN => ClientMsg::Sensor { sensor: w(1), xyz: [f(2), f(3), f(4)] },
             IDNP => ClientMsg::NoPictures(w(1) != 0),
             IDCO => ClientMsg::ColorOptIn(w(1) != 0),
+            IDFP => ClientMsg::FramePace { active: w(1), still: w(2), after_ms: w(3) },
             IDDM => {
                 if b.len() < 48 {
                     return Ok(None);
@@ -644,6 +653,8 @@ mod tests {
         assert_eq!(ClientMsg::decode(&s), Ok(Some((ClientMsg::Sensor { sensor: 1, xyz: [0.0, 0.0, -1.0] }, 20))));
         assert_eq!(ClientMsg::decode(&no_pictures(true)), Ok(Some((ClientMsg::NoPictures(true), 20))));
         assert_eq!(ClientMsg::decode(&color_opt_in(true)), Ok(Some((ClientMsg::ColorOptIn(true), 20))));
+        let pace = ClientMsg::FramePace { active: 0, still: 60, after_ms: 4000 };
+        assert_eq!(ClientMsg::decode(&frame_pace(0, 60, 4000)), Ok(Some((pace, 20))));
         assert_eq!(ClientMsg::decode(&color_opt_in(false)), Ok(Some((ClientMsg::ColorOptIn(false), 20))));
         assert_eq!(ClientMsg::decode(&wheel(1.5)), Ok(Some((ClientMsg::Wheel(1.5), 20))));
         assert_eq!(ClientMsg::decode(&wheel_xy(-2.0, 3.5)), Ok(Some((ClientMsg::WheelXy { dy: -2.0, dx: 3.5 }, 20))));

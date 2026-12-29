@@ -2405,6 +2405,10 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
   with its own 60 % cap). The case and battery rules limit CPU clocks only, bounded by the saved top and
   hardware minimum. On SM-S948B the independent junction rule can further limit CPU and GPU clocks.
+  With a [performance mode](s25.md#base-s25-cool-balanced-and-fast-2026-12-29) (`perf-mode`, iKernel) these percentages
+  are shares of the CPU ceiling that xnuhost asks for in `session/power.state`, never under 25 % of the saved top. The
+  watcher reads that file twice a second; without it, or with a line that is not two shares and a flag, there is no
+  ceiling of a mode. `control/cpu-cap.level` is then at least 1, so a return that cannot write a clock back restarts.
 
 For a full Android identity without a named match, the line begins
 `host-info: device=automatic takeover=untested engine=ikernel metal=required` followed by single-word
@@ -2901,6 +2905,12 @@ The native control link accepts `touch_rotate.request` (`action: touch_rotate`, 
 optional `request_id`; issue #520) in an iOS touch session: xnuhost turns the session's touch to that angle at once
 and saves `touch-rotate=N` in the separate `config/xnuhost.conf`, then writes `touch_rotate.response.json` (`ok`,
 `degrees`, `saved`, `message`, echoed `request_id`). `telemetry.json` publishes `touch_rotate` (`available`, `degrees`).
+It accepts `perf_mode.request` (`action: perf_mode` with `mode` `cool`, `balanced` or `fast`, or with `nap_minutes` 0 to
+240, optional `request_id`) where the session has a performance mode ([s25.md](s25.md)): the change acts at once, is
+saved in `config/xnuhost.conf` as `perf-mode` or `screen-off-nap`, and is answered in `perf_mode.response.json` (`ok`,
+`key`, `value`, `saved`, `message`, echoed `request_id`). `low_power.request` (`action: low_power`, `enable` true or
+false) is iOS's own Low Power Mode as its guest helper reports it: Cool while it is on, never saved, no answer.
+`telemetry.json` publishes `perf_mode` (`available`, `mode`, `effective`, `low_power`, `nap_available`, `nap_minutes`).
 The native control link also accepts `pen_button.request` (`action: pen_button`, required `mapping`
 one of `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`,
 `volume_down`, `mute`, optional `request_id`) and writes `pen_button.response.json` (`ok`, `mapping`,
@@ -3097,6 +3107,7 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
   to the link time out after 100 ms and end it. The [native boost policy](port-handoff/boot38-pacing.md)
   uses the IDPW and brightness states to distinguish active input from contacts during AOD.
+  `IDFP` limits the frames that iOS starts ([native runtime](native-runtime.md#hardware-adapters-bridgers-panelrs-touchrs-sensorsrs-devicesrs-unixlinkrs)).
   The [native AOD path](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
   uses a single shared power mode for `IDPW`, frame acceptance and VSync. Its lit
   1 Hz message is the guest cadence. The panel driver controls physical refresh.
@@ -3132,7 +3143,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   hold. Full display-off cancels the hold and defers boosting to panel wake. See the
   [native KGSL policy](gpu.md#native-ikernel-kgsl-idle-boost).
 - Native interactive power (`kgsl_boost.rs`) follows guest display mode, scanout and
-  thread QoS. Device-wide GPU busy can only extend a hold once per fresh guest demand.
+  thread QoS. With a performance mode (`perf_mode.rs`, [s25.md](s25.md)) the GPU floor of a
+  burst starts low and rises with late frames, and the UI threads' minimum is a share of the
+  usual one. Device-wide GPU busy can only extend a hold once per fresh guest demand.
   Such extensions release the UI CPU minima. A late frame within 250 ms of the last
   fast flip preserves the steady stream's busy thresholds. Input still boosts immediately.
   Isolated AOD ticks leave idle clocks alone. Critical case or battery heat releases
