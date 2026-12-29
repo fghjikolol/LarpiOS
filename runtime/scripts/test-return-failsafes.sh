@@ -29,7 +29,10 @@ cleanup() {
         case "$FIXTURE" in
             "$TMP_BASE"/oneios-return-test.*)
                 chmod -R u+w "$FIXTURE" 2>/dev/null || true
-                rm -rf "$FIXTURE" ;;
+                # The return's guard may still write its clock there for a moment after the return ended.
+                n=0
+                until rm -rf "$FIXTURE" 2>/dev/null || [ "$n" -ge 50 ]; do /bin/sleep 0.1; n=$((n + 1)); done
+                [ ! -e "$FIXTURE" ] || rm -rf "$FIXTURE" ;;
             *) echo "return-failsafes test: refusing to remove unexpected fixture path: $FIXTURE" >&2; exit 1 ;;
         esac
         FIXTURE=
