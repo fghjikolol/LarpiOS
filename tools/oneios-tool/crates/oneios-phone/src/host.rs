@@ -124,6 +124,10 @@ pub const TABLE: &[HostDevice] = &[
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=60000",
+            "perf-mode=balanced",
+            "still-screen-fps=60",
+            "screen-off-saver=1",
+            "charge-heat-limit=1",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -131,6 +135,10 @@ pub const TABLE: &[HostDevice] = &[
             "ONEIOS_THERMAL_SKIN=39,42,44,46,47",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
+            "ONEIOS_GPU_FLOOR_PCT=75",
+            "ONEIOS_GPU_BURST_HOLD_MS=1000",
+            "IKERNEL_UI_UCLAMP=600,400",
+            "ONEIOS_THERMAL_PACE_BG=1",
         ],
         takeover: true,
     },
@@ -963,7 +971,11 @@ mod tests {
         assert_eq!(line(&f), "host: xiaomi-mi-a3 (Xiaomi Mi A3 (laurel_sprout, SM6125)), matched by ro.product.model=Mi A3; defaults: gpu=auto, panel-fallback=720x1560@60, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend=treble, hw-backend-fallback=1, ram-gpu-reserve=1024M, ram-tasks=200, ram-tasks-awake=100, ram-task-cost=2M, ram-session-reserve=512M, sensors-hz=25, ONEIOS_BRIGHT_MAX=2047");
         let f = parse("ro.product.model=SM-S931B\nro.product.device=pa1q\nro.soc.model=SM8750\n");
         assert!(line(&f).contains("clocks-top=oneui, gpu-level=deadline, gpu-anim-hold-ms=400, cpu-ui-hold-ms=100"));
-        assert!(line(&f).contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, ONEIOS_THERMAL_SOC_TRIPS=1"));
+        assert!(line(&f).contains(
+            "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
+        ));
+        assert!(line(&f).contains("screen-off-saver=1, charge-heat-limit=1, ONEIOS_THERMAL_SOC_TRIPS=1"));
+        assert!(line(&f).ends_with("ONEIOS_GPU_FLOOR_PCT=75, ONEIOS_GPU_BURST_HOLD_MS=1000, IKERNEL_UI_UCLAMP=600,400, ONEIOS_THERMAL_PACE_BG=1"));
         assert!(line(&f).contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"));
         let f = parse("ro.product.model=SM-S936B\nro.product.device=pa2q\nro.soc.model=SM8750\n");
         assert!(line(&f).starts_with("host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));
