@@ -13,7 +13,8 @@ import com.fahadali.oneos.core.root.OneiosSteps
  * image's is not the staged runtime's (Update the kernel's own flow); look for a newer release via [UpdateCheck] (at
  * most once an hour, shared with the app APK check). Each start is the same job a tap starts, shown on its step with
  * its progress and Cancel. A new install that picked iOS 27.3 gets that update first, once ([OneiosNativeUpdate]). Each is tried once per app run: a failure stays on its step with its reason, and the user's
- * tap tries again. Nothing starts during an iOS session.
+ * tap tries again. Nothing starts during an iOS session. While the user has paused automatic updates ([UpdateCheck.paused])
+ * nothing newer starts at all; what they began themselves (a kernel they built, iOS 27.3 picked for a new install) still ends.
  */
 object OneiosAuto {
     private val tried = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -47,7 +48,7 @@ object OneiosAuto {
             return
         }
         val latest = latest(app)
-        val what = OneiosSteps.auto(OneiosSteps.AutoInput(input, idle, latest, checkDue = true, tried.toSet()))
+        val what = OneiosSteps.auto(OneiosSteps.AutoInput(input, idle, latest, checkDue = true, tried.toSet(), UpdateCheck.paused(app)))
         if (what == OneiosSteps.Auto.UPDATE_KERNEL && input.tool.last == OneiosSteps.ToolFlow.KERNEL && input.tool.failure != null) return
         if (what == OneiosSteps.Auto.NONE) return
         if (what == OneiosSteps.Auto.CHECK_RUNTIME) {

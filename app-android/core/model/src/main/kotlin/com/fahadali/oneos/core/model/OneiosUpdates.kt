@@ -269,7 +269,10 @@ object OneiosUpdates {
     /** After a look that got no answer (offline, GitHub refused), the next one in 10 minutes. */
     const val RETRY_MS = 10L * 60 * 1000
 
-    /** Whether a look is due now: [lastOkAt] the last answered look, [nextTryAt] the retry time after one with no answer. */
-    fun checkDue(now: Long, lastOkAt: Long, nextTryAt: Long, force: Boolean = false): Boolean =
-        force || (now >= nextTryAt && now - lastOkAt >= CHECK_EVERY_MS)
+    /**
+     * Whether a look is due now: [lastOkAt] the last answered look, [nextTryAt] the retry time after one with no answer.
+     * [paused]: the user paused automatic updates, so only their own tap ([force]) looks.
+     */
+    fun checkDue(now: Long, lastOkAt: Long, nextTryAt: Long, force: Boolean = false, paused: Boolean = false): Boolean =
+        force || (!paused && now >= nextTryAt && now - lastOkAt >= CHECK_EVERY_MS)
 }

@@ -194,7 +194,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
             OneiosJob.kernelCheckLine(this), input.expectedKernel,
             avail, AppUpdater.state.phase, AppUpdater.snoozedKey(this), OneiosIkernelPrefs.pendingIkernel(this), logsState.exporting,
             OneiosCrashReports.pendingCrash?.sessionKey,
-            OneiosJob.gpuUnsupported,
+            OneiosJob.gpuUnsupported, UpdateCheck.paused(this),
         )
         if (newShape != shape) {
             shape = newShape
@@ -273,6 +273,17 @@ class OneiosActivity : EdgeToEdgeActivity() {
         return home
     }
 
+    /** Pause or resume automatic updates, said in full before it changes (the menu, and the row while they are paused). */
+    private fun askPause() {
+        val paused = UpdateCheck.paused(this)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(if (paused) R.string.updates_paused_title else R.string.updates_pause_title)
+            .setMessage(if (paused) R.string.updates_resume_message else R.string.updates_pause_summary)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(if (paused) R.string.updates_resume else R.string.updates_pause) { _, _ -> UpdateCheck.setPaused(this, !paused) }
+            .show()
+    }
+
     private fun addStep(card: LinearLayout, step: OneiosSteps.Step, idle: Boolean) {
         rows[step.id] = OneiosStepRow.add(card, step, step.id.title, tap(step, idle), cancel(step), log(step), copyError(step))
     }
@@ -338,6 +349,10 @@ class OneiosActivity : EdgeToEdgeActivity() {
                     else -> FixActions.confirmAppUpdate(this)
                 }
             }
+        }
+        // Paused updates stay in sight here, or a phone keeps an old runtime and nobody knows why.
+        if (UpdateCheck.paused(this)) {
+            PrebootCards.row(state, getString(R.string.updates_paused_title), getString(R.string.updates_paused_line), chevron = true) { askPause() }
         }
         // An open session keeps the recovery action first. Keep any separate failed job accessible as well.
         val problem = flow.problem
@@ -663,6 +678,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         item(M_CHECK, R.string.oneios_menu_check_again, enabled = idle)
         item(M_CHECKS, R.string.oneios_checks)
         item(M_LOGS, R.string.oneios_logs)
+        item(M_PAUSE, if (UpdateCheck.paused(this)) R.string.updates_resume_title else R.string.updates_pause_title)
         if (st?.image != null && st.runtime != null) item(M_COREFP, R.string.oneios_corefp, enabled = idle)
         if (st?.image != null && st.runtime != null) item(M_PATCHES, R.string.oneios_patches_menu)
         if (st?.hostedKernelActive == true && st.imageKernel?.hasFallback == true) item(M_KERNEL_RESTORE, R.string.oneios_kernel_restore, enabled = idle)
@@ -677,6 +693,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
             M_CHECK -> OneiosJob.refresh(this)
             M_CHECKS -> startActivity(OneiosChecksActivity.intent(this))
             M_LOGS -> startActivity(OneiosLogsActivity.intent(this))
+            M_PAUSE -> askPause()
             M_COREFP -> OneiosActions.confirmCorefp(this)
             M_PATCHES -> startActivity(OneiosPatchesActivity.intent(this))
             M_KERNEL_RESTORE -> OneiosActions.confirmRestoreKernel(this)
@@ -697,6 +714,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         private const val M_REMOVE = 11
         private const val M_COREFP = 12
         private const val M_PATCHES = 13
+        private const val M_PAUSE = 14
 
         fun intent(ctx: android.content.Context): Intent = Intent(ctx, OneiosActivity::class.java)
     }

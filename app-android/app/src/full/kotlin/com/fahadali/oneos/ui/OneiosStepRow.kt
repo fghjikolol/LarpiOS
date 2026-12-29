@@ -160,8 +160,14 @@ internal object OneiosStepRow {
         card.addView(d, lp)
     }
 
-    fun updates(ctx: Context, steps: OneiosSteps.View = OneiosSteps.of(input(ctx))) =
-        steps.updates(UpdateCheck.latestRuntime(ctx), BuildConfig.VERSION_CODE, UpdateCheck.app, OneiosJob.gpuUnsupported == null)
+    /** What the screens offer. Paused: no newer release; a kernel that the staged runtime waits for is the phone's own state. */
+    fun updates(ctx: Context, steps: OneiosSteps.View = OneiosSteps.of(input(ctx))): com.fahadali.oneos.core.model.OneiosUpdates.Available {
+        val paused = UpdateCheck.paused(ctx)
+        return steps.updates(
+            UpdateCheck.latestRuntime(ctx).takeUnless { paused }, BuildConfig.VERSION_CODE,
+            UpdateCheck.app.takeUnless { paused }, OneiosJob.gpuUnsupported == null,
+        )
+    }
 
     /** Resolve the engine once for the page, its checklist and its primary action. */
     fun state(ctx: Context): OneiosJob.State {

@@ -20,11 +20,13 @@ import java.net.URL
  * ([OneiosUpdates.CHECK_EVERY_MS]; 10 minutes after a look that got no answer): no loop, no background timer.
  * Whether the kernel is due is the phone's own state (the image's kernel.kc against the staged runtime's kernel),
  * read by the screens, not from GitHub.
+ * The user can pause all of it ([setPaused]; Settings, Updates, and the iOS page's menu): then only their own tap looks.
  */
 object UpdateCheck {
     private const val PREFS = "oneios_auto"
     private const val KEY_CHECKED = "checked_at"
     private const val KEY_LATEST = "latest"
+    private const val KEY_PAUSED = "paused"
     private const val KEY_NOTES_TAG = "notes_tag"
     private const val KEY_NOTES_TITLE = "notes_title"
     private const val KEY_NOTES_BODY = "notes_body"
@@ -68,6 +70,20 @@ object UpdateCheck {
     }
 
     fun latestRuntime(ctx: Context): String? = prefs(ctx).getString(KEY_LATEST, null)
+
+    /** The user paused automatic updates: nothing is looked for, offered, downloaded or built without their tap. */
+    fun paused(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_PAUSED, false)
+
+    /** Pauses or resumes them, for every later start of the app too. Resuming looks at once when a look is due. */
+    fun setPaused(ctx: Context, on: Boolean) {
+        val app = ctx.applicationContext
+        prefs(app).edit().putBoolean(KEY_PAUSED, on).apply()
+        // Posted: the screens that listen draw themselves again, and one of them holds the switch being tapped.
+        Handler(Looper.getMainLooper()).post {
+            listeners.forEach { it() }
+            if (!on) run(app)
+        }
+    }
 
     fun lastCheckedAt(ctx: Context): Long = prefs(ctx).getLong(KEY_CHECKED, 0L)
 
@@ -135,7 +151,7 @@ object UpdateCheck {
         val app = ctx.applicationContext
         val now = System.currentTimeMillis()
         // (A start of the app always looks once: the APK on offer is not kept across runs.)
-        val due = OneiosUpdates.checkDue(now, if (lookedThisRun) prefs(app).getLong(KEY_CHECKED, 0) else 0, nextTryAt, force)
+        val due = OneiosUpdates.checkDue(now, if (lookedThisRun) prefs(app).getLong(KEY_CHECKED, 0) else 0, nextTryAt, force, paused(app))
         if (running || !due) return
         running = true
         if (force) AppUpdater.clearSnooze(app)

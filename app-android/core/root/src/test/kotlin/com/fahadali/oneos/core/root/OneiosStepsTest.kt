@@ -226,10 +226,21 @@ class OneiosStepsTest {
     }
 
     private fun auto(st: OneiosStatus, latest: String? = null, due: Boolean = false, tried: Set<String> = emptySet(), idle: Boolean = true,
-        tool: OneiosSteps.Tool = OneiosSteps.Tool(), job: OneiosSteps.Job = OneiosSteps.Job()): OneiosSteps.Auto {
+        tool: OneiosSteps.Tool = OneiosSteps.Tool(), job: OneiosSteps.Job = OneiosSteps.Job(), paused: Boolean = false): OneiosSteps.Auto {
         val flow = OneiosFlow.of(OneiosFlow.Input(st, true, job.running, job.last, job.failure))
         val input = OneiosSteps.Input(flow, st, job, tool, st.runtimeKernel?.buildId)
-        return OneiosSteps.auto(OneiosSteps.AutoInput(input, idle, latest, due, tried))
+        return OneiosSteps.auto(OneiosSteps.AutoInput(input, idle, latest, due, tried, paused))
+    }
+
+    /** Pause automatic updates: nothing newer starts, whatever was found; a kernel the user built is still put in. */
+    @Test
+    fun pausedUpdatesStartNothingNewer() {
+        assertEquals(OneiosSteps.Auto.UPDATE_RUNTIME, auto(ready, latest = "0.1.33", due = true))
+        assertEquals(OneiosSteps.Auto.NONE, auto(ready, latest = "0.1.33", due = true, paused = true))
+        assertEquals(OneiosSteps.Auto.NONE, auto(ready, due = true, paused = true))
+        assertEquals(OneiosSteps.Auto.NONE, auto(stale, latest = "0.1.33", due = true, paused = true))
+        val built = OneiosSteps.Tool(last = OneiosSteps.ToolFlow.KERNEL, builtKc = "b".repeat(64))
+        assertEquals(OneiosSteps.Auto.ACTIVATE, auto(stale, latest = "0.1.33", tool = built, paused = true))
     }
 
     /** Updates by themselves (the owner, 2026-11-25): runtime and kernel, once each, never during a session or a job. */

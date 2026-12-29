@@ -147,15 +147,17 @@ object AppUpdatePolicy {
     /**
      * Whether the home/systems screen should show the app-update banner: shown when a newer update is
      * available and not snoozed for that release tag (or always shown while actively downloading/confirming/failed).
+     * [paused]: the user paused automatic updates, so nothing is offered; an install they started still shows.
      */
     fun shouldShowBanner(
         update: AppUpdate?,
         currentCode: Int,
         snoozedKey: String?,
         activeTransferOrError: Boolean,
+        paused: Boolean = false,
     ): Boolean {
         if (update == null || !update.newerThan(currentCode)) return false
-        return activeTransferOrError || !isSnoozed(update, snoozedKey)
+        return activeTransferOrError || (!paused && !isSnoozed(update, snoozedKey))
     }
 
     /**

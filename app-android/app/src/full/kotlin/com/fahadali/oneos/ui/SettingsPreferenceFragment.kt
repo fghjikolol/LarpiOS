@@ -268,6 +268,7 @@ class SettingsPreferenceFragment : InsetPreferenceFragment() {
                 true
             }
         })
+        toggle(updates, R.string.updates_pause_title, R.string.updates_pause_summary, UpdateCheck.paused(ctx)) { UpdateCheck.setPaused(ctx, it) }
         updates.addDescribedPreference(Preference(ctx).apply {
             key = "setting_whats_new"
             setTitle(R.string.settings_whats_new_title)
@@ -312,6 +313,7 @@ class SettingsPreferenceFragment : InsetPreferenceFragment() {
             "setting_${R.string.verbose_boot_title}" to OuiIcons.drawable.ic_oui_info_outline,
             "setting_${R.string.advanced_allow_lock_title}" to OuiIcons.drawable.ic_oui_lock_outline,
             "setting_app_updates" to OuiIcons.drawable.ic_oui_refresh,
+            "setting_${R.string.updates_pause_title}" to OuiIcons.drawable.ic_oui_time,
             "setting_whats_new" to OuiIcons.drawable.ic_oui_info_outline,
             "setting_${R.string.about_title}" to OuiIcons.drawable.ic_oui_info_outline,
             "setting_${R.string.team_title}" to OuiIcons.drawable.ic_oui_tool_outline,

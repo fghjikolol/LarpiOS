@@ -142,6 +142,9 @@ class OneiosChangelogAndUpdaterTest {
         assertFalse(AppUpdatePolicy.shouldShowBanner(u1, currentCode = 294, snoozedKey = "v0.2.0", activeTransferOrError = false))
         assertTrue(AppUpdatePolicy.shouldShowBanner(u1, currentCode = 294, snoozedKey = "v0.2.0", activeTransferOrError = true))
         assertTrue(AppUpdatePolicy.shouldShowBanner(u2, currentCode = 294, snoozedKey = "v0.2.0", activeTransferOrError = false))
+        // Paused updates offer nothing; an install the user started still shows its progress or failure.
+        assertFalse(AppUpdatePolicy.shouldShowBanner(u2, currentCode = 294, snoozedKey = null, activeTransferOrError = false, paused = true))
+        assertTrue(AppUpdatePolicy.shouldShowBanner(u2, currentCode = 294, snoozedKey = null, activeTransferOrError = true, paused = true))
         // Same or older build never shows banner.
         assertFalse(AppUpdatePolicy.shouldShowBanner(u1, currentCode = 295, snoozedKey = null, activeTransferOrError = false))
         assertFalse(AppUpdatePolicy.shouldShowBanner(u1, currentCode = 300, snoozedKey = null, activeTransferOrError = false))
