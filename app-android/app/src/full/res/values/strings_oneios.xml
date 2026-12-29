@@ -564,6 +564,14 @@
     <string name="settings_check_updates_available">OneiOS %1$s is available — tap to view changelog &amp; install</string>
     <string name="settings_check_updates_current">OneiOS %1$s is up to date</string>
     <string name="settings_check_updates_failed">Check failed: %1$s</string>
+    <string name="updates_pause_title">Pause automatic updates</string>
+    <string name="updates_pause_summary">OneiOS then looks for, downloads and builds nothing new by itself: not the app, the runtime or the kernel. You can still check for app updates and install a runtime yourself.</string>
+    <string name="updates_pause">Pause</string>
+    <string name="updates_paused_title">Automatic updates are paused</string>
+    <string name="updates_paused_line">This runtime stays until you change it. Tap to resume.</string>
+    <string name="updates_resume_title">Resume automatic updates</string>
+    <string name="updates_resume_message">OneiOS looks for new versions again and installs a newer runtime by itself. It also replaces a test build.</string>
+    <string name="updates_resume">Resume</string>
     <string name="settings_whats_new_title">What\'s New / Changelog</string>
     <string name="settings_whats_new_summary">View release notes for OneiOS %1$s and recent OneiOS releases</string>
     <string name="settings_whats_new_summary_tag">Latest release notes: %1$s</string>

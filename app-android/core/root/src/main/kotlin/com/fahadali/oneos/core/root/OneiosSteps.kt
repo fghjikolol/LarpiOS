@@ -236,6 +236,8 @@ object OneiosSteps {
         val checkDue: Boolean,
         /** What was started by itself in this run of the app ([autoKey]): each is tried once, a failure is the user's. */
         val tried: Set<String>,
+        /** The user paused automatic updates. */
+        val paused: Boolean = false,
     )
 
     const val CHECK_EVERY_MS = 6L * 60 * 60 * 1000
@@ -252,7 +254,8 @@ object OneiosSteps {
      * The next automatic start, in this order: put in a kernel that was built; stage a newer release's runtime; build
      * the kernel when the image's is not the staged runtime's; look for a newer release (every 6 h). Never while
      * anything runs, an iOS session is open, root has not answered or refused this phone, nothing is staged yet (the
-     * first runtime and the image are the user's choices), or this one was tried already in this run.
+     * first runtime and the image are the user's choices), or this one was tried already in this run. Paused: only a
+     * kernel that the user had built is still put in; nothing newer is looked for, downloaded or built.
      */
     fun auto(a: AutoInput): Auto {
         val i = a.steps
@@ -263,6 +266,7 @@ object OneiosSteps {
         val imageKernel = st.imageKernel?.buildId?.takeIf { it.isNotBlank() && it != "unknown" }
         return when {
             i.tool.builtKc != null && st.hostedKernelActive && fresh(Auto.ACTIVATE) -> Auto.ACTIVATE
+            a.paused -> Auto.NONE
             a.latest != null && a.latest != runtime.version &&
                 com.fahadali.oneos.core.model.OneiosManifests.versionAtLeast(a.latest, runtime.version) && fresh(Auto.UPDATE_RUNTIME) -> Auto.UPDATE_RUNTIME
             st.hostedKernelActive && i.flow.image != OneiosFlow.Check.FAILED && st.runtimeKernel != null && i.expectedKernel != null &&

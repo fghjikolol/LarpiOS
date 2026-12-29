@@ -146,6 +146,10 @@ class OneiosUpdatesTest {
         assertTrue(OneiosUpdates.checkDue(t0 + OneiosUpdates.CHECK_EVERY_MS, t0, 0L))
         assertFalse(OneiosUpdates.checkDue(t0 + OneiosUpdates.CHECK_EVERY_MS, 0L, t0 + OneiosUpdates.CHECK_EVERY_MS + 1))
         assertTrue(OneiosUpdates.checkDue(t0 + 1000L, t0, t0 + 999_999L, force = true))
+        // Paused by the user: never due by itself, not even at the first start; their tap still looks.
+        assertFalse(OneiosUpdates.checkDue(t0 + OneiosUpdates.CHECK_EVERY_MS, t0, 0L, paused = true))
+        assertFalse(OneiosUpdates.checkDue(t0 + OneiosUpdates.CHECK_EVERY_MS, 0L, 0L, paused = true))
+        assertTrue(OneiosUpdates.checkDue(t0 + 1000L, t0, t0 + 999_999L, force = true, paused = true))
     }
 
     @Test
