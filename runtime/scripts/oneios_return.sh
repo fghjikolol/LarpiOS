@@ -231,6 +231,21 @@ clocks_restore() {
         failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
     fi
 }
+# The charging limit of One UI's (oneios_switch.sh --cpu-cap, charge-heat-limit: control/base/charge, there only when the
+# session could change it), before One UI's zygote starts; its SSRM writes the node again by itself later. Only that node,
+# only 0 to 100; logged, never a reason for the failsafe.
+charge_restore() {
+    [ -s "$BASE/charge" ] || return 0
+    node="" old="" rest=""
+    { read -r node old rest < "$BASE/charge"; } 2>/dev/null || :
+    case "$node:$old:$rest" in
+        /sys/class/power_supply/battery/siop_level:[0-9]:|/sys/class/power_supply/battery/siop_level:[1-9][0-9]:|/sys/class/power_supply/battery/siop_level:100:) ;;
+        *) say "charging: the switch's record '$node $old' is not a limit: not written"; return 0 ;;
+    esac
+    was=$(cat "$T$node" 2>/dev/null)
+    [ "$was" != "$old" ] || return 0
+    if echo "$old" 2>/dev/null > "$T$node"; then say "charging: $node $was -> $old (One UI's)"; else say "charging: $node could not be written back to $old (it reads ${was:-nothing}; logged only)"; fi
+}
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;
 # the switch writes advise for xnuhost's 2 MiB host pages, under its stop lock).
 # The node lists every mode with the active one in brackets: compare and write
@@ -657,7 +672,7 @@ if [ "$WHO" = --usb-rearm ]; then
     usb_rearm
     exit 0
 fi
-# The tests' way in (against a fake phone): the clocks write-back alone.
+# The tests' way in (against a fake phone): the write-back of the clocks and the charging limit alone.
 if [ "$WHO" = --clocks-restore ]; then
     [ -n "$T" ] || { echo "oneios_return.sh --clocks-restore: for the tests only"; exit 2; }
     TAKEOVER=0
@@ -665,6 +680,7 @@ if [ "$WHO" = --clocks-restore ]; then
     CAP_LEVEL=$(cat "$CTL/cpu-cap.level" 2>/dev/null)
     case "$CAP_LEVEL" in ''|*[!0-9]*) CAP_LEVEL=0 ;; esac
     clocks_restore
+    charge_restore
     exit 0
 fi
 
@@ -967,6 +983,7 @@ if [ "$TAKEOVER" = 1 ]; then
     say "Android takeover: its CPU cap ended at level $CAP_LEVEL ($(tail -n 1 "$CTL/cpu-cap.log" 2>/dev/null | cut -c1-200))"
 fi
 clocks_restore
+charge_restore
 
 # The switch ended before it stopped One UI's zygote (it marks the stop):
 # One UI never went away, so there is nothing to check or start. Its helpers

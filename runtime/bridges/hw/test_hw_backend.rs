@@ -111,6 +111,7 @@ fn host_device() {
                     | "perf-mode"
                     | "still-screen-fps"
                     | "screen-off-saver"
+                    | "charge-heat-limit"
                     | "cell-iradio"
                     | "native-cellular"
                     | "ipsw-profile"
