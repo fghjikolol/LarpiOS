@@ -1434,6 +1434,18 @@ read these records instead of assuming the older 24A446-default layout. Selectin
 its 24A446 kernel and pairing files. `oneios-tool build package` takes the others
 from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `oneios-tool release` passes them (below).
 
+## The S25 test build of this fork
+
+This is not a release. A push to a branch named `s25-*` runs `.github/workflows/s25-build.yml`. It builds
+`bin/xnuhost` and the phone's `bin/oneios-tool` with the compiler of the official package (rustc 1.100.1), writes
+`lib/switches.json` from the branch's catalog, and puts these three into the official 0.1.125 package. The job stops
+unless the official package has its published SHA-256, `oneios-tool package manifest` writes that package's
+`runtime.json` again byte for byte, no other file changed, and the catalog gained only `cell-slot`. The result is the
+run's artifact `oneios-runtime-s25`, kept for 14 days.
+
+Its version is `0.1.125.1-s25.N`. OneOS compares the numbers before the `-`, so the official 0.1.125 does not replace
+it, and 0.1.126 does.
+
 ## Versions
 
 - `N.N.N` (semantic versioning) for releases, `N.N.N-suffix` for pre-releases (`0.1.0-rc1`); the tag is `v` + version.
