@@ -682,6 +682,7 @@ const GIVEN_KEYS: &[&str] = &[
     "session-mode",
     "takeover-stops",
     "s25-case-cpu-cap",
+    "s25-soc-cap",
     "takeover-reclaim",
     "takeover-swappiness",
     "pen",
@@ -943,8 +944,10 @@ pub struct Config {
     /// names it in the takeover line; the switch reads it from the image's xnuhost.conf and does the stops. "" = not
     /// given (the switch's default list)
     pub takeover_stops: String,
-    /// Opt in to the SM-S931B case-based CPU cap in the runtime switch; battery safety stays on.
+    /// The SM-S931B case steps in the runtime switch (on; 0 leaves battery safety alone).
     pub s25_case_cpu_cap: bool,
+    /// Base Galaxy S25, iKernel Takeover: step the CPU and the GPU down with the chip at 70, 78 and 85 C (the switch script).
+    pub s25_soc_cap: bool,
     /// takeover-reclaim=0|1 (1) and takeover-swappiness=N|keep (keep; N 0-200): the OneOS switch's memory steps in
     /// session-mode=takeover, after its stops and before xnuhost (docs/booter.md 2.9d, "More RAM in the takeover";
     /// oneos/interface.md 4a): the caches dropped and zram compacted; vm.swappiness for the session, put back by the
@@ -1504,6 +1507,7 @@ impl Config {
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
             s25_case_cpu_cap: true,
+            s25_soc_cap: true,
             takeover_reclaim: true,
             takeover_swappiness: None,
             host_info: false,
@@ -1794,6 +1798,7 @@ impl Config {
             "takeover-stops" if takeover_stops_ok(value) => self.takeover_stops = value.to_owned(),
             "takeover-stops" => return Err(SetError::BadValue),
             "s25-case-cpu-cap" => self.s25_case_cpu_cap = flag(value)?,
+            "s25-soc-cap" => self.s25_soc_cap = flag(value)?,
             "takeover-reclaim" => self.takeover_reclaim = flag(value)?,
             "takeover-swappiness" if value == "keep" => self.takeover_swappiness = None,
             "takeover-swappiness" => self.takeover_swappiness = Some(number(value, 0, 200)?),
@@ -2217,6 +2222,7 @@ impl Config {
         take!(self, image, "identity-production-fuses", identity_production_fuses);
         take!(self, image, "takeover-stops", takeover_stops);
         take!(self, image, "s25-case-cpu-cap", s25_case_cpu_cap);
+        take!(self, image, "s25-soc-cap", s25_soc_cap);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
         take!(self, image, "engine", engine);
@@ -4199,6 +4205,7 @@ impl Config {
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
             "s25-case-cpu-cap" => on(self.s25_case_cpu_cap),
+            "s25-soc-cap" => on(self.s25_soc_cap),
             "stop-loop" => self.stop_loop.as_str().to_string(),
             "takeover-reclaim" => on(self.takeover_reclaim),
             "takeover-swappiness" => self.takeover_swappiness.map_or("keep".to_string(), |n| n.to_string()),

@@ -1660,6 +1660,8 @@ CAP_EVERY=2
 CAP_CELL_LIMIT=550
 # soc_tick runs every 0.25 s (8 ticks per 2 s CAP_EVERY reading); require 3 full 2 s readings to step a cap up.
 SOC_RECOVER_TICKS=24
+# The S26 Ultra's chip rule wants all of its sensors; the base S25's (--cpu-cap, s25_soc_tick) has its own minimum.
+SOC_MIN=27
 cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
     cl_b=$(($1 + $2))
     if [ $cl_b -ge $CAP_CELL_LIMIT ]; then LV=3
@@ -1683,7 +1685,7 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     esac
     PCT=$BPCT LEVEL=$BATTERY_LEVEL CAP_SOURCE=battery
     if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
-    if [ "${SOC_ON:-0}" = 1 ] && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
+    if { [ "${SOC_ON:-0}" = 1 ] || [ "${S25_SOC:-0}" = 1 ]; } && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
         PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
     fi
     if [ "${BOOT_PACE_ON:-0}" = 1 ] && [ "${BOOT_PCT:-100}" -lt "$PCT" ]; then
@@ -1691,9 +1693,10 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     fi
 }
 
-s25_gpu_pct() { # the GPU's share of its top on the base S25: the stricter of the case's and the cell's
+s25_gpu_pct() { # the GPU's share of its top on the base S25: the strictest of the case's, the cell's and the chip's
     case "$CASE_LEVEL" in 0) GPCT=100 ;; 1) GPCT=85 ;; 2) GPCT=70 ;; *) GPCT=55 ;; esac
     case "$BATTERY_LEVEL" in 0) ;; 1) [ "$GPCT" -le 70 ] || GPCT=70 ;; *) GPCT=55 ;; esac
+    [ "${S25_SOC:-0}" != 1 ] || [ "$GPCT" -le "$SOC_PCT" ] || GPCT=$SOC_PCT
 }
 
 # B1: real junction sensors, not cpu-hw-trip-* threshold zones.
@@ -1723,7 +1726,7 @@ soc_read() {
 
 soc_step() {
     SOC_REASON=""
-    if [ "$SOC_COUNT" -lt 27 ]; then
+    if [ "$SOC_COUNT" -lt "$SOC_MIN" ]; then
         SOC_LEVEL=3 SOC_PCT=50 SOC_REASON=sensor_unavailable SOC_LOW=0
         return 0
     fi
@@ -2147,6 +2150,50 @@ case "$MODE" in
                 [ "$S25_GPU_BAD" -lt 3 ] || csay "S25 GPU: not capped after three tries; the CPU cap goes on alone"
             fi
         }
+        # The base S25's chip steps, iKernel only (docs/s25.md, "Base S25: chip temperature steps"): the S26 Ultra's 70, 78
+        # and 85 C at 80, 60 and 50 % of the CPU policies and the GPU, from the same raw zones. A comfort step and not a
+        # condition of the session: without 8 readable sensors on 3 ticks it ends, and the case and battery steps go on.
+        S25_SOC=0 S25_SOC_FEW=0
+        if [ "$CASE_POLICY" = s25-lrp ] && [ "$(cat "$CTL/base/engine" 2>/dev/null)" = ikernel ]; then
+            case "$(takeover_conf s25-soc-cap)" in
+                0|no|false|off) csay "S25 chip steps: off (s25-soc-cap)" ;;
+                *) S25_SOC=1 SOC_MIN=8 SOC_ZONES=$(soc_zones) ;;
+            esac
+        fi
+        s25_soc_tick() {
+            [ "$S25_SOC" = 1 ] || return 0
+            old_soc_pct=$SOC_PCT
+            soc_read
+            if [ "$SOC_COUNT" -ge "$SOC_MIN" ]; then
+                S25_SOC_FEW=0
+                soc_step
+            else
+                S25_SOC_FEW=$((S25_SOC_FEW + 1))
+                [ "$S25_SOC_FEW" -ge 3 ] || return 0
+                S25_SOC=0 SOC_LEVEL=0 SOC_PCT=100
+                csay "S25 chip steps: off, only $SOC_COUNT readable sensors; the case and battery steps go on"
+            fi
+            [ "$SOC_PCT" != "$old_soc_pct" ] || return 0
+            csay "S25 chip: $SOC_MAX mC ($SOC_HOT), CPU and GPU at $SOC_PCT % of their tops"
+            cap_write || return 1
+            s25_gpu_step
+            return 0
+        }
+        # One CAP_EVERY: a warm chip is read every 0.25 s (SOC_RECOVER_TICKS counts those), a cool one every second.
+        s25_wait() {
+            j=0
+            while [ "$j" -lt 8 ]; do
+                read -r st < "$CTL/state" 2>/dev/null || st=""
+                case "$st" in starting|running) ;; *) return 0 ;; esac
+                s25_soc_tick || return 1
+                if [ "$SOC_LEVEL" -gt 0 ] || [ "$SOC_MAX" -ge 60000 ]; then
+                    sleep 0.25; j=$((j + 1))
+                else
+                    sleep 1; j=$((j + 4))
+                fi
+            done
+            return 0
+        }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         BOOT_PACE_ON=0 BOOT_PCT=100 BOOT_PACE_SECS=${ONEIOS_BOOT_CPU_CAP_SECS:-40}
@@ -2257,6 +2304,8 @@ case "$MODE" in
                     sleep 0.25
                     j=$((j + 1))
                 done
+            elif [ "$S25_SOC" = 1 ]; then
+                s25_wait || exit 0
             else
                 sleep $CAP_EVERY
             fi

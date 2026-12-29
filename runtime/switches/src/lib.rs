@@ -208,6 +208,17 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        part: "fork",
+        line: false,
+        ..text(
+            conf("s25-soc-cap", BOOL, "1", None),
+            "Session",
+            "Galaxy S25: chip temperature steps",
+            "iKernel Takeover only on SM-S931B: the CPU and GPU step down when the chip itself reaches 70, 78 and 85 C, as \
+             on the S26 Ultra. Off: the case and battery steps only.",
+        )
+    },
+    Switch {
         phone: Phone::Tested,
         part: "fork",
         ..text(
