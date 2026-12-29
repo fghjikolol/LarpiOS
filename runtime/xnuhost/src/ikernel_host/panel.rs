@@ -23,6 +23,7 @@ use std::time::Duration;
 use xh_core::{loge, logi, pixels};
 
 use super::color_transform::{self, ColorLuts};
+use super::perf_mode::FramePace;
 use super::strips::Strips;
 use super::wire::{self, PanelMsg, Sensor};
 use crate::display;
@@ -163,6 +164,8 @@ struct Link {
 struct Writer {
     link: Option<Arc<Link>>,
     scanout_active: bool,
+    /// The frame pace iOS was last asked for (perf_mode.rs); a new link hears it first.
+    pace: Option<FramePace>,
 }
 
 impl Writer {
@@ -311,6 +314,14 @@ impl Panel {
         }
     }
 
+    /// Asks iOS to start at most this many frames, now and on every later link. None is ever sent before the first call.
+    pub fn set_frame_pace(&self, pace: FramePace) {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if out.pace.replace(pace) != Some(pace) {
+            out.send(&wire::frame_pace(pace.active, pace.still, pace.after_ms));
+        }
+    }
+
     /// Whether a link is up.
     pub fn connected(&self) -> bool {
         self.out.lock().unwrap_or_else(|e| e.into_inner()).link.is_some()
@@ -365,9 +376,14 @@ impl Panel {
         let _control = self.control.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
         // Keep the initial records ordered and under a single write timeout.
-        let hello = [wire::color_opt_in(true), wire::no_pictures(true)];
-        let count = if out.scanout_active { 2 } else { 1 };
-        if let Err(e) = (&stream).write_all(hello[..count].as_flattened()) {
+        let mut hello = vec![wire::color_opt_in(true)];
+        if out.scanout_active {
+            hello.push(wire::no_pictures(true));
+        }
+        if let Some(p) = out.pace {
+            hello.push(wire::frame_pace(p.active, p.still, p.after_ms));
+        }
+        if let Err(e) = (&stream).write_all(hello.as_flattened()) {
             loge!("ikernel: panel link: subscription failed: {}", e);
             return;
         }
@@ -845,6 +861,33 @@ mod tests {
         panel.close();
         drop(server);
         wait_ended(&panel, 1);
+    }
+
+    #[test]
+    fn a_frame_pace_is_sent_once_and_again_on_a_new_link() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        panel.connect(addr);
+        let mut server = accept_panel(&l);
+        let still = FramePace { active: 0, still: 60, after_ms: 4000 };
+        let cool = FramePace { active: 60, still: 60, after_ms: 4000 };
+        for pace in [still, still, cool] {
+            panel.set_frame_pace(pace);
+        }
+        let mut got = [0u8; 20];
+        for p in [still, cool] {
+            server.read_exact(&mut got).unwrap();
+            let want = wire::ClientMsg::FramePace { active: p.active, still: p.still, after_ms: p.after_ms };
+            assert_eq!(wire::ClientMsg::decode(&got), Ok(Some((want, 20))));
+        }
+        // iOS restarted: the new link hears the pace in use before anything else happens.
+        panel.connect(addr);
+        let mut second = accept_panel(&l);
+        second.read_exact(&mut got).unwrap();
+        assert!(matches!(wire::ClientMsg::decode(&got), Ok(Some((wire::ClientMsg::FramePace { active: 60, .. }, 20)))));
+        panel.close();
+        drop((server, second));
     }
 
     #[test]

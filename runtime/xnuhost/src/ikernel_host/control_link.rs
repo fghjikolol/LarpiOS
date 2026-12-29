@@ -24,6 +24,7 @@ use serde_json::json;
 use xh_core::{loge, logi};
 
 use super::pen_link::{self, PenButtonAction};
+use super::perf_mode::{self, PerfMode};
 
 const RUN_DIR: &str = "private/var/oneios/run";
 const REQUEST: &str = "return.request";
@@ -40,6 +41,10 @@ const PEN_BUTTON: &str = "pen_button.request";
 const PEN_BUTTON_REPLY: &str = "pen_button.response.json";
 const TOUCH_ROTATE: &str = "touch_rotate.request";
 const TOUCH_ROTATE_REPLY: &str = "touch_rotate.response.json";
+const PERF_MODE: &str = "perf_mode.request";
+const PERF_MODE_REPLY: &str = "perf_mode.response.json";
+/// Written by the SpringBoard helper (userland/boot-guard), without a reply.
+const LOW_POWER: &str = "low_power.request";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
 const REFRESH_MS: i32 = 15_000;
@@ -171,6 +176,7 @@ struct Snapshot<'a> {
     privacy_display: PrivacyDisplay,
     pen_button: PenButton,
     touch_rotate: TouchRotate,
+    perf_mode: perf_mode::Report,
 }
 
 #[derive(Serialize)]
@@ -184,6 +190,7 @@ struct SnapshotBody<'a> {
     privacy_display: &'a PrivacyDisplay,
     pen_button: &'a PenButton,
     touch_rotate: &'a TouchRotate,
+    perf_mode: &'a perf_mode::Report,
 }
 
 struct Policy {
@@ -724,6 +731,9 @@ fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Resul
             PRIVACY_DISPLAY_REPLY,
             PEN_BUTTON,
             PEN_BUTTON_REPLY,
+            PERF_MODE,
+            PERF_MODE_REPLY,
+            LOW_POWER,
         ] {
             remove_if_present(&path.join(name))?;
         }
@@ -843,6 +853,8 @@ struct Requests {
     privacy_display: bool,
     pen_button: bool,
     touch_rotate: bool,
+    perf_mode: bool,
+    low_power: bool,
     watch_lost: bool,
 }
 
@@ -1149,6 +1161,72 @@ fn touch_rotate_request(dir: &Path) -> io::Result<()> {
     atomic_write(dir, TOUCH_ROTATE_REPLY, reply.to_string().as_bytes())
 }
 
+/// The OneiOS app's Power section: `{"action":"perf_mode","mode":"cool|balanced|fast"}` or `"nap_minutes":N` changes the
+/// running session and saves `perf-mode` or `screen-off-nap` for the next one. True: there was a request.
+fn perf_mode_request(dir: &Path) -> io::Result<bool> {
+    let Some(bytes) = read_request(&dir.join(PERF_MODE))? else { return Ok(false) };
+    #[derive(serde::Deserialize)]
+    struct Action {
+        action: String,
+        mode: Option<String>,
+        nap_minutes: Option<u32>,
+        request_id: Option<String>,
+    }
+    let request = serde_json::from_slice::<Action>(&bytes);
+    let result = match &request {
+        Ok(Action { action, mode: Some(mode), nap_minutes: None, .. }) if action == "perf_mode" => {
+            PerfMode::parse(mode)
+                .ok_or("choose cool, balanced or fast")
+                .and_then(perf_mode::choose)
+                .map(|()| ("perf-mode", mode.clone()))
+        }
+        Ok(Action { action, mode: None, nap_minutes: Some(n), .. }) if action == "perf_mode" => {
+            perf_mode::set_nap(*n).map(|()| ("screen-off-nap", n.to_string()))
+        }
+        _ => Err("invalid perf_mode request"),
+    };
+    let mut reply = match result {
+        Ok((key, value)) => {
+            let saved = super::touch::save_setting(key, &value);
+            let kept = match &saved {
+                Ok(path) => format!("saved in {path}"),
+                Err(e) => format!("this session only: {e}"),
+            };
+            logi!("ikernel: control: {}={} from the OneiOS app ({})", key, value, kept);
+            json!({"version": 1, "ok": true, "key": key, "value": value, "saved": saved.is_ok(), "message": kept})
+        }
+        Err(why) => json!({"version": 1, "ok": false, "message": why}),
+    };
+    if let Ok(Action { request_id: Some(id), .. }) = request {
+        reply["request_id"] = json!(id);
+    }
+    atomic_write(dir, PERF_MODE_REPLY, reply.to_string().as_bytes())?;
+    Ok(true)
+}
+
+/// `{"action":"low_power","enable":true|false}`: iOS's Low Power Mode as SpringBoard sees it. Never saved: iOS says it
+/// again at its next start.
+fn low_power_request(dir: &Path) -> io::Result<bool> {
+    let Some(bytes) = read_request(&dir.join(LOW_POWER))? else { return Ok(false) };
+    #[derive(serde::Deserialize)]
+    struct Action {
+        action: String,
+        enable: bool,
+    }
+    match serde_json::from_slice::<Action>(&bytes) {
+        Ok(a) if a.action == "low_power" => {
+            let used = perf_mode::set_low_power(a.enable);
+            logi!(
+                "ikernel: control: iOS's Low Power Mode is {}{}",
+                if a.enable { "on" } else { "off" },
+                if used { "" } else { " (this phone has no performance modes)" }
+            );
+        }
+        _ => loge!("ikernel: control: invalid low_power request"),
+    }
+    Ok(true)
+}
+
 fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Result<()> {
     let Some(bytes) = read_request(&dir.join(PRIVACY_DISPLAY))? else { return Ok(()) };
     #[derive(serde::Deserialize)]
@@ -1367,6 +1445,8 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         requested.privacy_display |= overflow || name == PRIVACY_DISPLAY.as_bytes();
         requested.pen_button |= overflow || name == PEN_BUTTON.as_bytes();
         requested.touch_rotate |= overflow || name == TOUCH_ROTATE.as_bytes();
+        requested.perf_mode |= overflow || name == PERF_MODE.as_bytes();
+        requested.low_power |= overflow || name == LOW_POWER.as_bytes();
         records = &records[end..];
     }
     Ok(requested)
@@ -1508,6 +1588,7 @@ fn monitor(
                     let privacy_display = read_privacy_display(host_root, device);
                     let pen_button = pen_button();
                     let touch_rotate = touch_rotate();
+                    let perf_mode = perf_mode::report();
                     let body = serde_json::to_vec(&SnapshotBody {
                         display: &reports.display,
                         thermal: &thermal,
@@ -1518,6 +1599,7 @@ fn monitor(
                         privacy_display: &privacy_display,
                         pen_button: &pen_button,
                         touch_rotate: &touch_rotate,
+                        perf_mode: &perf_mode,
                     })
                     .ok();
                     let snapshot = Snapshot {
@@ -1536,6 +1618,7 @@ fn monitor(
                         privacy_display,
                         pen_button,
                         touch_rotate,
+                        perf_mode,
                     };
                     if let Some(bytes) = challenge {
                         if !stopped
@@ -1605,6 +1688,18 @@ fn monitor(
                         notify(&shared.wake);
                     }
                     Err(err) => loge!("ikernel: control: touch_rotate request: {}", err),
+                }
+            }
+            if requests.perf_mode || requests.low_power {
+                for request in [perf_mode_request, low_power_request] {
+                    match request(&path) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            shared.pending.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                            notify(&shared.wake);
+                        }
+                        Err(err) => loge!("ikernel: control: perf_mode request: {}", err),
+                    }
                 }
             }
             if requests.returning {
@@ -2035,6 +2130,70 @@ mod tests {
 
         super::super::touch::set_persist_path(None);
         super::super::touch::set_wire_mode(super::super::touch::TouchWireMode::default());
+    }
+
+    #[test]
+    fn the_app_and_low_power_mode_change_the_running_session_and_only_the_choice_is_saved() {
+        let _g = super::super::touch::tests::wire_mode_lock();
+        let _one = perf_mode::TEST_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        let conf = fixture.0.join("xnuhost.conf");
+        fs::write(&conf, "# mine\nperf-mode=balanced\nram=all\n").unwrap();
+        super::super::touch::set_persist_path(Some(conf.to_string_lossy().into_owned()));
+        let _link = fixture.start(None);
+        let run = fixture.run_dir();
+        let ask = |bytes: &[u8]| exchange(&run, PERF_MODE, PERF_MODE_REPLY, bytes);
+
+        // Another phone: the app shows no choice, and a request changes nothing.
+        let reply = ask(br#"{"action":"perf_mode","mode":"cool","request_id":"p-0"}"#);
+        assert_eq!((&reply["ok"], &reply["request_id"]), (&json!(false), &json!("p-0")));
+        assert!(fs::read_to_string(&conf).unwrap().contains("perf-mode=balanced\n"));
+
+        let set = perf_mode::Settings { mode: PerfMode::Balanced, ..Default::default() };
+        let sinks =
+            perf_mode::Sinks { tune: Box::new(|_| {}), radio: Box::new(|_| {}), nap_blocked: Box::new(|| None) };
+        let control = perf_mode::PerfControl::start(set, Some(&fixture.0), sinks).unwrap();
+        perf_mode::set_session(Some(control));
+        let reply = ask(br#"{"action":"perf_mode","mode":"fast","request_id":"p-1"}"#);
+        assert_eq!((&reply["ok"], &reply["saved"], &reply["request_id"]), (&json!(true), &json!(true), &json!("p-1")));
+        assert_eq!(perf_mode::report().mode, "fast");
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "# mine\nperf-mode=fast\nram=all\n");
+        let reply = ask(br#"{"action":"perf_mode","nap_minutes":10}"#);
+        assert_eq!(reply["ok"], true);
+        assert!(fs::read_to_string(&conf).unwrap().ends_with("screen-off-nap=10\n"));
+        for bad in [
+            &br#"{"action":"perf_mode"}"#[..],
+            br#"{"action":"perf_mode","mode":"off"}"#,
+            br#"{"action":"perf_mode","mode":"warp"}"#,
+            br#"{"action":"perf_mode","nap_minutes":9999}"#,
+            br#"{"action":"perf_mode","mode":"cool","nap_minutes":1}"#,
+            br#"{"action":"other","mode":"cool"}"#,
+            b"not json",
+        ] {
+            assert_eq!(ask(bad)["ok"], false, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(perf_mode::report().mode, "fast");
+
+        // iOS's switch: Cool for as long as it is on, and not a line in the config.
+        atomic_write(&run, LOW_POWER, br#"{"action":"low_power","enable":true}"#).unwrap();
+        let telemetry = run.join("telemetry.json");
+        let shows = |key: &str, want: Value| {
+            for _ in 0..300 {
+                let value = fs::read(&telemetry).map(|b| serde_json::from_slice::<Value>(&b).unwrap_or_default());
+                if value.is_ok_and(|v| v["perf_mode"][key] == want) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(shows("effective", json!("cool")));
+        assert!(shows("mode", json!("fast")) && shows("low_power", json!(true)) && shows("available", json!(true)));
+        assert!(!run.join(LOW_POWER).exists());
+        assert!(fs::read_to_string(&conf).unwrap().contains("perf-mode=fast\n"));
+
+        perf_mode::set_session(None);
+        super::super::touch::set_persist_path(None);
     }
 
     #[test]

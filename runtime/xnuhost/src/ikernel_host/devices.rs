@@ -24,6 +24,7 @@ use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
 use super::control_link::{BridgeState, ControlReporter};
+use super::perf_mode;
 use super::wire::{self, AudioFormat, BatteryReport, TorchRequest, TorchStatus};
 
 // ---- battery ---------------------------------------------------------------------------------------------------------
@@ -307,6 +308,9 @@ fn pump_pcm(
             } else {
                 &pcm
             };
+            if out.iter().any(|&v| v != 0) {
+                perf_mode::used(perf_mode::Use::Sound);
+            }
             sink(out, request);
         }
         let rem = total - usable;

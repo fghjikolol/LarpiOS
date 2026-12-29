@@ -908,6 +908,13 @@ pub fn main(config: &Config) -> i32 {
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
         gpu_anim_hold_ms: native_hold_ms(config, std::env::var("ONEIOS_GPU_BURST_HOLD_MS").ok().as_deref()),
+        perf: super::perf_mode::Settings {
+            mode: if is_macos { super::perf_mode::PerfMode::Off } else { config.perf_mode },
+            still_fps: if is_macos { 0 } else { config.still_screen_fps },
+            screen_off_saver: config.screen_off_saver,
+            nap_min: if is_macos { 0 } else { config.screen_off_nap },
+        },
+        perf_session: if config.session_mode == SessionMode::Takeover { config.session.clone() } else { String::new() },
     };
     let touch_wire_mode = match (guest_os, s.input) {
         (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },

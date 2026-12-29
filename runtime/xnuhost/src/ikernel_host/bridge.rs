@@ -41,6 +41,7 @@ use super::mic_link::{self, MicLink};
 use super::net_uplink::{CellOwner, NetUplink};
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
+use super::perf_mode::{self, PerfControl};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
 use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
@@ -145,6 +146,10 @@ pub struct Paths {
     pub gpu_level: GpuLevel,
     /// Animation boost hold duration in milliseconds (`gpu-anim-hold-ms`)
     pub gpu_anim_hold_ms: u32,
+    /// `perf-mode` and the settings beside it (`perf_mode.rs`).
+    pub perf: perf_mode::Settings,
+    /// The folder the switch script reads (`session/`; empty outside its takeover: no clock ceilings, no naps).
+    pub perf_session: String,
 }
 
 impl Default for Paths {
@@ -201,6 +206,8 @@ impl Default for Paths {
             panel_hz: 0,
             gpu_level: GpuLevel::Governor,
             gpu_anim_hold_ms: 0,
+            perf: perf_mode::Settings::default(),
+            perf_session: String::new(),
         }
     }
 }
@@ -212,6 +219,7 @@ pub struct Bridge {
     rates: Arc<Rates>,
     bright: Arc<Mutex<Option<Arc<Bright>>>>,
     kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>>,
+    perf: Arc<Mutex<Option<Arc<PerfControl>>>>,
     net_uplink: Mutex<Option<NetUplink>>,
     cell: Mutex<Option<CellLink>>,
     input: Mutex<Option<Reader>>,
@@ -268,6 +276,8 @@ impl Bridge {
         let br = bright.clone();
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
         let kg = kgsl.clone();
+        let perf: Arc<Mutex<Option<Arc<PerfControl>>>> = Arc::new(Mutex::new(None));
+        let perf_power = perf.clone();
         let control_power = control.clone();
         let environment_rate: Arc<Mutex<Option<Arc<Environment>>>> = Arc::new(Mutex::new(None));
         let env_r = environment_rate.clone();
@@ -318,6 +328,9 @@ impl Bridge {
                 if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     k.on_display_power(mode);
                 }
+                if let Some(p) = perf_power.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    p.display_power(mode);
+                }
             }),
         );
         let environment = Arc::new(Environment::new(panel.clone()));
@@ -330,6 +343,7 @@ impl Bridge {
             rates,
             bright,
             kgsl,
+            perf,
             net_uplink: Mutex::new(None),
             cell: Mutex::new(None),
             input: Mutex::new(None),
@@ -425,6 +439,7 @@ impl Bridge {
             k.set_control_reporter(control.clone());
         }
         *self.kgsl.lock().unwrap_or_else(|e| e.into_inner()) = boost.clone();
+        self.start_perf(boost.clone());
         if !self.paths.scanout_socket.is_empty() {
             match ScanoutReceiver::start_drm_with_control(
                 &self.paths.scanout_socket,
@@ -639,6 +654,36 @@ impl Bridge {
         self.start_watch();
     }
 
+    /// The performance mode, when the phone's row or the user has one: it drives the parts started above it.
+    fn start_perf(&self, boost: Option<Arc<KgslBoost>>) {
+        let panel = Arc::downgrade(&self.panel);
+        let hz = self.paths.panel_hz;
+        let saver = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::radio_saver);
+        let naps = perf_mode::NapWatch::default();
+        let sinks = perf_mode::Sinks {
+            tune: Box::new(move |plan| {
+                if let Some(p) = panel.upgrade() {
+                    p.set_frame_pace(plan.pace);
+                }
+                if let Some(k) = &boost {
+                    let fps = if plan.pace.active == 0 { hz } else { plan.pace.active };
+                    let frame_ns = if fps == 0 { 0 } else { 1_000_000_000 / u64::from(fps) };
+                    k.set_tuning(plan.floor, plan.ui_pct, frame_ns);
+                }
+            }),
+            radio: Box::new(move |saving| {
+                if let Some(s) = &saver {
+                    s.saving(saving);
+                }
+            }),
+            nap_blocked: Box::new(move || naps.blocked()),
+        };
+        let session = (!self.paths.perf_session.is_empty()).then(|| std::path::Path::new(&self.paths.perf_session));
+        let control = PerfControl::start(self.paths.perf, session, sinks);
+        perf_mode::set_session(control.clone());
+        *self.perf.lock().unwrap_or_else(|e| e.into_inner()) = control;
+    }
+
     fn start_watch(&self) {
         let watch = match Watch::new(&self.paths.scratch) {
             Ok(w) => w,
@@ -734,6 +779,11 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        // Before the parts it drives: nothing of it may reach a radio or a GPU that is being given back.
+        perf_mode::set_session(None);
+        if let Some(p) = self.perf.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            p.stop();
+        }
         // Retire the slot before stopping other links. A late PCM packet cannot start a
         // replacement during return, and the current helper can restore the live index.
         if let Some(mut speaker) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {

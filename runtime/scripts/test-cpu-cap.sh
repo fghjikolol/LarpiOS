@@ -325,6 +325,98 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3
 cleanup
 echo 'thermal-cap test: pass (S25 chip steps end without sensors, with s25-soc-cap=0 and outside iKernel)'
 
+# A performance mode (session/power.state, written by xnuhost): a share of the tops under every heat step.
+mode_steps() { # the state file at each step of the fake sleep, "-" takes it away
+    cat > "$FIXTURE/mode-next"
+    head -n 1 "$FIXTURE/mode-next" > "$stage/session/power.state"
+    cat >> "$FIXTURE/bin/sleep" <<'MODE_SLEEP'
+mode=$(sed -n "$((s + 1))p" "$t/mode-next")
+case "$mode" in
+    '') ;;
+    -) rm -f "$t/data/local/tmp/oneios/session/power.state" ;;
+    *) echo "$mode" > "$t/mode.tmp" && mv -f "$t/mode.tmp" "$t/data/local/tmp/oneios/session/power.state" ;;
+esac
+echo "$(cat "$t/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") $(cat "$t/sys/class/kgsl/kgsl-3d0/max_gpuclk" 2>/dev/null) $(cat "$t/data/local/tmp/oneios/control/cpu-cap.level")" >> "$t/mode-seen"
+MODE_SLEEP
+}
+seen() { grep -qxF "$1" "$FIXTURE/mode-seen" || fail "never saw '$1' in: $(tr '\n' ';' < "$FIXTURE/mode-seen")"; }
+
+s25_chip_fixture 25 45000
+lines 20 '350 300' > "$FIXTURE/thermal-next"
+printf '65 100 0 balanced/on\n\n50 100 0 balanced/off\n\n55 70 0 cool/on\n\n100 100 0 fast/on\n\n65 100 0 balanced/on\n\n-\n' | mode_steps
+run_cap
+seen '1950000 1200000000 1'
+seen '1500000 1200000000 1'
+seen '1650000 832000000 1'
+seen '3000000 1200000000 0'
+contains 'stricter cap from mode balanced/on'
+contains 'S25 GPU: 70% of top'
+equals_file "$stage/control/cpu-cap.level" 0
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+[ ! -e "$stage/session/return.request" ] || fail 'a performance mode requested return'
+cleanup
+echo 'thermal-cap test: pass (a performance mode caps CPU and GPU, follows the screen and ends with its file)'
+
+# Heat: a share of what the mode leaves. The GPU takes the strictest.
+s25_chip_fixture 25 71000
+lines 8 '350 300' > "$FIXTURE/thermal-next"
+lines 8 71000 > "$FIXTURE/soc-next"
+echo '65 100 0 balanced/on' | mode_steps
+run_cap
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1560000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 900000000
+contains 'stricter cap from soc, of mode balanced/on'
+cleanup
+for want in '100 100 0 fast/on:1800000' '55 70 0 cool/on:990000'; do
+    s25_chip_fixture 25 45000
+    printf '550\n' > "$FIXTURE/sys/class/power_supply/battery/temp"
+    lines 12 '350 400' > "$FIXTURE/thermal-next"
+    echo "${want%:*}" | mode_steps
+    run_cap
+    contains 'battery level 3: a return to One UI is asked'
+    equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" "${want##*:}"
+    equals_file "$stage/control/cpu-cap.level" 3
+    grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null || fail "55 C asked for no return in ${want%:*}"
+    cleanup
+done
+echo 'thermal-cap test: pass (no mode lifts a heat step, and 55 C returns with its cap held in every mode)'
+
+# The session can write the file: nothing but its two shares counts, and never less than a quarter.
+for bad in '5 100 0 cool/on' '999 100 0 cool/on' '101 100 0 cool/on' '65 100 2 cool/on' '65 100 cool/on' '-65 100 0 cool/on' \
+    '65 0 0 cool/on' '65 100 0 cool on' '$(id) 100 0 cool/on' '65'; do
+    s25_chip_fixture 25 45000
+    lines 3 '350 300' > "$FIXTURE/thermal-next"
+    echo "$bad" | mode_steps
+    run_cap || fail "'$bad' ended the watcher"
+    equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+    equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+    cleanup
+done
+s25_chip_fixture 25 45000
+lines 3 '350 300' > "$FIXTURE/thermal-next"
+echo '20 100 0 `id`' | mode_steps
+run_cap
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 750000
+contains 'stricter cap from mode unnamed'
+cleanup
+echo 'thermal-cap test: pass (a damaged mode file caps nothing, a low one no further than 25 %)'
+
+# Any phone may have a mode: there too a camera's leftover ceiling goes, and only the mode moves the GPU.
+new_fixture 350 300
+s25_gpu
+mkdir -p "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
+echo 1843200 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit -1 -1\n' >> "$stage/control/base/clocks"
+lines 8 '470 300' > "$FIXTURE/thermal-next"
+echo '65 70 0 cool/on' | mode_steps
+run_cap
+seen '1950000 832000000 1'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" -1
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1260000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 832000000
+cleanup
+echo 'thermal-cap test: pass (another phone takes a mode with its own case steps)'
+
 # The real switch can only pick DRM when a matching runtime opts in and a card
 # exists. A user config or a hosted session must never be switched out from
 # under Android's display service.
