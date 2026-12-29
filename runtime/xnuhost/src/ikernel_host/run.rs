@@ -880,6 +880,7 @@ pub fn main(config: &Config) -> i32 {
             && config.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra"))
         .then(|| s.root.clone()),
         native_cellular_apn: config.native_cellular_apn.clone(),
+        cell_slot: config.cell_slot,
         codec_socket: s.codec_socket(),
         carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
         carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },

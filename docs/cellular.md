@@ -408,6 +408,7 @@ What changed (host-tested only, not booted):
 - The APN is empty by default: the network's default APN, which on LTE and NR is the attach bearer's [I: whether
   Samsung's `rild` accepts an empty APN on this carrier is unknown]. `ONEIOS_CELL_APN=<apn>` names another;
   `ONEIOS_CELL_DATA=0` keeps the client read-only; `cell-iradio=0` turns the whole client off.
+- With two active SIMs the client uses the first ready one; `cell-slot=1` or `2` names the slot.
 - The `cell: iradio` line says `radio on (registered; no radioStateChanged yet)` or `radio unreported` until `rild`
   reports the radio state.
 
@@ -795,7 +796,8 @@ before a session starts. These profile and parser checks were tested on the host
 - A guest proxy retries the UIM read at most six times while a present SIM
   starts. It can refresh missing identities at BSP activation. Only a ready
   provisioning application maps a physical slot to a GW subscription.
-- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. On S26 Ultra,
+- `cell-slot=1` or `2` in `xnuhost.conf` (Switches → Cellular → Data SIM) supplies the physical
+  slot; `ONEIOS_CELL_SLOT` overrides it. On S26 Ultra,
   the guest's cellular data preference updates the selected slot while iOS is
   running. Without a selection, automatic startup requires one verified,
   unambiguous card; two SIMs are never guessed. The proxy accepts the attach
@@ -913,8 +915,10 @@ observed on this model. Do not use it for emergency or otherwise critical calls.
 2. Set `native-cellular=1`. The next start from OneOS prepares the guest again by itself
    (`oneios_switch.sh`, `prepare-v54`), which restores CommCenter and the call services and records
    the modem firmware version. From a computer, stop iOS and run `oneios-tool phone ikernel sync-v54`.
-3. With two active SIMs, set `ONEIOS_CELL_SLOT` or choose the data line in iOS. The worker
-   does not guess.
+3. With two active SIMs, set `cell-slot=1` or `cell-slot=2` to the slot that has mobile data in
+   One UI. The worker does not guess, and the choice made in iOS is only read on the S26 Ultra.
+   Without the setting iOS shows the network but has no internet (reported 2026-12-26 on an
+   SM-S931B with two SIMs; the slot rule is the cause read from the code, not yet from a log).
 4. Start iOS and check in this order: `native Preboot manifest ready`, `CommCenter using
    Android-managed firmware (live QMI)`, `opens qmux1`, `pdn: PDN up on rmnet_data7`. The
    first one missing names the step that failed.

@@ -27,8 +27,10 @@ use super::net_uplink::{run_ip, CellNotifier};
 /// A `setupDataCall` answer normally comes in well under a second; the network may take a few on a fresh PDN.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn select_slot(override_slot: Option<&str>, sim_states: &str) -> RadioSlot {
-    if let Some(slot) = override_slot.and_then(|s| s.parse::<u8>().ok()).and_then(RadioSlot::from_number) {
+/// `ONEIOS_CELL_SLOT`, else `cell-slot=` (0: automatic), else the first SIM that is ready.
+fn select_slot(override_slot: Option<&str>, setting: u8, sim_states: &str) -> RadioSlot {
+    let explicit = override_slot.and_then(|s| s.parse::<u8>().ok()).and_then(RadioSlot::from_number);
+    if let Some(slot) = explicit.or_else(|| RadioSlot::from_number(setting)) {
         return slot;
     }
     let props = format!("[gsm.sim.state]: [{}]\n", sim_states.trim());
@@ -45,13 +47,15 @@ pub struct DataOptions {
     pub enabled: bool,
     /// Told when the bearer's interface has its address.
     pub notifier: Option<CellNotifier>,
+    /// `cell-slot=`: 1 or 2, or 0 for the first SIM that is ready.
+    pub slot: u8,
 }
 
 impl DataOptions {
     /// The data bearer is this link's only when the native modem bridge does not run; `ONEIOS_CELL_DATA=0` is the
     /// rollback (the IRadio client then only reads, as before).
     pub fn new(native_baseband: bool, env: Option<&str>, notifier: Option<CellNotifier>) -> Self {
-        Self { enabled: !native_baseband && env != Some("0"), notifier }
+        Self { enabled: !native_baseband && env != Some("0"), notifier, slot: 0 }
     }
 }
 
@@ -93,7 +97,7 @@ impl CellLink {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .unwrap_or_default();
         let override_slot = std::env::var("ONEIOS_CELL_SLOT").ok();
-        let slot = select_slot(override_slot.as_deref(), &sim_states);
+        let slot = select_slot(override_slot.as_deref(), options.slot, &sim_states);
         let client = match RadioClient::open(None, slot) {
             Ok(client) => Arc::new(client),
             Err(err) => {
@@ -235,11 +239,16 @@ mod tests {
 
     #[test]
     fn slot_selection_uses_explicit_override_then_ready_subscription() {
-        assert_eq!(select_slot(None, "ABSENT,READY\n"), RadioSlot::Slot2);
-        assert_eq!(select_slot(None, "PIN_REQUIRED,READY"), RadioSlot::Slot2);
-        assert_eq!(select_slot(Some("1"), "ABSENT,READY"), RadioSlot::Slot1);
-        assert_eq!(select_slot(Some("3"), "ABSENT,PIN_REQUIRED"), RadioSlot::Slot2);
-        assert_eq!(select_slot(None, "ABSENT,ABSENT"), RadioSlot::Slot1);
+        assert_eq!(select_slot(None, 0, "ABSENT,READY\n"), RadioSlot::Slot2);
+        assert_eq!(select_slot(None, 0, "PIN_REQUIRED,READY"), RadioSlot::Slot2);
+        assert_eq!(select_slot(Some("1"), 0, "ABSENT,READY"), RadioSlot::Slot1);
+        assert_eq!(select_slot(Some("3"), 0, "ABSENT,PIN_REQUIRED"), RadioSlot::Slot2);
+        assert_eq!(select_slot(None, 0, "ABSENT,ABSENT"), RadioSlot::Slot1);
+        // Two ready SIMs: the first one, unless cell-slot= names the other. The environment wins over the setting.
+        assert_eq!(select_slot(None, 0, "LOADED,LOADED"), RadioSlot::Slot1);
+        assert_eq!(select_slot(None, 2, "LOADED,LOADED"), RadioSlot::Slot2);
+        assert_eq!(select_slot(Some("1"), 2, "LOADED,LOADED"), RadioSlot::Slot1);
+        assert_eq!(select_slot(Some("3"), 2, "LOADED,LOADED"), RadioSlot::Slot2);
     }
 
     #[test]
