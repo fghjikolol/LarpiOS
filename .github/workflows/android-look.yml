@@ -17,6 +17,7 @@ env:
   IMAGE: system-images;android-34;google_apis;x86_64
   APP: com.akshaynexus.oneios
   UI: com.fahadali.oneos.ui
+  ANDROID_AVD_HOME: /home/runner/avd
 jobs:
   look:
     runs-on: ubuntu-24.04
@@ -36,11 +37,12 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           tools=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | tail -n 1)
+          mkdir -p "$ANDROID_AVD_HOME"
           set +o pipefail
           yes 2> /dev/null | timeout 400 "$tools/sdkmanager" --install "platform-tools" "emulator" "$IMAGE" | tail -n 3
           set -o pipefail
           echo no | timeout 60 "$tools/avdmanager" create avd -n look -k "$IMAGE" -d pixel_6 | tail -n 3
-          ls ~/.android/avd ~/.config/.android/avd 2> /dev/null || true
+          ls "$ANDROID_AVD_HOME"
           "$ANDROID_HOME/emulator/emulator" -accel-check || true
           nohup "$ANDROID_HOME/emulator/emulator" -avd look -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/emulator.log" 2>&1 &
@@ -55,6 +57,7 @@ jobs:
           "$adb" shell wm density 210
           "$adb" install -r -g apk/*.apk
       - name: Look
+        timeout-minutes: 12
         run: |
           adb=$ANDROID_HOME/platform-tools/adb
           at="$RUNNER_TEMP/ui.xml"
@@ -105,9 +108,11 @@ jobs:
           done
       - name: What went wrong
         if: failure()
+        timeout-minutes: 2
         run: |
           adb=$ANDROID_HOME/platform-tools/adb
           tail -n 20 "$RUNNER_TEMP/emulator.log" || true
+          timeout 10 "$adb" get-state || exit 0
           "$adb" logcat -d -b crash | head -80 || true
           "$adb" logcat -d | grep -E 'AndroidRuntime|oneios|oneos' | tail -n 40 || true
           "$adb" exec-out screencap -p > "$RUNNER_TEMP/9-end.png" && { echo "PICTURE 9-end"; base64 -w 180 "$RUNNER_TEMP/9-end.png"; echo "END 9-end"; }
