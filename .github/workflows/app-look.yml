@@ -48,24 +48,36 @@ jobs:
           cp look/telemetry.json "$run/telemetry.json"
           xcrun simctl install "$SIM" "$RUNNER_TEMP/OneiOS.app"
           shot() { xcrun simctl io "$SIM" screenshot --type=png "$RUNNER_TEMP/$1.png" > /dev/null 2>&1; }
+          # The host: it takes a request at once, answers it, and shows the change.
+          (
+            mode=balanced nap=0
+            for _ in $(seq 1 900); do
+              if [ -e "$run/perf_mode.request" ]; then
+                request=$(cat "$run/perf_mode.request"); rm "$run/perf_mode.request"
+                echo "REQUEST $request"
+                id=$(sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p' <<< "$request") saved=true
+                case "$request" in
+                  *'"mode":"cool"'*) mode=cool ;;
+                  *'"nap_minutes":10'*) nap=10 saved=false ;;
+                esac
+                echo "{\"version\":1,\"ok\":true,\"saved\":$saved,\"message\":\"changed\",\"request_id\":\"$id\"}" > "$run/reply.tmp"
+                mv "$run/reply.tmp" "$run/perf_mode.response.json"
+                sed "s/\"mode\":\"balanced\",\"effective\":\"balanced\"/\"mode\":\"$mode\",\"effective\":\"$mode\"/; s/\"nap_minutes\":0/\"nap_minutes\":$nap/" \
+                  look/telemetry.json > "$run/t.tmp"
+                mv "$run/t.tmp" "$run/telemetry.json"
+              fi
+              sleep 0.2
+            done
+          ) &
           xcrun simctl launch "$SIM" org.oneios.ControlCenter
           start=$SECONDS
           till() { [ $((SECONDS - start)) -ge "$1" ] || sleep $(($1 - SECONDS + start)); }
           till 14; shot 1-start
           till 30; shot 2-performance
-          till 38
-          # The host: it takes the request, answers it, and shows the new mode.
-          request=$(cat "$run/perf_mode.request"); rm "$run/perf_mode.request"
-          echo "REQUEST $request"
-          id=$(sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p' <<< "$request")
-          echo "{\"version\":1,\"ok\":true,\"saved\":true,\"message\":\"perf-mode is now cool\",\"request_id\":\"$id\"}" > "$run/reply.tmp"
-          mv "$run/reply.tmp" "$run/perf_mode.response.json"
-          sed 's/"mode":"balanced","effective":"balanced"/"mode":"cool","effective":"cool"/' look/telemetry.json > "$run/t.tmp"
-          mv "$run/t.tmp" "$run/telemetry.json"
           till 50; shot 3-cool
           till 66; shot 4-naps
-          till 75; echo "REQUEST $(cat "$run/perf_mode.request")"
-          till 84; shot 5-no-answer
+          till 90; shot 5-naps-on
+          tail -n 1 "$run/look.log"
           cat "$run/look.log"
           for f in "$RUNNER_TEMP"/[1-5]-*.png; do
             n=$(basename "$f" .png)

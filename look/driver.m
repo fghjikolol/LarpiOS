@@ -92,6 +92,6 @@ __attribute__((constructor)) static void start(void)
         at(56, ^{ tap(8); });
         at(59, ^{ sheet(@"naps"); });
         at(72, ^{ choose(2); });
-        at(80, ^{ rows(@"no answer:"); say(@"done"); });
+        at(80, ^{ rows(@"second:"); say(@"done"); });
     }];
 }
