@@ -38,6 +38,7 @@ mod device_id;
 mod diskimage;
 mod exec_target;
 mod features;
+mod frame_pace;
 mod fsevents;
 mod gen;
 mod global;

@@ -54,6 +54,8 @@
 //!     itself (the display link, kernel/display_link.h), which the app that shows those has
 //!     no use for. With u32 0, every picture again;
 //!   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
+//!   a frame pace: u32 'IDFP', u32 the most frames a second in use, u32 on a screen without input, u32 for how many
+//!     milliseconds without one, u32 0. 0 frames: the panel's own rate (frame_pace.rs).
 //! All little-endian. The process whose framebuffer or digitizer client comes first
 //! (backboardd) serves the socket.
 //!
@@ -188,6 +190,7 @@ const kTimeMagic: u32 = 0x4d544449; // 'IDTM'
 const kNoPicturesMagic: u32 = 0x504e4449; // 'IDNP'
 const kColorMatrixMagic: u32 = 0x58434449; // 'IDCX': then 9 floats, row-major, linear light
 const kColorOptInMagic: u32 = 0x4f434449; // 'IDCO'
+const kFramePaceMagic: u32 = 0x50464449; // 'IDFP'
 const kSensorRateMagic: u32 = 0x52534449; // 'IDSR'
 const kSensorMagic: u32 = 0x4e534449; // 'IDSN'
 const kDeviceMotionMagic: u32 = 0x4d444449; // 'IDDM'
@@ -436,6 +439,12 @@ unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
                 (*client).wants_color = w[0] != 0;
                 libc::pthread_cond_broadcast(g_cond.get());
                 libc::pthread_mutex_unlock(g_lock.get());
+                continue;
+            } else if magic == kFramePaceMagic {
+                // A phone's panel only: a desktop's has its own rate.
+                if !desktop {
+                    crate::frame_pace::set(w[0], w[1], w[2]);
+                }
                 continue;
             } else if pkt[0] == b'I' && pkt[1..4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
                 // A newer panel may send additional 20-byte records.
