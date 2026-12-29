@@ -925,4 +925,11 @@ observed on this model. Do not use it for emergency or otherwise critical calls.
 5. Load a page with Wi-Fi off. Return to One UI and confirm that its mobile data and an
    ordinary call still work.
 
+Text messages need no setting of their own. `native-cellular=1` also restores the Messages jobs and seeds the SMS
+migration marker (`prepare_v54/guest.rs`), and CommCenter's message service (QMI WMS) passes the same proxy; none of that
+looks at the phone model (read 2026-12-29). Only the Galaxy S26 Ultra is confirmed, on iOS 27.3. On this model, once step 4
+shows `opens qmux1`: send one text and receive one with the screen on, then one while iOS is locked. With
+`screen-off-nap` on, a text that arrives in a pause waits for its end, or for the network's next try. Phone calls are not
+part of this.
+
 To revert, set `native-cellular=0` and start a new session.
