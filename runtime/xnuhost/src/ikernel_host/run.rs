@@ -1311,6 +1311,9 @@ fn run_children(
     phone_ui_env(&mut ik_env, profile, s);
     let boot_guard = springboard_startup_guard(profile, guest_os, &config.boot_args);
     set_env_var(&mut ik_env, "ONEIOS_S25_FE_BOOT_GUARD", if boot_guard { "1" } else { "0" });
+    // iOS's Low Power Mode is the Cool of a session with a performance mode (perf_mode.rs; userland/boot-guard).
+    let low_power_watch = config.perf_mode != super::perf_mode::PerfMode::Off && guest_os == GuestOs::Ios;
+    set_env_var(&mut ik_env, "ONEIOS_LOW_POWER_WATCH", if low_power_watch { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     // AppleAuthStore compat switches reach the ikernel child (proc.rs shim injection, iokit/fairplay.rs) as env:

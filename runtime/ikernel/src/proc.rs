@@ -865,6 +865,9 @@ static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
 // oneios-appleid-compat and oneios-store-download (both default on, off with =0), read once at init from xnuhost env.
 static APPLEID_COMPAT: AtomicBool = AtomicBool::new(true);
 static STORE_DOWNLOAD: AtomicBool = AtomicBool::new(true);
+// A session with a performance mode wants to hear of iOS's Low Power Mode (ONEIOS_LOW_POWER_WATCH=1 from xnuhost), and the
+// guest has the helper for it. Read once at pid 1's init: launchd starts every SpringBoard.
+static LOW_POWER_WATCH: AtomicBool = AtomicBool::new(false);
 // Whether each native-sapd shim is actually staged. Resolved ONCE at init (the native-sapd mounts are in place
 // before pid 1 forks, so existence is stable for the session): every spawn then reads a cheap atomic, never a stat
 // (research finding 6 fix: PR #547's service_dylibs stat'd up to 5 dylibs on every spawn).
@@ -1113,7 +1116,39 @@ fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> 
     path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
 }
 
-fn image_dylibs(program: &CStr, env: &[CString], added: &[*const c_char], out: &mut [&'static [u8]; 2]) -> usize {
+/// The helpers of `program`, and one more entry for its environment: SpringBoard's (userland/boot-guard) tells xnuhost
+/// about Low Power Mode in a session with a performance mode. It comes last, so no other helper loses its place to it.
+fn image_dylibs(
+    program: &CStr,
+    env: &[CString],
+    added: &[*const c_char],
+    out: &mut [&'static [u8]; 2],
+) -> (usize, Option<&'static CStr>) {
+    let n = profile_dylibs(program, env, added, out);
+    add_low_power_watch(program.to_bytes(), LOW_POWER_WATCH.load(Ordering::Relaxed), n, out)
+}
+
+fn add_low_power_watch(
+    path: &[u8],
+    wanted: bool,
+    n: usize,
+    out: &mut [&'static [u8]; 2],
+) -> (usize, Option<&'static CStr>) {
+    if !wanted || path != crate::home_cores::kSpringBoard {
+        return (n, None);
+    }
+    // The S25 FE's startup guard is the same library: it then does both.
+    if out[..n].contains(&kBootGuardPath.to_bytes()) {
+        return (n, Some(c"ONEIOS_LOW_POWER_WATCH=guard"));
+    }
+    if n == out.len() {
+        return (n, None);
+    }
+    out[n] = kBootGuardPath.to_bytes();
+    (n + 1, Some(c"ONEIOS_LOW_POWER_WATCH=only"))
+}
+
+fn profile_dylibs(program: &CStr, env: &[CString], added: &[*const c_char], out: &mut [&'static [u8]; 2]) -> usize {
     let n = service_dylibs(program, out);
     // The existing profile-specific SpringBoard helpers take precedence.
     if n != 0 || program.to_bytes() != crate::home_cores::kSpringBoard {
@@ -1378,6 +1413,12 @@ pub fn init_first(pid: i32) {
     let guard = pid == 1
         && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
         && guest_regular_file_exists(kBootGuardPath);
+    LOW_POWER_WATCH.store(
+        pid == 1
+            && std::env::var("ONEIOS_LOW_POWER_WATCH").as_deref() == Ok("1")
+            && guest_regular_file_exists(kBootGuardPath),
+        Ordering::Relaxed,
+    );
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
@@ -2952,14 +2993,20 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(&values, &[]), &target) };
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
-    let nadded = guest_env(effective_gpath, &mut added);
+    let mut nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
+    let (ndylibs, helper_env) = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
+    if let Some(entry) = helper_env.filter(|_| nadded < added.len()) {
+        added[nadded] = entry.as_ptr();
+        nadded += 1;
+    }
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.first() == Some(&kUltraIslandDylibPath.to_bytes())
+        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
+    {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3494,14 +3541,20 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(&values, &[]), &target) };
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
-    let nadded = guest_env(effective_gpath, &mut added);
+    let mut nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
+    let (ndylibs, helper_env) = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
+    if let Some(entry) = helper_env.filter(|_| nadded < added.len()) {
+        added[nadded] = entry.as_ptr();
+        nadded += 1;
+    }
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.first() == Some(&kUltraIslandDylibPath.to_bytes())
+        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
+    {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -5772,6 +5825,31 @@ pub(crate) mod tests {
         assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/PlugIns/CameraWidget.appex/CameraWidget", true), None);
         assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
     }
+    #[test]
+    fn springboards_low_power_watch_comes_after_every_other_helper() {
+        let guard = kBootGuardPath.to_bytes();
+        let board = crate::home_cores::kSpringBoard;
+        let only = Some(c"ONEIOS_LOW_POWER_WATCH=only");
+        let mut out: [&'static [u8]; 2] = [b"", b""];
+        // No performance mode, or another program: exactly the helpers of before.
+        assert_eq!(add_low_power_watch(board, false, 0, &mut out), (0, None));
+        for path in [b"/usr/libexec/backboardd".as_slice(), b"/tmp/SpringBoard"] {
+            assert_eq!(add_low_power_watch(path, true, 0, &mut out), (0, None));
+        }
+        assert_eq!(out, [b"".as_slice(), b""]);
+        assert_eq!((add_low_power_watch(board, true, 0, &mut out), out[0]), ((1, only), guard));
+        // Beside the island or the status bar.
+        let mut out = [kUltraIslandDylibPath.to_bytes(), b""];
+        assert_eq!(add_low_power_watch(board, true, 1, &mut out), (2, only));
+        assert_eq!(out, [kUltraIslandDylibPath.to_bytes(), guard]);
+        // The S25 FE's first SpringBoard: one library, both jobs. No room: the others stay.
+        let mut out = [kUltraIslandDylibPath.to_bytes(), guard];
+        assert_eq!(add_low_power_watch(board, true, 2, &mut out), (2, Some(c"ONEIOS_LOW_POWER_WATCH=guard")));
+        let mut full = [kUltraIslandDylibPath.to_bytes(), STATUS_BAR_PATH.to_bytes()];
+        assert_eq!(add_low_power_watch(board, true, 2, &mut full), (2, None));
+        assert_eq!(full, [kUltraIslandDylibPath.to_bytes(), STATUS_BAR_PATH.to_bytes()]);
+    }
+
     #[test]
     fn post_logo_recovery_is_only_for_the_initial_24c69_springboard() {
         let program = crate::home_cores::kSpringBoard;

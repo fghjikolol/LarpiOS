@@ -1086,6 +1086,14 @@ The profile selection has host coverage. The visual result needs a phone boot.
 
 Build the signed SpringBoard guard with `oneios-tool build ikernel guest --guest-parts boot-guard`.
 An updated runtime stages `/usr/local/lib/liboneios-boot-guard.dylib` during native preparation.
+
+The same library tells xnuhost about iOS's Low Power Mode (`oneios_low_power.m`, 2026-12-29). In a session with a
+performance mode ([s25.md](s25.md), `perf-mode`) xnuhost sets `ONEIOS_LOW_POWER_WATCH=1` for ikernel, which loads the
+library into every SpringBoard as its last helper, with `ONEIOS_LOW_POWER_WATCH=only` in the environment (`guard` where
+the startup guard is armed too). From 20 s after its start it writes `low_power.request` (`{"action":"low_power",
+"enable":true}`) into `/private/var/oneios/run` at the start and at each `NSProcessInfoPowerStateDidChangeNotification`.
+Other sessions do not load it for this. Host-tested only; whether iOS lets Low Power Mode be turned on in a session is not
+known yet. Proof lines: `ikernel: control: iOS's Low Power Mode is on`, then `ikernel: perf mode: cool (Low Power Mode)`.
 Only the first SpringBoard on the Galaxy S25 FE profile with iOS 27.3 loads it. The
 [startup check](native-runtime.md#s25-fe-springboard-startup) uses Darwin notifications and a main-queue
 callback. It never triggers solely because the display is static.
