@@ -1,0 +1,132 @@
+# This fork's test build for the base Galaxy S25. It rebuilds the two programs that the branch changes (xnuhost and the
+# phone's oneios-tool) and puts them into the official runtime package. Every other file stays byte for byte. It
+# publishes nothing: the package is an artifact of the run. docs/releases.md, "The S25 test build of this fork".
+name: s25 test build
+on:
+  push:
+    branches: ['s25-*']
+permissions:
+  contents: read
+concurrency:
+  group: s25-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 0.1.125
+      BASE_SHA256: 757c5f31f5c23507660f3c8002c728942b7efe6d0d7ca2d7ca5c6381c68bbc1f
+      # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.125.
+      VERSION: 0.1.125.1-s25.1
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up the NDK and the Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Use the compiler of the official package
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none --no-self-update
+          rustc +1.100.1 -vV | grep -x 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf'
+          echo RUSTUP_TOOLCHAIN=1.100.1 >> "$GITHUB_ENV"
+      - name: Build oneios-tool for this machine
+        run: |
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          echo "ONEIOS_TOOL=$PWD/tools/oneios-tool/target/release/oneios-tool" >> "$GITHUB_ENV"
+      - name: Pinned references
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Test the cellular change
+        run: |
+          sh runtime/tests/pdn.sh
+          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost -p oneios-switches -p onecell --lib -- \
+            cell baseband pdn slot base_s25 switch catalog
+      - name: Build xnuhost
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          "$ONEIOS_TOOL" build --progress off runtime "$RUNNER_TEMP/new"
+      - name: Build oneios-tool for the phone
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          "$ONEIOS_TOOL" build --progress off package phone-tool "$BASE" "$RUNNER_TEMP/new"
+      - name: Unpack the official package
+        run: |
+          name=oneios-runtime-$BASE-arm64.tar.zst
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name" \
+            "https://github.com/akshaynexus/OneiOS/releases/download/v$BASE/$name"
+          echo "$BASE_SHA256  $RUNNER_TEMP/$name" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/stage"
+          zstd -dc "$RUNNER_TEMP/$name" | tar -x -C "$RUNNER_TEMP/stage"
+          cp -a "$RUNNER_TEMP/stage" "$RUNNER_TEMP/official"
+          # The tool writes the official manifest again, byte for byte. So the new one differs only where a file does.
+          min=$(tr -d '[:space:]' < runtime/package/min-oneos-fork)
+          commit=$("$ONEIOS_TOOL" json get "$RUNNER_TEMP/official/runtime.json" git.commit)
+          "$ONEIOS_TOOL" package manifest "$RUNNER_TEMP/stage" "$BASE" "$commit" 0 "$min" 0
+          cmp "$RUNNER_TEMP/stage/runtime.json" "$RUNNER_TEMP/official/runtime.json"
+      - name: Put the rebuilt programs in
+        run: |
+          stage="$RUNNER_TEMP/stage" old="$RUNNER_TEMP/official" new="$RUNNER_TEMP/new"
+          say() { echo "::notice::$*"; }
+          fail() { echo "::error::$*"; exit 1; }
+          sh runtime/package/elf-check.sh "$new/bin/xnuhost" "$new/bin/oneios-tool"
+          words() {
+            strings -a -n 10 "$1" | grep -oE '[A-Za-z_][A-Za-z0-9_./-]{9,60}' |
+              grep -vE 'rust|cargo|/src/|\.rs|_ZN|Cs[a-z0-9]|Nt' | LC_ALL=C sort -u
+          }
+          for f in bin/xnuhost bin/oneios-tool; do
+            was=$(stat -c %s "$old/$f")
+            now=$(stat -c %s "$new/$f")
+            say "$f: $was -> $now bytes, $(grep -aoE 'rustc/[0-9a-f]{40}' "$new/$f" | sort -u | tr '\n' ' ')"
+            # A build without one of its parts would be smaller, and would no longer name what that part names.
+            [ $((now * 100)) -gt $((was * 97)) ] || fail "$f is much smaller than the official one"
+            [ $((now * 100)) -lt $((was * 103)) ] || fail "$f is much larger than the official one"
+            words "$old/$f" > "$RUNNER_TEMP/words-was"
+            words "$new/$f" > "$RUNNER_TEMP/words-now"
+            LC_ALL=C comm -23 "$RUNNER_TEMP/words-was" "$RUNNER_TEMP/words-now" > "$RUNNER_TEMP/words-gone"
+            say "$f: $(wc -l < "$RUNNER_TEMP/words-was") words, $(wc -l < "$RUNNER_TEMP/words-gone") gone:" \
+              "$(tr '\n' ' ' < "$RUNNER_TEMP/words-gone" | cut -c1-1500)"
+            install -m 755 "$new/$f" "$stage/$f"
+          done
+          for word in cell-slot 'S25 (SM-S931)'; do
+            grep -aqF "$word" "$stage/bin/xnuhost" || fail "xnuhost does not name $word"
+          done
+          "$ONEIOS_TOOL" switches --json > "$stage/lib/switches.json"
+          split() { sed 's/{"name":/\n&/g' "$1"; }
+          split "$old/lib/switches.json" > "$RUNNER_TEMP/switches-was"
+          split "$stage/lib/switches.json" > "$RUNNER_TEMP/switches-now"
+          diff "$RUNNER_TEMP/switches-was" "$RUNNER_TEMP/switches-now" > "$RUNNER_TEMP/switches-diff" || true
+          say "settings: $(grep '^[<>]' "$RUNNER_TEMP/switches-diff" | cut -c1-500)"
+          [ "$(grep -c '^[<>]' "$RUNNER_TEMP/switches-diff")" = 1 ] || fail "more than one setting changed"
+          grep -q '^> {"name":"cell-slot",' "$RUNNER_TEMP/switches-diff" || fail "the changed setting is not cell-slot"
+          min=$(tr -d '[:space:]' < runtime/package/min-oneos-fork)
+          "$ONEIOS_TOOL" package manifest "$stage" "$VERSION" "$GITHUB_SHA" 0 "$min" 0
+          diff -rq "$old" "$stage" | LC_ALL=C sort > "$RUNNER_TEMP/changed" || true
+          for f in bin/oneios-tool bin/xnuhost lib/switches.json runtime.json; do
+            echo "Files $old/$f and $stage/$f differ"
+          done | LC_ALL=C sort > "$RUNNER_TEMP/expected"
+          cmp "$RUNNER_TEMP/changed" "$RUNNER_TEMP/expected" || fail "other files changed: $(cat "$RUNNER_TEMP/changed")"
+          say "changed: bin/oneios-tool bin/xnuhost lib/switches.json runtime.json, and nothing else"
+      - name: Pack
+        run: |
+          stage="$RUNNER_TEMP/stage" out="$RUNNER_TEMP/package" name=oneios-runtime-$VERSION-arm64.tar.zst
+          mkdir -p "$out"
+          { echo runtime.json; (cd "$stage" && find . -type f ! -path ./runtime.json | sed 's|^\./||' | LC_ALL=C sort); } > "$RUNNER_TEMP/members"
+          "$ONEIOS_TOOL" package archive "$stage" "$RUNNER_TEMP/members" "$(git show -s --format=%ct HEAD)" "$RUNNER_TEMP/package.tar"
+          zstd -q -19 -T0 -f -o "$out/$name" "$RUNNER_TEMP/package.tar"
+          (cd "$out" && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
+          mkdir -p "$RUNNER_TEMP/again" && zstd -dc "$out/$name" | tar -x -C "$RUNNER_TEMP/again"
+          diff -r "$stage" "$RUNNER_TEMP/again"
+          echo "::notice::$name: $(stat -c %s "$out/$name") bytes, sha256 $(cut -d' ' -f1 "$out/$name.sha256")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oneios-runtime-s25
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
