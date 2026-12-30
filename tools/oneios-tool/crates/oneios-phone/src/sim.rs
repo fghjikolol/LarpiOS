@@ -128,21 +128,21 @@ pub fn parse_sections(out: &str) -> RawSections {
 pub fn data_line_script() -> String {
     format!(
         r#"echo '{SEC_ISUB}'
-dumpsys isub 2>/dev/null
+dumpsys isub 2>/dev/null </dev/null
 echo '{SEC_REGISTRY}'
-dumpsys telephony.registry 2>/dev/null
+dumpsys telephony.registry 2>/dev/null </dev/null
 echo '{SEC_GETPROP}'
 getprop
-N=$(dumpsys isub 2>/dev/null | sed -n 's/^ *defaultDataSubId=\([0-9][0-9]*\) *$/\1/p' | head -n 1)
+N=$(dumpsys isub 2>/dev/null </dev/null | sed -n 's/^ *defaultDataSubId=\([0-9][0-9]*\) *$/\1/p' | head -n 1)
 [ -n "$N" ] || exit 0
 echo '{SEC_MOBILE_DATA}'
-V=$(settings get global "mobile_data$N" 2>/dev/null)
-case "$V" in 0|1) ;; *) V=$(settings get global mobile_data 2>/dev/null) ;; esac
+V=$(settings get global "mobile_data$N" 2>/dev/null </dev/null)
+case "$V" in 0|1) ;; *) V=$(settings get global mobile_data 2>/dev/null </dev/null) ;; esac
 echo "$V"
 echo '{SEC_APN}'
 U="content://telephony/carriers/preferapn/subId/$N"
-R=$(content query --uri "$U" --projection apn:user:password:authtype 2>/dev/null)
-case "$R" in "Row: "*) ;; *) R=$(content query --uri "$U" --projection apn 2>/dev/null) ;; esac
+R=$(content query --uri "$U" --projection apn:user:password:authtype 2>/dev/null </dev/null)
+case "$R" in "Row: "*) ;; *) R=$(content query --uri "$U" --projection apn 2>/dev/null </dev/null) ;; esac
 echo "$R"
 exit 0
 "#
