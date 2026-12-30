@@ -291,6 +291,20 @@ int qmi_wds_get_packet_status(qmi_client *c, int *status, uint16_t *qmi_err)
   *status = qmi_rd_u8(&r);
   return ok(&r);
 }
+// Packet Service Status indication (0x22), sent to the client that started the call: TLV 0x01 is the status and the
+// reconfiguration flag (another address on the same call), 0x10 the call end reason, 0x12 the IP family.
+int qmi_wds_decode_status_ind(const qmi_msg *m, qmi_wds_status_ind *s)
+{
+  memset(s, 0, sizeof *s);
+  if (m->type != QMI_INDICATION || m->msg != 0x22) return -EINVAL;
+  TLV(r, m, 0x01);
+  s->status = qmi_rd_u8(&r);
+  if (r.n) s->reconfiguration = qmi_rd_u8(&r) != 0;
+  if (r.bad) return -EPROTO;
+  if (has(m, 0x10)) { TLV(e, m, 0x10); s->end_reason = qmi_rd_u16(&e); }
+  if (has(m, 0x12)) { TLV(f, m, 0x12); s->ip_family = qmi_rd_u8(&f); }
+  return 0;
+}
 // Get LTE Attach Parameters (0x85): TLV 0x10 is the APN as an exact byte string, without a length prefix.
 static bool valid_attach_apn(const uint8_t *p, size_t n)
 {
@@ -436,6 +450,9 @@ int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int
   return 0;
 }
 
+// The modem also refuses to stop a call that has ended already: invalid handle, out of call, no effect.
+static bool call_over(uint16_t error) { return error == 0x0009 || error == 0x000f || error == 0x001a; }
+
 // WDS StopNetworkInterface (0x21): TLV 0x01 carries the packet-data handle from StartNetwork.
 int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err)
 {
@@ -445,7 +462,11 @@ int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err)
   qmi_tlv_u32(&req, 0x01, handle);
   qmi_msg_end(&req);
   if (req.overflow) return -EMSGSIZE;
-  return qmi_call_ok(c, &req, &rb, &m, 5000, qmi_err);
+  uint16_t error = 0;
+  int rc = qmi_call_ok(c, &req, &rb, &m, 5000, &error);
+  if (rc == -EREMOTEIO && call_over(error)) rc = error = 0;
+  if (qmi_err) *qmi_err = error;
+  return rc;
 }
 
 int qmi_wds_stop_network_late(qmi_client *c, int timeout_ms, uint16_t *qmi_err)
@@ -457,7 +478,7 @@ int qmi_wds_stop_network_late(qmi_client *c, int timeout_ms, uint16_t *qmi_err)
   int rc = qmi_wait_response(c, 0x21, &rb, &m, timeout_ms);
   if (rc) return rc;
   if (!qmi_result(&m, &result, &error)) return -EPROTO;
-  if (!result || error == 0x0009 || error == 0x000f || error == 0x001a) return 0;   // invalid handle, out of call, no effect
+  if (!result || call_over(error)) return 0;
   if (qmi_err) *qmi_err = error;
   return -EREMOTEIO;
 }

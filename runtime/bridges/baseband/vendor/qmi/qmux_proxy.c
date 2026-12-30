@@ -1207,6 +1207,8 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         if (ok && to->wds_mux == DATA_MUX_BASE + 1 &&
             (m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21))
           br_pdn_guest_link(p->cfg.pdn, m.msg == WDS_START_NETWORK_INTERFACE);
+        if (!ok && m.msg == WDS_START_NETWORK_INTERFACE && (!to->wds_mux || to->wds_mux == DATA_MUX_BASE + 1))
+          br_pdn_guest_refused(p->cfg.pdn);
         // Raw frames are available only through the explicit, private trace_path.
         if (!ok || m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21)
           fprintf(stderr, "qmux: WDS msg=0x%04x result=%u error=0x%04x\n", m.msg, res, err);
@@ -1706,11 +1708,11 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   if (!o->up) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint down"); return; }
   if (o->binding) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "voice service did not answer the bind"); return; }
   if (o->nmap == sizeof o->map / sizeof *o->map) { reply_svc(p, service, cid, m.txn, m.msg, 1, 2, NULL, 0, "too many requests in flight"); return; }
-  // The PDN worker never takes a proxy lock. It restores the host link and
-  // stops its call on its own client before we forward the guest request.
+  // The PDN worker never takes a proxy lock. It keeps mux 8 while it can call itself. Otherwise it restores the
+  // host link and stops its call on its own client before we forward the guest request.
   if (p->cfg.pdn && service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE &&
       (!c->wds_mux || c->wds_mux == DATA_MUX_BASE + 1) && !br_pdn_guest_start(p->cfg.pdn)) {
-    reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "data disabled or host bearer busy");
+    reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "data disabled, or the host has the bearer");
     return;
   }
   uint8_t out[QMI_BUF];
@@ -1736,6 +1738,7 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   int rc = o->t->send(o->t, o->srv.node, o->srv.port, out, sn);
   if (rc < 0) {
     if (dead_errno(rc)) { fail_pending(p, o); o->up = false; }
+    if (service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE) br_pdn_guest_refused(p->cfg.pdn);
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "send to the modem failed");
     return;
   }

@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <sys/socket.h>
 #include <assert.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "../qmi/qmux_proxy.c"
 #include "../baseband/pdn_net.h"
@@ -18,6 +19,12 @@ static _Atomic bool in_call;
 static unsigned late_waits;
 static const char *start_apn_override, *refused_apn;
 static unsigned queries, refusals;
+static int packet_status = 2, status_rc;                     // 2: connected
+static unsigned status_asks;
+static const char *address_now = "192.0.2.3";
+static int modem_said[2];                                    // one byte per indication that waits for the worker
+static qmi_ind_fn on_indication;
+static void *on_indication_ctx;
 static qmi_transport transport;
 static qmi_client *const client_token = (qmi_client *)&transport;
 
@@ -74,6 +81,8 @@ static int fake_start(qmi_client *c, int profile, const char *apn, int family, q
     assert(!strcmp(apn, start_apn_override ? start_apn_override : (subscription ? "internet" : "broadband")));
     pthread_mutex_lock(&lock);
     out->handle = ++starts;
+    packet_status = 2;
+    status_rc = 0;
     pthread_cond_broadcast(&event);
     while (pause_start) pthread_cond_wait(&event, &lock);
     pthread_mutex_unlock(&lock);
@@ -81,8 +90,53 @@ static int fake_start(qmi_client *c, int profile, const char *apn, int family, q
 }
 static int fake_settings(qmi_client *c, qmi_wds_settings *s, uint16_t *err) {
     assert(c == client_token && err);
-    *s = (qmi_wds_settings){ .have_ipv4 = true, .ipv4 = "192.0.2.3" };
+    *s = (qmi_wds_settings){ .have_ipv4 = true };
+    pthread_mutex_lock(&lock);
+    snprintf(s->ipv4, sizeof s->ipv4, "%s", address_now);
+    pthread_mutex_unlock(&lock);
     return 0;
+}
+static void fake_on_indication(qmi_client *c, qmi_ind_fn fn, void *ctx) {
+    assert(c == client_token && fn && ctx);
+    on_indication = fn;
+    on_indication_ctx = ctx;
+}
+static int fake_fd(const qmi_client *c) {
+    assert(c == client_token);
+    return modem_said[0];
+}
+static int fake_pump(qmi_client *c, int ms) {
+    assert(c == client_token && !ms);
+    uint8_t state;
+    if (read(modem_said[0], &state, 1) != 1) return 0;
+    qmi_buf b;
+    qmi_msg m;
+    const uint8_t status[] = { state, state == 2 };         // connected: with another address
+    qmi_msg_begin(&b, QMI_INDICATION, 0, 0x22);
+    qmi_tlv(&b, 0x01, status, sizeof status);
+    qmi_msg_end(&b);
+    assert(qmi_parse(b.data, b.size, &m));
+    on_indication(on_indication_ctx, QMI_SVC_WDS, &m);
+    return 1;
+}
+static int fake_status(qmi_client *c, int *status, uint16_t *err) {
+    assert(c == client_token && err);
+    pthread_mutex_lock(&lock);
+    *status = packet_status;
+    int rc = status_rc;
+    ++status_asks;
+    pthread_cond_broadcast(&event);
+    pthread_mutex_unlock(&lock);
+    return rc;
+}
+// The modem's view of the call from now on, and an indication (0x22) when it says something.
+static void modem_says(int status, const char *address, int answer, int indication) {
+    pthread_mutex_lock(&lock);
+    packet_status = status;
+    address_now = address;
+    status_rc = answer;
+    pthread_mutex_unlock(&lock);
+    if (indication) assert(write(modem_said[1], &(uint8_t){ (uint8_t)indication }, 1) == 1);
 }
 static int fake_stop(qmi_client *c, uint32_t handle, uint16_t *err) {
     assert(c == client_token && handle == starts && err);
@@ -123,6 +177,15 @@ void br_pdn_net_restore(struct br_pdn_net *net) {
 #define qmi_wds_get_current_settings fake_settings
 #define qmi_wds_stop_network fake_stop
 #define qmi_wds_stop_network_late fake_stop_late
+#define qmi_client_on_indication fake_on_indication
+#define qmi_client_fd fake_fd
+#define qmi_client_pump fake_pump
+#define qmi_wds_get_packet_status fake_status
+#define PDN_RETRIES 60, 60, 120
+#define PDN_RECONNECT 0
+#define PDN_STABLE 0
+#define PDN_CHECK 1
+#define PDN_ASK 0
 #include "../baseband/pdn.c"
 
 static void discard(void *ctx, const uint8_t *f, size_t n) { (void)ctx; (void)f; (void)n; }
@@ -176,10 +239,16 @@ static void test_interfaces(void) {
     assert(p->epoch == mapped_epoch);
     pthread_mutex_unlock(&p->mu);
     assert(subscription == 1 && starts == 1 && !stops && !restores);
+    // iOS's own StartNetwork does not get the mux: its apps would lose the address and the route.
+    assert(!br_pdn_guest_start(p) && !stops && !restores);
+    // A second card and no choice: the host cannot call, so iOS may.
+    br_pdn_update_slot_map(p, 2, 1, false);
     assert(br_pdn_guest_start(p));
     assert(stops == 1 && restores == 1 && closes == 1);
     assert(!br_pdn_note_attach(p, 1, 1, true, (const uint8_t *)"internet", 8));
     br_pdn_guest_link(p, true);
+    br_pdn_guest_refused(p);                                // a second call of iOS; the first one keeps the link
+    assert(br_pdn_guest_start(p) && restores == 1);
     br_pdn_configure(p, true, false, 1);
     assert(!br_pdn_guest_start(p) && restores == 2);
     br_pdn_destroy(p);
@@ -216,6 +285,84 @@ static void test_call_suspends_data(void) {
     br_pdn_destroy(p);
     in_call = false;
     assert(starts == start_base + 3 && stops == stop_base + 3 && closes == close_base + 3);
+}
+
+// The network ends a call by itself or changes its address, or the modem restarts. Nobody else tells the worker.
+static void test_call_ended(void) {
+    assert(retry_delay(1) == 60 && retry_delay(3) == 120 && retry_delay(1000) == 120);
+    qmi_wds_status_ind ind;
+    assert(qmi_wds_decode_status_ind(&(qmi_msg){ .type = QMI_RESPONSE, .msg = 0x22 }, &ind));
+    assert(qmi_wds_decode_status_ind(&(qmi_msg){ .type = QMI_INDICATION, .msg = 0x22 }, &ind));
+
+    unsigned start = starts, stop = stops, applied = applies, closed = closes, restored = restores;
+    br_pdn *p = connecting();
+    wait_for(&applies, applied + 1);
+    // An indication that the modem does not confirm changes nothing.
+    unsigned asks = status_asks;
+    modem_says(2, "192.0.2.3", 0, 1);
+    wait_for(&status_asks, asks + 1);
+    assert(starts == start + 1 && closes == closed);
+    // The end of the call: a new one, and no StopNetwork for the old one.
+    modem_says(1, "192.0.2.3", 0, 1);
+    wait_for(&applies, applied + 2);
+    assert(starts == start + 2 && stops == stop && closes == closed + 1 && restores == restored + 1);
+    // Its indication never came: the question that is asked now and then finds it.
+    modem_says(1, "192.0.2.3", 0, 0);
+    wait_for(&applies, applied + 3);
+    assert(stops == stop);
+    // Another address on a live call: that one is stopped, and the link set up again.
+    modem_says(2, "192.0.2.4", 0, 2);
+    wait_for(&applies, applied + 4);
+    assert(stops == stop + 1);
+    // The modem restarted, or its service says nothing for four questions: a new client.
+    modem_says(2, "192.0.2.4", -ENODEV, 1);
+    wait_for(&applies, applied + 5);
+    asks = status_asks;
+    modem_says(2, "192.0.2.4", -ETIMEDOUT, 1);
+    wait_for(&applies, applied + 6);
+    assert(status_asks >= asks + 4 && stops == stop + 1);
+    br_pdn_destroy(p);
+    assert(starts == start + 6 && stops == stop + 2 && closes == closed + 6 && restores == restored + 6);
+    address_now = "192.0.2.3";
+}
+
+static unsigned wds_sent;
+static int wds_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t n) {
+    (void)t; (void)node; (void)port;
+    qmi_msg m;
+    assert(qmi_parse(data, n, &m) && m.type == QMI_REQUEST && m.msg == WDS_START_NETWORK_INTERFACE);
+    ++wds_sent;
+    return 0;
+}
+// iOS's StartNetwork through the proxy: refused while the host can call, and given back when the modem refuses it.
+static void test_guest_call(void) {
+    unsigned apply_base = applies;
+    br_pdn *pdn = br_pdn_create("/mock", true, true, 0);
+    assert(pdn);
+    qmi_transport t = { .send = wds_send };
+    client c = { .service = QMI_SVC_WDS, .cid = 1, .t = &t, .up = true, .bindval = -1, .wds_sub = -1 };
+    qmux_proxy p = { .clients = &c, .bind = -1, .name = "test", .cfg.pdn = pdn };
+    qmi_buf start, b;
+    qmi_msg_begin(&start, QMI_REQUEST, 42, WDS_START_NETWORK_INTERFACE);
+    qmi_msg_end(&start);
+    service_handle(&p, c.service, c.cid, start.data, start.size);
+    assert(!wds_sent && p.outn);                            // the cards are not read yet
+    br_pdn_update_slot_map(pdn, 2, 1, false);
+    p.outn = 0;
+    service_handle(&p, c.service, c.cid, start.data, start.size);
+    assert(wds_sent == 1 && !p.outn && c.nmap == 1);
+    qmi_msg_begin(&b, QMI_RESPONSE, c.next_txn, WDS_START_NETWORK_INTERFACE);
+    qmi_tlv_u32(&b, 2, 1 | 0x0e << 16);
+    qmi_msg_end(&b);
+    modem_packet(&p, &c, b.data, b.size);
+    assert(p.outn && !c.nmap);
+    br_pdn_update_slot_map(pdn, 0, 1, true);
+    wait_for(&applies, apply_base + 1);
+    p.outn = 0;
+    service_handle(&p, c.service, c.cid, start.data, start.size);
+    assert(wds_sent == 1 && p.outn && !c.nmap);
+    br_pdn_destroy(pdn);
+    free(p.out);
 }
 
 static void test_attach_invalidation(void) {
@@ -550,8 +697,12 @@ static void test_slot_map_and_attach_fallback(void) {
 
 static void test_preemption(void) {
     pause_start = true;
-    br_pdn *p = connecting();
+    br_pdn *p = br_pdn_create("/mock", true, true, 0);
+    assert(p);
+    br_pdn_update_slot_map(p, 0, 1, true);
     wait_for(&starts, 5);
+    assert(!br_pdn_guest_start(p));                         // at once, while the host's call is still on its way
+    br_pdn_update_slot_map(p, 2, 1, false);                 // no choice any more: iOS gets the mux once it is free
     pthread_t guest;
     assert(!pthread_create(&guest, NULL, guest_request, p));
     pthread_mutex_lock(&p->mu);
@@ -1039,7 +1190,8 @@ static void voice_shared_clients(void) {
 }
 
 int main(void) {
-    alarm(15);
+    alarm(30);
+    assert(!pipe2(modem_said, O_NONBLOCK | O_CLOEXEC));
     voice_stall();
     voice_session();
     voice_multiple_clients();
@@ -1074,6 +1226,8 @@ int main(void) {
     test_radio_recovery();
     test_configured_apn_fallback();
     test_one_ui_line();
+    test_call_ended();
+    test_guest_call();
     test_call_suspends_data();
     puts("PDN session tests passed");
 }

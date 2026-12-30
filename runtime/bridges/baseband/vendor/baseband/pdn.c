@@ -8,14 +8,29 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/eventfd.h>
 #include <time.h>
+#include <unistd.h>
 
-enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, ATTEMPTS = 3, RELEASE_WAIT_S = 3600 };
+enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, RELEASE_WAIT_S = 3600 };
+
+// Seconds. The tests shorten them.
+#ifndef PDN_RETRIES
+// Before each new try, as Android spaces its own. After a start of iOS or a dead zone the network is back within
+// seconds, and a lasting refusal must not keep the modem busy. The last one repeats: nobody else would ask again.
+#define PDN_RETRIES 3, 5, 10, 20, 40, 60, 120, 240, 600
+#define PDN_RECONNECT 2 // after a call that had lasted PDN_STABLE
+#define PDN_STABLE 60
+#define PDN_CHECK 300   // ask about a quiet live call, in case the modem's indication was lost
+#define PDN_ASK 15      // ask again when the modem did not say whether the call is there
+#endif
+
 struct attach {
     int sub;
     bool mapped, sole;
@@ -33,10 +48,12 @@ struct br_pdn {
     char line_apn[APN_SIZE];
     struct attach by_slot[2];
     bool radio, enabled, guest, stopping, busy, release_failed, release_pending, slot_map_verified;
+    bool guest_reported;
     bool line_up; // the live call runs on line_apn
     int active_sub;
     unsigned active_slot;
     uint64_t epoch;
+    int wake; // eventfd: the epoch changed, for the poll on a live call
 };
 
 // Only the attach APN TLV, never a printable substring of another field.
@@ -89,6 +106,7 @@ static const struct attach *wanted(const br_pdn *p) {
 static void advance(br_pdn *p) {
     p->epoch++;
     pthread_cond_broadcast(&p->changed);
+    (void)eventfd_write(p->wake, 1);
 }
 
 // Wait for cancellation, optionally with a monotonic deadline. Zero only
@@ -196,21 +214,86 @@ static int start_call(br_pdn *p, uint64_t epoch, qmi_client *c, const struct att
     return rc;
 }
 
+static int retry_delay(unsigned failures) {
+    static const uint16_t delays[] = { PDN_RETRIES };
+    const unsigned n = sizeof delays / sizeof *delays;
+    return delays[failures < n ? failures - 1 : n - 1];
+}
+
+static int64_t seconds_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
+}
+
+// The modem restarted under this client: its call ended, and nothing sent to it is answered.
+static bool modem_gone(int rc) {
+    return rc == -ENODEV || rc == -ECONNRESET || rc == -EHOSTUNREACH || rc == -ENETRESET || rc == -ENOTCONN ||
+           rc == -ENETUNREACH || rc == -ECONNREFUSED;
+}
+
+static void on_status(void *ctx, unsigned service, const qmi_msg *m) {
+    qmi_wds_status_ind s;
+    (void)service;
+    if (!qmi_wds_decode_status_ind(m, &s) && (s.status == 1 || s.reconfiguration)) *(bool *)ctx = true;
+}
+
+enum call_end { CALL_CANCELLED, CALL_DROPPED, CALL_MOVED };
+
+// Waits on a live call. The network can end it (no coverage, an operator's time limit) or give it another address, the
+// modem can restart, and nobody else tells this worker. An indication is a hint only: the modem's own answer decides.
+static enum call_end watch_call(br_pdn *p, uint64_t epoch, qmi_client *c, bool *hint, const char *ip) {
+    struct pollfd fds[] = { { .fd = p->wake, .events = POLLIN }, { .fd = qmi_client_fd(c), .events = POLLIN } };
+    for (unsigned silent = 0;;) {
+        eventfd_t ignored;
+        (void)eventfd_read(p->wake, &ignored);
+        if (cancelled(p, epoch, 0)) return CALL_CANCELLED;
+        // What the modem said during the last question is asked about at once.
+        int ready = *hint && !silent ? 0 : poll(fds, 2, (silent ? PDN_ASK : PDN_CHECK) * 1000);
+        if (cancelled(p, epoch, 0)) return CALL_CANCELLED;
+        if (ready > 0 && fds[1].revents & ~POLLIN) {
+            fds[1].fd = -1; // a broken socket would end every poll at once
+            *hint = true;
+        }
+        while (qmi_client_pump(c, 0) > 0) {}
+        if (ready && !*hint) continue;
+        bool told = *hint;
+        *hint = false;
+        uint16_t err = 0;
+        int status = 0, rc = qmi_wds_get_packet_status(c, &status, &err);
+        if (modem_gone(rc) || (!rc && status == 1)) return CALL_DROPPED;
+        if (rc) {
+            // No answer proves nothing at first. After a minute this client is of no use any more.
+            if (++silent == 4) return CALL_DROPPED;
+            *hint |= told;
+            continue;
+        }
+        silent = 0;
+        qmi_wds_settings now = {0};
+        if (told && !qmi_wds_get_current_settings(c, &now, &err) && usable_ip(&now) && strcmp(now.ipv4, ip))
+            return CALL_MOVED;
+    }
+}
+
 static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a, const char *line) {
-    for (unsigned attempt = 1; attempt <= ATTEMPTS; ++attempt) {
-        if (cancelled(p, epoch, attempt == 1 ? 0 : 60)) return;
+    unsigned failures = 0;
+    for (int delay = 0;; delay = failures ? retry_delay(failures) : PDN_RECONNECT) {
+        if (cancelled(p, epoch, delay)) return;
         uint16_t err = 0;
         int rc = 0;
         qmi_transport *t = qmi_qrtr_open();
         // qmi_client_open consumes t even on failure.
         qmi_client *c = t ? qmi_client_open(t, QMI_SVC_WDS, 1000, &rc) : NULL;
         if (!c) {
-            fprintf(stderr, "pdn: WDS unavailable (%d), attempt %u\n", t ? rc : -errno, attempt);
+            fprintf(stderr, "pdn: WDS unavailable (%d), attempt %u\n", t ? rc : -errno, ++failures);
             continue;
         }
+        bool hint = false;
+        qmi_client_on_indication(c, on_status, &hint);
         struct br_pdn_net net = {0};
         qmi_wds_started handle = {0};
-        bool started = false, up = false, setup_failed = false;
+        enum call_end end = CALL_CANCELLED;
+        bool started = false, up = false, setup_failed = false, lasted = false;
         const char *step = "bind subscription";
         if (cancelled(p, epoch, 0) || qmi_bind_subscription(c, a->sub, &err)) goto release;
         step = "bind mux";
@@ -230,17 +313,23 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a, const c
             }
             up = true;
             fprintf(stderr, "pdn: PDN up on %s, subscription %d\n", PDN_NETDEV, a->sub);
-            cancelled(p, epoch, -1);
+            int64_t since = seconds_now();
+            end = watch_call(p, epoch, c, &hint, settings.ipv4);
+            lasted = seconds_now() - since >= PDN_STABLE;
+            if (end != CALL_CANCELLED)
+                fprintf(stderr, "pdn: %s after %lld s, calling again\n",
+                        end == CALL_DROPPED ? "the network ended the call" : "the network changed the address",
+                        (long long)(seconds_now() - since));
             break;
         }
     release:
         if (!up && !setup_failed && !cancelled(p, epoch, 0))
-            fprintf(stderr, "pdn: %s failed (QMI 0x%04x), attempt %u\n", step, err, attempt);
+            fprintf(stderr, "pdn: %s failed (QMI 0x%04x), attempt %u\n", step, err, failures + 1);
         br_pdn_net_restore(&net);
         // Even cancellation between StartNetwork and GetCurrentSettings,
         // or a failed setup, must stop the exact handle on its owning client.
-        int stop_rc = started ? qmi_wds_stop_network(c, handle.handle, &err) : 0;
-        bool failed = stop_rc && (stop_rc != -ETIMEDOUT || !late_release(p, c, &err));
+        int stop_rc = started && end != CALL_DROPPED ? qmi_wds_stop_network(c, handle.handle, &err) : 0;
+        bool failed = stop_rc && !modem_gone(stop_rc) && (stop_rc != -ETIMEDOUT || !late_release(p, c, &err));
         qmi_client_close(c);
         if (failed) {
             fprintf(stderr, "pdn: StopNetwork failed (QMI 0x%04x), mux unavailable\n", err);
@@ -250,7 +339,7 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a, const c
             return;
         }
         if (started) fprintf(stderr, "pdn: host bearer released\n");
-        if (up) return;
+        failures = lasted ? 0 : failures + 1;
     }
 }
 
@@ -301,7 +390,8 @@ br_pdn *br_pdn_create_with_apn(const char *scratch, const char *fallback_apn, bo
     p->active_sub = -1;
     if (fallback_apn) memcpy(p->fallback_apn, fallback_apn, strlen(fallback_apn) + 1);
     p->scratch = strdup(scratch);
-    if (!p->scratch || pthread_mutex_init(&p->mu, NULL)) goto fail;
+    p->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (!p->scratch || p->wake < 0 || pthread_mutex_init(&p->mu, NULL)) goto fail;
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr)) goto mutex;
     int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -313,6 +403,7 @@ br_pdn *br_pdn_create_with_apn(const char *scratch, const char *fallback_apn, bo
 mutex:
     pthread_mutex_destroy(&p->mu);
 fail:
+    if (p->wake >= 0) close(p->wake);
     free(p->scratch);
     free(p);
     return NULL;
@@ -419,8 +510,20 @@ void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot) {
 bool br_pdn_guest_start(br_pdn *p) {
     if (!p) return true;
     pthread_mutex_lock(&p->mu);
-    bool taken = p->radio && p->enabled && !p->guest && !p->release_pending;
+    // iOS's apps use the phone's own sockets, and only the host's call puts an address and a route on rmnet_data7 for
+    // them: with a call of iOS in its place they have no internet. So the host keeps mux 8 while it has a SIM to call
+    // on, also between two tries, and until it has read the cards.
+    bool taken = !p->guest;
     if (taken) {
+        bool ours = wanted(p) != NULL;
+        if (ours && !p->guest_reported) {
+            p->guest_reported = true;
+            fprintf(stderr, "pdn: iOS asked for a data call of its own, the host keeps the bearer\n");
+        }
+        if (ours || !p->radio || !p->enabled || !p->slot_map_verified || p->release_pending) {
+            pthread_mutex_unlock(&p->mu);
+            return false;
+        }
         p->guest = true;
         advance(p);
     }
@@ -449,6 +552,17 @@ void br_pdn_guest_link(br_pdn *p, bool up) {
     pthread_mutex_unlock(&p->mu);
 }
 
+// Without another call of iOS on the link the host may call again.
+void br_pdn_guest_refused(br_pdn *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    if (p->guest && !p->guest_net.state) {
+        p->guest = false;
+        advance(p);
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
 void br_pdn_destroy(br_pdn *p) {
     if (!p) return;
     pthread_mutex_lock(&p->mu);
@@ -459,6 +573,7 @@ void br_pdn_destroy(br_pdn *p) {
     br_pdn_net_restore(&p->guest_net);
     pthread_cond_destroy(&p->changed);
     pthread_mutex_destroy(&p->mu);
+    close(p->wake);
     free(p->scratch);
     free(p);
 }
