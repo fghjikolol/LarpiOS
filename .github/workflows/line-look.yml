@@ -19,6 +19,11 @@ jobs:
   look:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # 36 is the Android under One UI 8, 35 the one under One UI 7.
+        android: ['36', '35']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build oneios-tool for this machine
@@ -30,30 +35,39 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           tools=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | tail -n 1)
           mkdir -p "$ANDROID_AVD_HOME"
-          IMAGE=$("$tools/sdkmanager" --list 2> /dev/null | grep -oE 'system-images;android-[0-9.]+;google_apis;x86_64' | sort -uV | tail -n 1)
-          echo "image: $IMAGE"
+          IMAGE='system-images;android-${{ matrix.android }};google_apis;x86_64'
           set +o pipefail
-          yes 2> /dev/null | timeout 400 "$tools/sdkmanager" --install "platform-tools" "emulator" "$IMAGE" | tail -n 3
+          yes 2> /dev/null | timeout 400 "$tools/sdkmanager" --install "platform-tools" "emulator" "$IMAGE" > "$RUNNER_TEMP/sdk.log" 2>&1
           set -o pipefail
-          echo no | timeout 60 "$tools/avdmanager" create avd -n look -k "$IMAGE" -d pixel_6 | tail -n 3
-          nohup "$ANDROID_HOME/emulator/emulator" -avd look -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          echo no | timeout 60 "$tools/avdmanager" create avd -n look -k "$IMAGE" -d pixel_6 | tail -n 1
+          nohup "$ANDROID_HOME/emulator/emulator" -avd look -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -gpu swiftshader -memory 6144 -cores 4 > "$RUNNER_TEMP/emulator.log" 2>&1 &
           adb=$ANDROID_HOME/platform-tools/adb
           timeout 120 "$adb" wait-for-device || { tail -n 40 "$RUNNER_TEMP/emulator.log"; exit 1; }
           timeout 600 "$adb" shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
           "$adb" root
           sleep 3
           timeout 60 "$adb" wait-for-device
-          timeout 120 "$adb" shell 'while [ "$(getprop gsm.sim.state)" != LOADED ] && [ "$(getprop gsm.sim.state)" != READY ]; do sleep 2; done; true' || true
+          # The data SIM and its APN are there some time after the start of Android.
+          timeout 300 "$adb" shell 'while :; do
+              n=$(dumpsys isub 2> /dev/null | sed -n "s/^ *defaultDataSubId=\([0-9][0-9]*\) *\$/\1/p" | head -n 1)
+              if [ -n "$n" ]; then case "$(content query --uri content://telephony/carriers/preferapn/subId/$n --projection apn 2> /dev/null)" in *apn=*) break ;; esac; fi
+              sleep 3
+            done' || echo "no data SIM with an APN after five minutes"
           sleep 20
       - name: Look
         timeout-minutes: 15
         run: |
+          set +e
           adb=$ANDROID_HOME/platform-tools/adb
           PATH="$ANDROID_HOME/platform-tools:$PATH" tool=$PWD/tools/oneios-tool/target/release/oneios-tool
           export PATH
           line() { echo "== $1"; time "$tool" phone sim data-line; }
-          "$adb" shell getprop | grep -E 'ro.build.version.(release|sdk)|gsm\.(sim|operator|network)' || true
+          state() {
+              "$adb" shell "settings get global mobile_data$N; settings get global mobile_data" | tr '\n' ' '; echo
+              "$adb" shell 'dumpsys telephony.registry | grep -E "mUserMobileDataState=|mDataConnectionState=" | head -2'
+          }
+          "$adb" shell getprop | grep -E 'ro.build.version.(release|sdk)|gsm\.(sim|operator|network)'
           echo "== the parts"
           "$adb" shell 'dumpsys isub | grep -E "^ *(default|active)DataSubId=|^(Active|All) subscriptions:|SubscriptionInfoInternal: id=" | cut -c1-900 | head -8'
           "$adb" shell 'dumpsys telephony.registry | grep -E "Phone Id=|mUserMobileDataState=|mDataConnectionState=|mServiceState=|mActiveDataSubId|local logs" | cut -c1-200 | head -12'
@@ -61,23 +75,27 @@ jobs:
           echo "default data sub: $N"
           "$adb" shell "settings get global mobile_data$N; settings get global mobile_data; settings get global data_roaming$N; settings get global data_roaming"
           for p in apn:user:password:authtype apn; do
-            "$adb" shell "content query --uri content://telephony/carriers/preferapn/subId/$N --projection $p"
+            "$adb" shell "content query --uri content://telephony/carriers/preferapn/subId/$N --projection $p" 2>&1 | head -n 4
           done
           line 'as it starts'
           "$tool" phone sim
           # A login of its own on the APN in use, as some operators have.
           id=$("$adb" shell "content query --uri content://telephony/carriers/preferapn/subId/$N --projection _id" | tr -d '\r' | sed -n 's/^Row: 0 _id=//p')
           echo "APN row: $id"
-          "$adb" shell "content update --uri content://telephony/carriers/$id --bind user:s:mms --bind password:s:mms --bind authtype:i:1" || true
-          "$adb" shell "content query --uri content://telephony/carriers/preferapn/subId/$N --projection apn:user:password:authtype"
+          "$adb" shell "content update --uri content://telephony/carriers/$id --bind user:s:mms --bind password:s:mms --bind authtype:i:1"
+          "$adb" shell "content query --uri content://telephony/carriers/preferapn/subId/$N --projection apn:user:password:authtype" 2>&1 | head -n 4
           line 'with a login'
           "$adb" shell svc data disable; sleep 8
-          "$adb" shell "settings get global mobile_data$N; settings get global mobile_data"
-          "$adb" shell 'dumpsys telephony.registry | grep -E "mUserMobileDataState=|mDataConnectionState=" | head -4'
+          state
           line 'mobile data off'
           "$adb" shell svc data enable; sleep 12
+          state
           line 'mobile data on again'
           "$adb" shell svc data disable; "$adb" emu gsm data roaming; "$adb" emu gsm voice roaming; sleep 5; "$adb" shell svc data enable; sleep 12
           "$adb" shell getprop gsm.operator.isroaming
           "$adb" shell 'dumpsys isub | grep -oE "dataRoaming=[01]" | head -2; dumpsys telephony.registry | grep -E "mDataConnectionState=" | head -2'
           line 'abroad'
+          "$adb" shell "settings put global data_roaming$N 1; settings put global data_roaming 1"; sleep 5
+          "$adb" shell 'dumpsys isub | grep -oE "dataRoaming=[01]" | head -2'
+          line 'abroad, allowed'
+          "$adb" logcat -b crash -d | head -n 20
