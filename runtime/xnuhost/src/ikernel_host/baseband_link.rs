@@ -55,6 +55,7 @@ use onebridges::proto::{
     OB_BB_STATE, OB_MAX_PAYLOAD,
 };
 use onebridges::proto::{OB_BB_LINK_UP, OB_BB_STAGE_AMSS};
+use onecell::line::{Data, DataLine};
 use onecell::props::{Props, SimState};
 use onecell::uplink::{kind_of, Kind as UplinkKind};
 use xh_core::{loge, logi};
@@ -1042,6 +1043,8 @@ pub struct BasebandConfig {
     slot_preferences_root: Option<String>,
     /// `cell-slot=`: 1 or 2, or 0 for automatic. `ONEIOS_CELL_SLOT` wins.
     data_slot: u8,
+    /// What One UI used for mobile data when the session started. Automatic follows it.
+    one_ui: Option<DataLine>,
     /// Optional explicit IMEI override (never logged; passed to guest only when explicitly configured).
     pub imei: Option<String>,
     /// Optional explicit baseband firmware version override (falls back to `getprop gsm.version.baseband`).
@@ -1057,6 +1060,7 @@ impl BasebandConfig {
             pdn_apn: None,
             slot_preferences_root: None,
             data_slot: 0,
+            one_ui: None,
             imei: None,
             baseband_version: None,
         }
@@ -1182,6 +1186,14 @@ fn selected_slot(first: SimSlotCode, second: SimSlotCode, radio: bool, selected:
     }
 }
 
+// As the packet data worker chooses (pdn.c, chosen): One UI's SIM while it is ready, else the only one.
+fn automatic_slot(first: SimSlotCode, second: SimSlotCode, radio: bool, one_ui: Option<&DataLine>) -> u8 {
+    match one_ui.map_or(0, |line| selected_slot(first, second, radio, line.slot)) {
+        0 => serving_slot(first, second, radio),
+        slot => slot,
+    }
+}
+
 struct NativeSession {
     backend: Option<NativeQmuxBackend>,
     radio_power_on: bool,
@@ -1254,10 +1266,16 @@ impl NativeBasebandBackend {
         if cfg.pdn_scratch.is_some() {
             session.explicit_data_slot = explicit;
             session.active_data_slot = explicit;
-            if explicit != 0 {
-                logi!("ikernel: baseband: mobile data uses SIM slot {explicit}");
-            } else if cfg.slot_preferences_root.is_none() {
-                logi!("ikernel: baseband: no data SIM set; with two active SIMs set cell-slot=1 or cell-slot=2");
+            match &cfg.one_ui {
+                _ if explicit != 0 => logi!("ikernel: baseband: mobile data uses SIM slot {explicit}"),
+                Some(line) => {
+                    session.data_enabled = line.data == Data::On;
+                    logi!("ikernel: baseband: mobile data as in One UI: {}", line.summary());
+                }
+                None if cfg.slot_preferences_root.is_none() => logi!(
+                    "ikernel: baseband: One UI's data SIM is not known; with two active SIMs set cell-slot=1 or cell-slot=2"
+                ),
+                None => {}
             }
         }
         let session = Arc::new(Mutex::new(session));
@@ -1339,13 +1357,18 @@ impl BasebandBackend for NativeBasebandBackend {
                 self.cfg.slot_preferences_root.is_some(),
                 0,
             );
-            // Slot zero means native mapping must prove one and only one SIM.
+            // Slot zero follows One UI's line. Without it the native mapping must prove one and only one SIM.
             let policy = onebridges::baseband::PdnConfig {
                 scratch: CString::new(scratch.as_str()).map_err(|_| "invalid PDN scratch path")?,
                 apn: self.cfg.pdn_apn.as_deref().map(CString::new).transpose().map_err(|_| "invalid PDN APN")?,
                 radio: st.radio_power_on,
                 enabled: st.data_enabled,
                 slot,
+                line: self
+                    .cfg
+                    .one_ui
+                    .as_ref()
+                    .map(|line| (line.slot, line.apn.as_deref().and_then(|apn| CString::new(apn).ok()))),
             };
             NativeQmuxBackend::start_with_pdn(policy, send)
         } else {
@@ -1472,10 +1495,10 @@ impl BasebandBackend for NativeBasebandBackend {
         let sim2 = props.sim.get(1).map(SimSlotCode::from_sim_state).unwrap_or(SimSlotCode::Absent);
         let radio = radio_power_on && !props.airplane;
         let selected = if self.cfg.pdn_scratch.is_some() { active_slot_pref } else { 0 };
-        let active_slot = if self.cfg.slot_preferences_root.is_some() && selected == 0 {
-            0
-        } else {
-            selected_slot(sim1, sim2, radio, selected)
+        let active_slot = match (selected, &self.cfg.one_ui) {
+            (0, _) if self.cfg.slot_preferences_root.is_some() => 0,
+            (0, line) => automatic_slot(sim1, sim2, radio, line.as_ref()),
+            _ => selected_slot(sim1, sim2, radio, selected),
         };
         // Our serving-system observation is not subscription-specific. Never
         // attribute a shared NAS sample to one of two ready cards.
@@ -1671,7 +1694,7 @@ impl BasebandServer {
     /// Returns `None` cleanly if QRTR is unavailable.
     #[cfg(test)]
     pub fn start(socket_path: String, simulated: bool) -> Option<Self> {
-        Self::start_configured(socket_path, simulated, None, None, None, 0)
+        Self::start_configured(socket_path, simulated, None, None, None, 0, None)
     }
 
     pub(super) fn start_configured(
@@ -1681,6 +1704,7 @@ impl BasebandServer {
         slot_preferences_root: Option<String>,
         pdn_apn: Option<String>,
         data_slot: u8,
+        one_ui: Option<DataLine>,
     ) -> Option<Self> {
         let mut cfg = BasebandConfig::new(socket_path, simulated);
         if !simulated {
@@ -1688,6 +1712,8 @@ impl BasebandServer {
             cfg.slot_preferences_root = slot_preferences_root;
             cfg.pdn_apn = pdn_apn;
             cfg.data_slot = data_slot;
+            // Where iOS's own choice is read (S26 Ultra), that one decides.
+            cfg.one_ui = one_ui.filter(|_| cfg.slot_preferences_root.is_none());
         }
         if !simulated {
             match probe_qrtr() {
@@ -2327,6 +2353,34 @@ mod tests {
             true
         }));
         assert_eq!(requests, vec![(true, 0)]);
+    }
+
+    #[test]
+    fn automatic_data_follows_one_ui_and_a_chosen_sim_is_always_on() {
+        let line = |text: &str| DataLine::from_text(text).unwrap();
+        let started = |one_ui: Option<&str>, slot: u8| {
+            let mut cfg = BasebandConfig::new("/tmp/unused.sock".into(), false);
+            cfg.pdn_scratch = Some("/tmp".into());
+            cfg.data_slot = slot;
+            cfg.one_ui = one_ui.map(line);
+            let backend = NativeBasebandBackend::new(cfg);
+            let session = backend.session.lock().unwrap_or_else(PoisonError::into_inner);
+            (session.data_enabled, session.active_data_slot)
+        };
+        if std::env::var_os("ONEIOS_CELL_SLOT").is_none() {
+            assert_eq!(started(None, 0), (true, 0));
+            assert_eq!(started(Some("slot=2\ndata=on\napn=v-internet\n"), 0), (true, 0));
+            assert_eq!(started(Some("slot=2\ndata=off\n"), 0), (false, 0));
+            assert_eq!(started(Some("slot=2\ndata=roaming-off\n"), 0), (false, 0));
+            assert_eq!(started(Some("slot=2\ndata=off\n"), 1), (true, 1));
+        }
+        // Two ready cards: One UI's. When that one is gone, the only card, as the worker does.
+        let second = line("slot=2\ndata=on\n");
+        let (ready, absent) = (SimSlotCode::Ready, SimSlotCode::Absent);
+        assert_eq!(automatic_slot(ready, ready, true, None), 0);
+        assert_eq!(automatic_slot(ready, ready, true, Some(&second)), 2);
+        assert_eq!(automatic_slot(ready, absent, true, Some(&second)), 1);
+        assert_eq!(automatic_slot(ready, ready, false, Some(&second)), 0);
     }
 
     #[test]

@@ -3488,7 +3488,7 @@ oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country 
 oneios-tool phone wifi speed OUT [--seconds 45] [--safari X Y] [--no-open] [--no-screenshot]
                                               # fast.com in iOS's Safari by taps; wlan0's rx/tx each second: OUT/speed.tsv, summary.txt,
                                               #   wifi.log (xnuhost's wifi: lines of the run), fast.png (key map not calibrated yet)
-oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|2] [--binary FILE] [--live] [--timeout-ms N] [--save FILE]]
+oneios-tool phone sim [status [--detail] [--save FILE] | data-line | esim | probe [--slot 1|2] [--binary FILE] [--live] [--timeout-ms N] [--save FILE]]
                                               # read only (docs/cellular.md): SIM1/SIM2 state, One UI eSIM counts,
                                               #   default IPv4 uplink, hosted `wifi=cell` verdict, and AIDL IRadio* v2 HAL probe
                                               #   esim reports unknown counts when One UI subscription lists are unavailable.
@@ -3496,6 +3496,8 @@ oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|
                                               #   (never prints ICCID, IMSI, EID, phone numbers, or cell identities; skips
                                               #   dumpsys gracefully during an open iOS session; `probe --live` queries live
                                               #   rild callbacks via cellctl inside a session)
+                                              #   data-line: the SIM that One UI uses for mobile data, whether it is on and
+                                              #   whether its APN is known; in a session, what the switch recorded for iOS
 oneios-tool phone sim profiles --slot 1        # or --slot 2; a supported S24/S25 Ultra must already be in exclusive Takeover
                                               # shared host eUICC enabled/disabled/unknown counts, never identifiers or profile changes
                                               # host-tested only; not validated on Samsung firmware

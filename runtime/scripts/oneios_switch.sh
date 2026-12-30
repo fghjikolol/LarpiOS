@@ -1937,6 +1937,23 @@ usb_save() {
     echo "USB of One UI: $now; USB debugging $([ $_adb = 1 ] && echo on || echo off)"
 }
 
+# --- ONE UI'S MOBILE DATA --------------------------------------------------
+# Which SIM One UI uses for mobile data, whether its data may run, and its APN (control/base/data-line): iOS's own data
+# call follows them (docs/cellular.md). Android cannot be asked any more once One UI is stopped. The staged tool prints
+# nothing on a phone whose session opens no data call. Without an answer iOS goes by its SIM cards alone.
+data_line_save() {
+    _dl="$CTL/base/data-line"
+    _dl_tool="$STAGE/runtime/bin/oneios-tool"
+    rm -f "$_dl"
+    [ -f "$_dl_tool" ] && [ -x "$_dl_tool" ] || return 0
+    timeout 10 "$_dl_tool" phone sim data-line --local >"$_dl" 2>/dev/null </dev/null && [ -s "$_dl" ] || {
+        rm -f "$_dl"
+        return 0
+    }
+    if grep -q '^apn=' "$_dl"; then _dl_apn="APN known"; else _dl_apn="APN not known"; fi
+    echo "Mobile data of One UI: $(sed -n 's/^slot=/SIM /p' "$_dl"), $(sed -n 's/^data=//p' "$_dl"), $_dl_apn"
+}
+
 # --- INTERNAL MODES --------------------------------------------------------
 case "$MODE" in
     --clocks-save|--clocks-tops)
@@ -1971,6 +1988,12 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         mkdir -p "$CTL/base"
         usb_save
+        exit 0 ;;
+    --data-line-save)
+        # The tests' way in (test-data-line.sh, against a fake phone): the step the session takes at its baseline.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        mkdir -p "$CTL/base"
+        data_line_save
         exit 0 ;;
     --mode-check)
         # The tests' way in (against a fake phone): the session mode's choice and its preflight, with a stand-in
@@ -3573,6 +3596,7 @@ fi
 if [ "$ENGINE" = ikernel ]; then
     echo ikernel > "$B/engine" || refuse "could not make $B/engine (the runtime engine)"
     [ -n "$MACOS_IKERNEL_ROOT" ] || echo 1 > "$CTL/restart-v1"
+    [ "$SMODE" != takeover ] || data_line_save
     if [ "$AUTOMATIC" = 1 ]; then
         echo 1 > "$B/require-metal" || refuse "could not record the automatic profile's Metal requirement"
     fi

@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
 //! `dumpsys isub` (SubscriptionManagerService): counts only. The dump prints every SIM and eSIM profile the phone
 //! ever saw with its ICCID, IMSI and number (partly masked); none of that is kept here: only how many subscriptions
-//! are active and stored, how many are eSIM profiles (`isEmbedded=1`), the slot of each active one and the default
-//! and active data subscription ids.
+//! are active and stored, how many are eSIM profiles (`isEmbedded=1`), the slot of each active one, its number in the
+//! list and whether it may use data abroad, and the default and active data subscription ids.
 
 /// An active subscription: where it is, and whether it is an eSIM profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActiveSub {
+    /// `id` (Android's own count, as in `defaultDataSubId`; -1 when the dump has none)
+    pub id: i64,
     /// `simSlotIndex` (0-based; -1 when the dump has none)
     pub slot: i32,
     pub embedded: bool,
+    /// `dataRoaming`: data may be used while roaming
+    pub data_roaming: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,8 +105,10 @@ impl Subs {
                     }
                 }
                 Section::Active if record => subs.active.push(ActiveSub {
+                    id: record_field(line, "id").and_then(|v| v.parse().ok()).unwrap_or(-1),
                     slot: record_field(line, "simSlotIndex").and_then(|v| v.parse().ok()).unwrap_or(-1),
                     embedded: record_field(line, "isEmbedded") == Some("1"),
+                    data_roaming: record_field(line, "dataRoaming") == Some("1"),
                 }),
                 Section::All if record => {
                     subs.stored += 1;

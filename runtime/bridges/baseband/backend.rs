@@ -51,6 +51,7 @@ unsafe extern "C" {
         slot: u32,
     ) -> *mut c_void;
     fn br_pdn_configure(p: *mut c_void, radio: bool, enabled: bool, slot: u32);
+    fn br_pdn_prefer(p: *mut c_void, slot: u32, apn: *const libc::c_char);
     fn br_pdn_destroy(p: *mut c_void);
     fn oneios_data_new(out: DataFn, ctx: *mut c_void) -> *mut c_void;
     fn oneios_data_push(p: *mut c_void, unit: u32, data: *const u8, len: usize);
@@ -197,7 +198,13 @@ impl Pdn {
                 config.slot.into(),
             )
         };
-        NonNull::new(raw).map(|p| Rc::new(Self(p)))
+        let session = NonNull::new(raw).map(|p| Rc::new(Self(p)))?;
+        if let Some((slot, apn)) = &config.line {
+            let apn = apn.as_ref().map_or(std::ptr::null(), |apn| apn.as_ptr());
+            // SAFETY: the session was just created and is owned here; the callee copies the APN.
+            unsafe { br_pdn_prefer(session.0.as_ptr(), (*slot).into(), apn) };
+        }
+        Some(session)
     }
     fn configure(&self, config: &PdnConfig) {
         // SAFETY: the worker holds the session owner throughout this call.

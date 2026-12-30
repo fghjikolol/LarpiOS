@@ -11,7 +11,7 @@
 //! - [`data`]: the host's own data bearer in an exclusive iKernel Takeover (what to ask `rild` for, the interface's
 //!   address and its restore).
 
-pub use onecell_parse::{isub, props, registry, uplink, CellUplink, Snapshot};
+pub use onecell_parse::{isub, line, props, registry, uplink, CellUplink, Snapshot};
 
 pub mod client;
 pub mod data;

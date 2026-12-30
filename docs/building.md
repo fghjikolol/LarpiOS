@@ -2186,6 +2186,7 @@ $T phone status                    # root, the host phone (host: NAME ... defaul
 $T phone stage runtime DIR         # an unpacked runtime package
 $T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths; a manifest-listed data.seed can be added to an incomplete staged set
 $T phone sim status --detail       # One UI SIM state and hosted wifi=cell uplink verdict
+$T phone sim data-line             # One UI's data SIM, its switch and whether its APN is known (iOS follows them)
 $T phone sim esim                  # One UI inventory and separate guest transport / provisioning evidence
 $T phone sim profiles --slot 1     # or --slot 2; supported S24/S25 Ultra already in exclusive Takeover
                                    # shared host eUICC counts only, no identifiers or writes; host-tested only

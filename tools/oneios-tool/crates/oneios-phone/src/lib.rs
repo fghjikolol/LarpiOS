@@ -607,6 +607,13 @@ pub enum SimCommand {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
+    /// Show which SIM One UI uses for mobile data, whether it is on, and whether its APN is known. The switch into iOS
+    /// records the same for iOS's own data call (`cell-slot=auto`)
+    DataLine {
+        /// On the phone, for the switch: print the record itself
+        #[arg(long, hide = true)]
+        local: bool,
+    },
     /// Show One UI eUICC state and profile counts. Native iOS eSIM provisioning is unavailable
     Esim,
     /// Read shared host eUICC profile counts during Takeover (no changes)
@@ -944,9 +951,17 @@ pub fn main(cli: Cli) -> i32 {
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
+        Command::Sim { command: Some(SimCommand::DataLine { local: true }) } => {
+            if serial.is_some() {
+                Err(anyhow::anyhow!("choose --local or --serial"))
+            } else {
+                sim::data_line_local()
+            }
+        }
         Command::Sim { command } => Adb::connect(serial).and_then(|adb| match command {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
+            Some(SimCommand::DataLine { .. }) => sim::data_line(&adb),
             Some(SimCommand::Esim) => sim::esim(&adb),
             Some(SimCommand::Profiles { slot }) => sim::profiles(&adb, slot),
             Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
@@ -1399,6 +1414,15 @@ mod cli_tests {
                 assert_eq!(save.as_deref(), Some("/tmp/sim.txt"));
             }
             _ => panic!("expected Command::Sim Status"),
+        }
+
+        for (args, on_phone) in
+            [(&["phone", "sim", "data-line"][..], false), (&["phone", "sim", "data-line", "--local"], true)]
+        {
+            let line = TestPhoneCli::try_parse_from(args).unwrap();
+            assert!(
+                matches!(line.cli.command, Command::Sim { command: Some(SimCommand::DataLine { local }) } if local == on_phone)
+            );
         }
 
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();

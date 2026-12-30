@@ -3318,6 +3318,13 @@ fn current_cellular_host() -> CellularHost {
     }
 }
 
+/// Whether a session on this phone opens a data call of its own that follows One UI's line (xnuhost, `cell-slot=auto`):
+/// the phones whose device row turns native cellular on, unless the setting is off.
+pub(crate) fn data_follows_one_ui(stage: &Path) -> Result<bool> {
+    let host = current_cellular_host();
+    Ok(host.on_by_default() && sync_native_cellular_for_host(&prepare_v54::configured_root(stage)?.1, host)?)
+}
+
 fn session_flag(conf: &str, key: &str, default: bool) -> Result<bool> {
     Ok(session_flag_opt(conf, key)?.unwrap_or(default))
 }

@@ -6,6 +6,8 @@
 //!   parses them through `onecell::Snapshot` (never keeping or printing ICCID, IMSI, EID, phone numbers, or
 //!   cell identities), and prints the `cell:` summary, slot/eSIM counts, and `wifi=cell` verdict.
 //!   Works both beside One UI and during an open iOS session (gracefully skipping `dumpsys` when zygote is stopped).
+//! - `phone sim data-line`: the SIM, switch and APN that One UI uses for mobile data. The switch into iOS records them
+//!   (`--local`, `control/base/data-line`), because Android's telephony cannot be asked once One UI is stopped.
 //! - `phone sim esim`: One UI inventory (eUICC state, slot-switch mode, active vs stored eSIM counts,
 //!   LPA packages) and separate native transport, provisioning and Settings evidence.
 //! - `phone sim probe`: runs the staged runtime's `cellctl` (or `--binary FILE`, pushed and removed afterwards)
@@ -14,7 +16,8 @@
 
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
-use onecell::Snapshot;
+use onecell::line::DataLine;
+use onecell::{isub::Subs, props::Props, registry::Registry, Snapshot};
 
 mod readiness;
 
@@ -36,6 +39,7 @@ const SEC_SERVICES: &str = "===ONEIOS_SIM_SERVICES===";
 const SEC_LPAS: &str = "===ONEIOS_SIM_LPAS===";
 const SEC_FEATURE: &str = "===ONEIOS_SIM_FEATURE===";
 const SEC_QMUX: &str = "===ONEIOS_SIM_QMUX===";
+const SEC_APN: &str = "===ONEIOS_SIM_APN===";
 
 /// Batched read-only root shell script to collect cellular & eSIM telemetry in one adb round-trip.
 /// When `session_open` is true, `dumpsys` / `settings` are skipped so we never block on stopped zygote.
@@ -74,6 +78,7 @@ pub struct RawSections {
     pub lpas: String,
     pub euicc_feature: String,
     pub qmux: String,
+    pub apn: String,
 }
 
 pub fn parse_sections(out: &str) -> RawSections {
@@ -93,6 +98,7 @@ pub fn parse_sections(out: &str) -> RawSections {
                 | SEC_LPAS
                 | SEC_FEATURE
                 | SEC_QMUX
+                | SEC_APN
         ) {
             current = trimmed;
             continue;
@@ -108,12 +114,81 @@ pub fn parse_sections(out: &str) -> RawSections {
             SEC_LPAS => &mut sec.lpas,
             SEC_FEATURE => &mut sec.euicc_feature,
             SEC_QMUX => &mut sec.qmux,
+            SEC_APN => &mut sec.apn,
             _ => continue,
         };
         target.push_str(line);
         target.push('\n');
     }
     sec
+}
+
+/// What [`DataLine`] needs, read-only: the subscription list first, because the switch and the APN are kept per
+/// subscription (`mobile_data7`; a phone with one modem uses plain `mobile_data`).
+pub fn data_line_script() -> String {
+    format!(
+        r#"echo '{SEC_ISUB}'
+dumpsys isub 2>/dev/null
+echo '{SEC_REGISTRY}'
+dumpsys telephony.registry 2>/dev/null
+echo '{SEC_GETPROP}'
+getprop
+N=$(dumpsys isub 2>/dev/null | sed -n 's/^ *defaultDataSubId=\([0-9][0-9]*\) *$/\1/p' | head -n 1)
+[ -n "$N" ] || exit 0
+echo '{SEC_MOBILE_DATA}'
+V=$(settings get global "mobile_data$N" 2>/dev/null)
+case "$V" in 0|1) ;; *) V=$(settings get global mobile_data 2>/dev/null) ;; esac
+echo "$V"
+echo '{SEC_APN}'
+content query --uri "content://telephony/carriers/preferapn/subId/$N" --projection apn 2>/dev/null
+exit 0
+"#
+    )
+}
+
+/// One UI's data line, or None when it names no data SIM.
+pub fn parse_data_line(out: &str) -> Option<DataLine> {
+    let sec = parse_sections(out);
+    DataLine::from_one_ui(
+        &Subs::parse(&sec.isub),
+        &Registry::parse(&sec.registry),
+        &Props::from_getprop(&sec.getprop),
+        parse_mobile_data_setting(&sec.mobile_data),
+        &sec.apn,
+    )
+}
+
+/// `oneios-tool phone sim data-line`: from a computer. In a session, what the switch recorded for it.
+pub fn data_line(adb: &Adb) -> Result<()> {
+    adb.need_root()?;
+    let (line, from) = if adb.session_open()? {
+        let recorded = adb.root(&format!("cat {STAGE}/control/base/data-line 2>/dev/null; true"))?;
+        (DataLine::from_text(&recorded.out), "at the start of this iOS session")
+    } else {
+        (parse_data_line(&adb.root(&data_line_script())?.out), "now")
+    };
+    match line {
+        Some(line) => println!("One UI {from}: {}", line.summary()),
+        None => println!("One UI {from}: no data SIM known (iOS uses the only active SIM, or cell-slot=1|2)"),
+    }
+    Ok(())
+}
+
+/// `phone sim data-line --local`, for the switch: the line as [`DataLine::to_text`] writes it, or nothing where no
+/// session follows it.
+pub fn data_line_local() -> Result<()> {
+    if !crate::ikernel::data_follows_one_ui(std::path::Path::new(STAGE))? {
+        return Ok(());
+    }
+    let out = std::process::Command::new("/system/bin/sh")
+        .args(["-c", &data_line_script()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("cannot ask One UI for its mobile data line")?;
+    if let Some(line) = parse_data_line(&String::from_utf8_lossy(&out.stdout)) {
+        print!("{}", line.to_text());
+    }
+    Ok(())
 }
 
 /// Extracts ONLY safe, non-identifying metadata from `service list` radio HAL lines.
@@ -403,6 +478,36 @@ pub fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The script itself, with the phone's commands replaced. SIM 2 has its own switch and APN.
+    #[test]
+    fn the_data_line_script_asks_for_the_data_sims_own_switch_and_apn() {
+        let fakes = |default: &str, switch: &str| {
+            format!(
+                r#"dumpsys() {{ case "$1" in
+isub) printf '%s\n' 'defaultDataSubId={default}' 'Active subscriptions:' \
+  '  [SubscriptionInfoInternal: id=7 iccId=89[****] simSlotIndex=1 isEmbedded=0 dataRoaming=0]' 'All subscriptions:' ;;
+telephony.registry) printf '%s\n' '  Phone Id=1' '    mUserMobileDataState= false' '    mDataConnectionState=0' ;;
+esac; }}
+getprop() {{ echo '[gsm.operator.isroaming]: [false,false]'; }}
+settings() {{ case "$3" in mobile_data7) echo {switch} ;; mobile_data) echo 0 ;; *) echo null ;; esac; }}
+content() {{ [ "$3" = content://telephony/carriers/preferapn/subId/7 ] && echo 'Row: 0 apn=v-internet'; }}
+"#
+            )
+        };
+        let line = |default: &str, switch: &str| {
+            let script = fakes(default, switch) + &data_line_script();
+            let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+            assert!(out.status.success());
+            parse_data_line(std::str::from_utf8(&out.stdout).unwrap()).map(|line| line.to_text())
+        };
+        assert_eq!(line("7", "1").as_deref(), Some("slot=2\ndata=on\napn=v-internet\n"));
+        assert_eq!(line("7", "0").as_deref(), Some("slot=2\ndata=off\napn=v-internet\n"));
+        // No setting of its own: the plain one counts.
+        assert_eq!(line("7", "null").as_deref(), Some("slot=2\ndata=off\napn=v-internet\n"));
+        assert_eq!(line("-1", "1"), None);
+        assert_eq!(parse_data_line(""), None);
+    }
 
     #[test]
     fn profile_probe_accepts_counts_only() {

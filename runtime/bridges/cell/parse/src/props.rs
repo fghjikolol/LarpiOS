@@ -61,6 +61,8 @@ pub struct Props {
     pub network_type: Vec<String>,
     /// `gsm.operator.alpha`, one per slot (short carrier label; empty when unregistered)
     pub operator_alpha: Vec<String>,
+    /// `gsm.operator.isroaming`, one per slot
+    pub roaming: Vec<bool>,
     /// `persist.radio.esim.slotswitch`: eSIM slot-switching mode (`tsds2` on S24 Ultra)
     pub esim_slotswitch: Option<String>,
     /// `gsm.version.ril-impl`: e.g. `Samsung RIL Preload`
@@ -101,6 +103,10 @@ impl Props {
             data_prefix: non_empty(map.get("ril.data.intfprefix")),
             network_type: map.get("gsm.network.type").map(|v| split_slots(v)).unwrap_or_default(),
             operator_alpha: map.get("gsm.operator.alpha").map(|v| split_slots(v)).unwrap_or_default(),
+            roaming: map
+                .get("gsm.operator.isroaming")
+                .map(|v| split_slots(v).iter().map(|s| s == "true").collect())
+                .unwrap_or_default(),
             esim_slotswitch: non_empty(map.get("persist.radio.esim.slotswitch")),
             ril_impl: non_empty(map.get("gsm.version.ril-impl")),
             airplane: map.get("persist.radio.airplane_mode_on").map(|v| v.trim() == "1").unwrap_or(false),

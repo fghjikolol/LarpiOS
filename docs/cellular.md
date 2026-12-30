@@ -285,7 +285,7 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `onecell::iradio` | Frozen AOSP v2 AIDL codecs for `IRadio{Modem,Sim,Network,Data}` | Verified S24U v2 hashes, exact method codes, `CardStatus` (strips ICCID/EID to `has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity` union), `SignalStrength` (`best_dbm()`/`bars()`), `DataProfileInfo`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall` |
 | `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only probe safe beside One UI; active session client with 8 callback objects, `Condvar` reply waiting (no polling), automatic `*_ACK_EXP` `responseAcknowledgement()`, and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
 | `cellctl` | `cellctl probe \| snapshot \| status` | `probe` is read-only beside One UI; `status` refuses while `com.android.phone` is running unless `--force` |
-| `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` during an open session), One UI inventory, native provisioning limit, hosted uplink verdict and `cellctl` probe wrapper |
+| `oneios-tool phone sim` | `phone sim [status\|data-line\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` during an open session), One UI inventory, native provisioning limit, hosted uplink verdict and `cellctl` probe wrapper |
 
 Host tests (2026-12-06):
 - (2026-12-06, the cellular fixes) `cargo test --manifest-path runtime/Cargo.toml -p onecell -p onecell-parse -p oneios-switches -p xnuhost`
@@ -785,7 +785,38 @@ The S25 and S25 Ultra device rows request native cellular for takeover by defaul
 `native-cellular=0` overrides the row. `native-cellular-apn` supplies an optional fallback
 when the modem has provided no attach APN. It accepts up to 100 ASCII bytes in dot-separated
 labels of 1–63 letters or digits with internal hyphens. Invalid labels fail configuration
-before a session starts. These profile and parser checks were tested on the host only.
+before a session starts. It is also tried when the network refuses the attach APN. These profile and
+parser checks were tested on the host only.
+
+#### One UI's data line
+
+While iOS runs, nothing can ask Android which SIM has mobile data. With two active SIMs the worker therefore had no slot
+and never started a call: iOS showed the network without internet. And the attach APN, the only one it knew, need not
+be the one for internet: some networks attach for calls only, and 5G standalone has no LTE attach at all.
+
+On the base S25 and the S25 Ultra the switch now writes One UI's own line to `control/base/data-line` before it stops
+One UI (`oneios-tool phone sim data-line --local`): the slot of the default data SIM, whether its data may run, and the
+APN that One UI prefers there. xnuhost hands it to the worker for `cell-slot=auto`:
+
+| One UI | iOS |
+|---|---|
+| a data SIM whose card the modem reports ready | mobile data on that SIM, first with One UI's APN |
+| the data SIM is no longer ready, one other SIM is | mobile data on that one, with its attach APN |
+| mobile data off | no mobile data in this session |
+| abroad, data roaming off | no mobile data in this session |
+| no answer in 10 s, or no data SIM chosen | as before: the only active SIM |
+
+`cell-slot=1` or `2` always wins and always turns data on, also when One UI has it off. Data counts as off only when
+nothing says otherwise: a call that is up, the switch (`mobile_data` of that SIM) or the registry's copy of it. Changes
+that One UI cannot see any more (a swapped SIM, another country) need a new start of iOS. The iOS switch for cellular
+data does not reach the worker. An APN that needs a user name and password is tried without them.
+
+The log says `Mobile data of One UI: SIM 2, on, APN known` in the switch's log and `ikernel: baseband: mobile data as in
+One UI: SIM 2, mobile data on` in `xnuhost.log`, never the APN. `pdn: wait` now has the ready cards (`sim1=`, `sim2=`)
+and One UI's slot. A refused call names its APN's source and the network's reason, as in `pdn: StartNetwork with One
+UI's APN failed (QMI 0x000e, reason 6/33)` (type 6 is 3GPP TS 24.301/24.008: 27 and 33 mean a wrong or unsubscribed
+APN). From a computer, `oneios-tool phone sim data-line` shows the line, also during a session. Host-tested only,
+**not booted**.
 
 **Subscription and ownership**
 
@@ -799,8 +830,11 @@ before a session starts. These profile and parser checks were tested on the host
 - `cell-slot=1` or `2` in `xnuhost.conf` (Switches → Cellular → Data SIM) supplies the physical
   slot; `ONEIOS_CELL_SLOT` overrides it. On S26 Ultra,
   the guest's cellular data preference updates the selected slot while iOS is
-  running. Without a selection, automatic startup requires one verified,
-  unambiguous card; two SIMs are never guessed. The proxy accepts the attach
+  running. Elsewhere `cell-slot=auto` follows [One UI's data line](#one-uis-data-line).
+  Without a selection and without that line, automatic startup requires one verified,
+  unambiguous card; two SIMs are never guessed.
+- The call starts with One UI's APN when that is known for the slot. Otherwise, or when the
+  network refuses it, the APN of the LTE attach follows on the same client. The proxy accepts the attach
   APN in TLV 0x10 of a valid bound WDS `0x00c6` LTE attach-parameters
   indication. If none is cached, it makes the read-only `0x0085` Get LTE
   Attach Parameters query on the selected subscription. WDS `0x00a5` is a
@@ -922,11 +956,11 @@ CommCenter never opens the modem ([Preboot lookup](#native-preboot-lookup-on-24b
 `oneios-tool phone ikernel sync-v54`.
 
 1. In One UI, use an ordinary active SIM and confirm that mobile data works with Wi-Fi off.
-2. With two active SIMs, set `cell-slot=1` or `cell-slot=2` to the slot that has mobile data in
-   One UI. The worker does not guess, and the choice made in iOS is only read on the S26 Ultra.
-   Without the setting iOS shows the network but has no internet (reported 2026-12-26 on an
-   SM-S931B with two SIMs; the slot rule is the cause read from the code, not yet from a log).
-3. Start iOS and check in this order: `native Preboot manifest ready`, `CommCenter using
+2. With two active SIMs nothing has to be set: iOS takes [the data SIM of One UI](#one-uis-data-line). `cell-slot=1`
+   or `2` forces one. Without that rule iOS showed the network but had no internet (reported 2026-12-26 on an
+   SM-S931B with two SIMs; the cause was read from the code, not yet from a log). Mobile data that is off in One UI
+   stays off in iOS, so turn it on first.
+3. Start iOS and check in this order: `mobile data as in One UI`, `native Preboot manifest ready`, `CommCenter using
    Android-managed firmware (live QMI)`, `opens qmux1`, `pdn: PDN up on rmnet_data7`. The
    first one missing names the step that failed.
 4. Load a page with Wi-Fi off. Return to One UI and confirm that its mobile data and an
