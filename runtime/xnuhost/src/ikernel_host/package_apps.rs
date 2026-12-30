@@ -76,6 +76,18 @@ fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes an app's empty mountpoint. A session that was killed leaves its own, and the app would never come back.
+/// remove_dir fails for a mountpoint in use and for a folder with files, and does not follow a link.
+fn fresh_mountpoint(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_dir(path).map_err(|_| e)?;
+            fs::create_dir(path)
+        }
+        made => made,
+    }
+}
+
 impl Views {
     fn new(root: &Path) -> io::Result<Self> {
         if root.canonicalize()? != root {
@@ -138,7 +150,7 @@ impl Views {
         // dpkg may replace the whole bundle directory. Retire only a view this session owns, after the new
         // clone is ready. This leaves the previous view intact when mount preparation fails.
         drop(self.mounts.remove(name));
-        fs::create_dir(&target_path)?;
+        fresh_mountpoint(&target_path)?;
         let target = Target { identity: inode(&fs::symlink_metadata(&target_path)?), path: target_path };
         let mut mount = Session(Vec::new());
         if let Some(detached) = detached {
@@ -333,4 +345,26 @@ pub(super) fn start(config: &Config) -> Option<Apps> {
         }
     };
     Some(Apps { _worker: worker, _views: views })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leftover_empty_mountpoint_is_replaced_and_an_app_is_not() {
+        let dir = std::env::temp_dir().join(format!("oneios-mountpoint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("Sileo.app");
+        fresh_mountpoint(&app).unwrap();
+        fresh_mountpoint(&app).unwrap();
+        fs::write(app.join("Info.plist"), "x").unwrap();
+        assert_eq!(fresh_mountpoint(&app).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(app.join("Info.plist").is_file());
+        let link = dir.join("Link.app");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(fresh_mountpoint(&link).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
