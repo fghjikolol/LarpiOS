@@ -47,6 +47,18 @@ Both the app and computer installers try BusyBox from KernelSU, APatch and Magis
 then Android's `/system/bin/toybox`. They report a failed checksum command separately from a
 mismatch and only extract the staged archive when its SHA-256 matches the original.
 
+Sileo is on the last Home Screen page from the next start, beside OneiOS when that page holds OneiOS alone.
+Its files are in `/var/jb`, and it is at `/Applications` only while a session runs, so iOS's saved app list
+and saved Home pages don't have it. The guest preparation before a start places it once: it pins Sileo in
+`IconState.plist` and `DesiredIconState.plist`, removes LaunchServices' derived `.csstore` files so that iOS
+lists its apps again, and leaves `/var/jb/.oneios_sileo_placed`. Later starts respect an icon that you move or
+remove. **Refresh jailbreak and Sileo**, or turning Jailbreak off, starting iOS and turning it on again, gives
+a lost icon its place back. Host-tested only, not booted.
+
+A session that is killed (a forced restart, for example) leaves Sileo's empty mountpoint in `/Applications`.
+Through 0.1.128 the next session stopped there with `could not mount Sileo.app: File exists`, and Sileo stayed
+away from then on (SM-S931B, 2026-12-26). An empty leftover is now replaced.
+
 Start iOS and open **OneiOS → Apps**. Use **+** to select a local IPA or an HTTPS download, then confirm.
 The tab shows user apps successfully installed from here. Use the Home Screen to delete them.
 Use only unencrypted apps you trust and have permission to install. The importer accepts a single app
@@ -202,7 +214,8 @@ To remove the rootless environment completely, delete `/private/var/jb` and `/pr
 
 Stage the updated Android app, phone tool, iKernel and guest kit. Verify Apps is hidden with an explicit Off.
 With jailbreak enabled, check for `ikernel: uicache: /var/jb/Applications/Sileo.app mounted read-only`.
-Open Sileo, install a trusted test IPA and verify `installation registering` in the iOS log,
+Sileo's icon is on the last Home Screen page after the first unlock. Open Sileo, install a trusted
+test IPA and verify `installation registering` in the iOS log,
 the final `installed` receipt and a successful Home Screen launch.
 
 1. **Stock regression check (`ikernel-jailbreak=0`, default):**

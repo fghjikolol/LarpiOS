@@ -23,6 +23,9 @@ const UICACHE: &str = "/var/jb/usr/bin/uicache";
 const UICACHE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.uicache.plist";
 const PWDB_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.pwdb.plist";
 const PWDB_SCRIPT: &str = include_str!("pwdb.sh");
+const SILEO: &str = "private/var/jb/Applications/Sileo.app";
+/// Sileo has had its place on the Home Screen. Kept with the bootstrap, so a new installation starts over.
+const SILEO_PLACED: &str = "private/var/jb/.oneios_sileo_placed";
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
@@ -77,6 +80,29 @@ fn uicache_enabled(root: &Path, jailbreak: bool) -> Result<bool> {
     Ok(jailbreak
         && optional(&tool)?
             .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && tool.canonicalize().is_ok_and(|p| p == tool)))
+}
+
+/// The bundle identifier of the installed Sileo, which xnuhost mounts at /Applications in a session.
+fn sileo(root: &Path) -> Result<Option<String>> {
+    let app = root.join(SILEO);
+    let info = app.join("Info.plist");
+    if !app.canonicalize().is_ok_and(|p| p == app)
+        || !optional(&info)?.is_some_and(|m| m.is_file() && (1..=1024 * 1024).contains(&m.len()))
+    {
+        return Ok(None);
+    }
+    let info = oneios_fwprep::plistx::unmarshal(&fs::read(info)?).ok();
+    let id = info.as_ref().and_then(|v| v.as_dictionary()).and_then(|d| d.get("CFBundleIdentifier"));
+    Ok(id.and_then(|v| v.as_string()).filter(|id| !id.is_empty()).map(str::to_owned))
+}
+
+/// Sileo is at /Applications only while a session runs. iOS's saved list of apps and its saved Home pages do not have it,
+/// and an app that joins later is not given a place on them. So Sileo is placed once, and iOS lists its apps again.
+fn sileo_to_place(root: &Path, jailbreak: bool) -> Result<Option<String>> {
+    if !jailbreak || optional(&root.join(SILEO_PLACED))?.is_some() {
+        return Ok(None);
+    }
+    sileo(root)
 }
 
 // Setup can change the launchd job without changing the runtime manifest.
@@ -523,7 +549,7 @@ impl Payload {
                 return Ok(false);
             }
         }
-        if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
+        if optional(&root.join(LEGACY_CELL_DATA))?.is_some() || sileo_to_place(root, self.jailbreak)?.is_some() {
             return Ok(false);
         }
         if self.cellular_host == CellularHost::S26Ultra
@@ -652,6 +678,13 @@ impl Payload {
             updates.push((NATIVEMETAL_PUBLISH, 0o644));
         }
         updates.extend(companion_registration(root, &tmp, root, &tmp)?);
+        if let Some(id) = sileo_to_place(root, self.jailbreak)? {
+            oneios_fwprep::data::invalidate_app_registration(root)?;
+            updates.extend(pin_home_icon(root, &tmp, &id)?);
+            fs::create_dir_all(tmp.join(SILEO_PLACED).parent().unwrap())?;
+            fs::write(tmp.join(SILEO_PLACED), b"1\n")?;
+            updates.push((SILEO_PLACED, 0o644));
+        }
         fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
         fs::write(tmp.join(STAMP), &self.stamp)?;
         updates.push((STAMP, 0o600));
@@ -659,6 +692,9 @@ impl Payload {
         oneios_fwprep::data::restore_wallpapers(root)?;
         let mut removals = vec![LEGACY_CELL_DATA];
         removals.extend(self.absent_auth_helpers());
+        if !self.jailbreak {
+            removals.push(SILEO_PLACED); // turned on again, it gets its place back
+        }
         publish(cleanup, root, &updates, &removals)?;
         if self.cellular_host == CellularHost::S26Ultra {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
@@ -705,21 +741,28 @@ fn companion_registration(
     if optional(&previous.join(pack::IKERNEL_APP).join("OneiOS"))?.is_some() {
         return Ok(updates);
     }
+    updates.extend(pin_home_icon(data, tmp, ONEIOS_APP_BUNDLE_ID)?);
+    Ok(updates)
+}
+
+/// Pin an app in the saved Home pages, on top of a pin that this update has already prepared in `tmp`.
+fn pin_home_icon(data: &Path, tmp: &Path, bundle_id: &str) -> Result<Vec<(&'static str, u32)>> {
+    let mut updates = Vec::new();
     for rel in ICON_STATES {
-        let src = data.join(rel);
-        if optional(&src)?.is_none() {
-            continue;
-        }
-        if regular(&src)? > 4 * 1024 * 1024 {
+        let dst = tmp.join(rel);
+        let prepared = optional(&dst)?.is_some();
+        let src = if prepared { dst.clone() } else { data.join(rel) };
+        if optional(&src)?.is_none() || regular(&src)? > 4 * 1024 * 1024 {
             continue;
         }
         let raw = fs::read(src)?;
-        let Ok(pinned) = pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID) else { continue };
+        let Ok(pinned) = pin_bundle_in_icon_state(&raw, bundle_id) else { continue };
         if pinned != raw {
-            let dst = tmp.join(rel);
             fs::create_dir_all(dst.parent().unwrap())?;
             fs::write(dst, pinned)?;
-            updates.push((rel, 0o644));
+            if !prepared {
+                updates.push((rel, 0o644));
+            }
         }
     }
     Ok(updates)
@@ -1409,6 +1452,57 @@ mod tests {
         assert!(companion_registration(&root, &tmp, &root, &tmp).unwrap().is_empty());
         assert!(!root.join(LS).exists());
         assert!(!tmp.join(ICON_STATES[0]).exists());
+    }
+
+    #[test]
+    fn sileo_gets_its_place_on_the_home_screen_once() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, s, strs, unmarshal};
+        let (stage, _guard) = super::super::tests::fixture();
+        let work = setup_work(&stage);
+        let tmp = work.path().join("new");
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let mut pages = strs(&[]);
+        pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
+        let raw = marshal_binary(&dict([("iconLists", pages)])).unwrap();
+        member(&root, ICON_STATES[0], &raw);
+        let payload = |jailbreak| Payload {
+            files: Vec::new(),
+            stamp: "runtime".into(),
+            camera_zoom: false,
+            cellular_host: CellularHost::Other,
+            native_cellular: false,
+            jailbreak,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, b"runtime");
+        // Jailbreak on without Sileo, or with a broken one: nothing to place, and no refresh at every start.
+        assert!(payload(true).current(&root).unwrap());
+        let info = format!("{SILEO}/Info.plist");
+        member(&root, &info, b"broken");
+        assert!(payload(true).current(&root).unwrap());
+        member(&root, &info, &marshal_binary(&dict([("CFBundleIdentifier", s("org.coolstar.SileoStore"))])).unwrap());
+        assert!(payload(false).current(&root).unwrap());
+        assert!(!payload(true).current(&root).unwrap());
+        let id = sileo_to_place(&root, true).unwrap().unwrap();
+        // In the update that also brings OneiOS.app, both share the new page and the file is published once.
+        let mut updates = pin_home_icon(&root, &tmp, ONEIOS_APP_BUNDLE_ID).unwrap();
+        updates.extend(pin_home_icon(&root, &tmp, &id).unwrap());
+        assert_eq!(updates, [(ICON_STATES[0], 0o644)]);
+        let state = unmarshal(&fs::read(tmp.join(ICON_STATES[0])).unwrap()).unwrap();
+        let pages = state.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
+        assert_eq!(pages[..], [strs(&["com.apple.Preferences"]), strs(&[ONEIOS_APP_BUNDLE_ID, &id])]);
+        assert_eq!(fs::read(root.join(ICON_STATES[0])).unwrap(), raw);
+        // Placed: a user who then moves or removes the icon keeps that choice.
+        member(&root, SILEO_PLACED, b"1\n");
+        assert_eq!(sileo_to_place(&root, true).unwrap(), None);
+        assert!(payload(true).current(&root).unwrap());
+        // A Sileo behind a link is not ours to place.
+        fs::remove_file(root.join(SILEO_PLACED)).unwrap();
+        fs::rename(root.join(SILEO), root.join("private/var/jb/elsewhere")).unwrap();
+        symlink("../elsewhere", root.join(SILEO)).unwrap();
+        assert!(payload(true).current(&root).unwrap());
     }
 
     #[test]

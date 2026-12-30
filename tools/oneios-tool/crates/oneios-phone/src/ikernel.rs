@@ -1032,6 +1032,8 @@ if [ -d "$jb" ] && [ "$replace" = 0 ]; then
     installing="$items"
     for rel in $installing; do mv "$tmp/$rel" "$jb/$rel"; done
     installing= restoring= created=
+    # Asked for by the user: a Sileo that the Home Screen lost gets its place back.
+    rm -f "$jb/.oneios_sileo_placed"
     echo "refreshed $apps with registration tools, kept installed packages"
 else
     if [ -d "$jb" ]; then
@@ -3444,11 +3446,12 @@ pub fn sync_v54_oneios_app_post_script() -> &'static str {
      echo '@@ONEIOS_APP_STAGED'\n"
 }
 
-/// Adds `bundle_id` on a new last Home Screen page, so existing icons and widgets keep their slots.
+/// Adds `bundle_id` on a new last Home Screen page, so existing icons and widgets keep their slots. A last page that
+/// holds OneiOS.app alone is such a page: the next app goes beside it.
 /// If the app is already placed (including the Dock or a folder) or no pages have been saved, returns the original
 /// bytes. Preserves the binary or XML encoding.
 pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>> {
-    use oneios_fwprep::plistx::{marshal_binary, marshal_xml_indent, strs, unmarshal};
+    use oneios_fwprep::plistx::{marshal_binary, marshal_xml_indent, s, strs, unmarshal};
 
     let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading IconState.plist: {e}"))?;
     let root = plist.as_dictionary_mut().context("IconState.plist root must be a dictionary")?;
@@ -3471,7 +3474,10 @@ pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>
     if pages.iter().any(|page| page.as_array().is_none()) {
         bail!("IconState.plist pages must be arrays");
     }
-    pages.push(strs(&[bundle_id]));
+    match pages.last_mut().and_then(|page| page.as_array_mut()) {
+        Some(page) if page.len() == 1 && page[0].as_string() == Some(ONEIOS_APP_BUNDLE_ID) => page.push(s(bundle_id)),
+        _ => pages.push(strs(&[bundle_id])),
+    }
 
     if bytes.starts_with(b"bplist") {
         marshal_binary(&plist).map_err(|e| anyhow!("encoding IconState.plist: {e}"))
@@ -4646,7 +4652,10 @@ esac
                 fs::write(f.jb.join(rel), "old").unwrap();
             }
             fs::rename(f.top.join("app"), f.src.join(INSTALLER)).unwrap();
+            // guest.rs, SILEO_PLACED: the next start gives Sileo its place on the Home Screen again.
+            fs::write(f.jb.join(".oneios_sileo_placed"), "1").unwrap();
             assert!(f.run(false, "").unwrap().contains("kept installed packages"));
+            assert!(!f.jb.join(".oneios_sileo_placed").exists());
             assert!(!f.jb.join(LEGACY).exists());
             assert_eq!(f.read("usr/bin/ldid"), "new");
             for rel in keep {
@@ -5972,6 +5981,15 @@ identity-udid-version=2
             assert_eq!(pages.pop().unwrap(), strs(&[ONEIOS_APP_BUNDLE_ID]));
             assert_eq!(parsed, root, "every existing page and widget keeps its position and metadata");
             assert_eq!(pin_bundle_in_icon_state(&pinned, ONEIOS_APP_BUNDLE_ID).unwrap(), pinned);
+            // The page made for OneiOS.app takes the next app. A page of the user's never does.
+            let both = pin_bundle_in_icon_state(&pinned, "org.example.Second").unwrap();
+            let mut parsed = unmarshal(&both).unwrap();
+            let pages = parsed.as_dictionary_mut().unwrap().get_mut("iconLists").unwrap().as_array_mut().unwrap();
+            assert_eq!(pages.pop().unwrap(), strs(&[ONEIOS_APP_BUNDLE_ID, "org.example.Second"]));
+            assert_eq!(parsed, root);
+            let third = unmarshal(&pin_bundle_in_icon_state(&both, "org.example.Third").unwrap()).unwrap();
+            let pages = third.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
+            assert_eq!((pages.len(), pages.last()), (4, Some(&strs(&["org.example.Third"]))));
         }
     }
 
