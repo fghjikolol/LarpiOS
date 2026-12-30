@@ -23,6 +23,7 @@ import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.core.model.OneiosUpdates
 import com.fahadali.oneos.core.root.OneiosFlow
+import com.fahadali.oneos.core.root.OneiosNativeKit
 import com.fahadali.oneos.core.root.OneiosStatus
 import com.fahadali.oneos.core.root.OneiosSteps
 import com.fahadali.oneos.core.root.OneiosSteps.Home
@@ -163,7 +164,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
     private fun showsStandaloneProgress(s: OneiosJob.State): Boolean = when (s.job) {
         OneiosFlow.Job.CHECK, OneiosFlow.Job.REPAIR_IKERNEL, OneiosFlow.Job.UPDATE_IKERNEL,
         OneiosFlow.Job.REMOVE_OLD_IOS, OneiosFlow.Job.PREPARE_MACOS, OneiosFlow.Job.GUNYAH_PREPARE,
-        OneiosFlow.Job.GUNYAH_RESET, OneiosFlow.Job.CLEAN_STORAGE -> true
+        OneiosFlow.Job.GUNYAH_RESET, OneiosFlow.Job.CLEAN_STORAGE, OneiosFlow.Job.SAPD_KIT -> true
         null -> s.waitingFor != null
         else -> false
     }
@@ -359,6 +360,9 @@ class OneiosActivity : EdgeToEdgeActivity() {
         if (idle && s.failed && problem != null && (st?.sessionOpen == true || s.offered == false ||
                 (gpu != null && OneiosGpuSupport.metalRefusal(problem.detail) == null))) {
             OneiosErrors.row(this, state, OneiosErrors.root(this, s, problem), fix(problem))
+        }
+        if (idle && !s.failed && s.last == OneiosFlow.Job.SAPD_KIT && s.message != null) {
+            PrebootCards.row(state, getString(R.string.oneios_sapd_import_done), s.message)
         }
         if (idle && s.addonIssue != null) {
             val issue = OneiosFailure(getString(R.string.oneios_error_addons), s.addonIssue, getString(R.string.oneios_error_addons_hint))
@@ -681,6 +685,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         item(M_PAUSE, if (UpdateCheck.paused(this)) R.string.updates_resume_title else R.string.updates_pause_title)
         if (st?.image != null && st.runtime != null) item(M_COREFP, R.string.oneios_corefp, enabled = idle)
         if (st?.image != null && st.runtime != null) item(M_PATCHES, R.string.oneios_patches_menu)
+        if (st?.hasIosInstallation == true && st.runtime != null) item(M_SAPD, R.string.oneios_sapd_import, enabled = idle && OneiosNativeKit.canImport(st))
         if (st?.hostedKernelActive == true && st.imageKernel?.hasFallback == true) item(M_KERNEL_RESTORE, R.string.oneios_kernel_restore, enabled = idle)
         if (st?.hostedKernelActive == true && st.runtime != null) item(M_KERNELCACHE, R.string.oneios_kernel_kernelcache, enabled = idle)
         if (st?.staged == true) item(M_REMOVE, R.string.oneios_remove, enabled = idle && !st.sessionOpen)
@@ -696,6 +701,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
             M_PAUSE -> askPause()
             M_COREFP -> OneiosActions.confirmCorefp(this)
             M_PATCHES -> startActivity(OneiosPatchesActivity.intent(this))
+            M_SAPD -> OneiosActions.confirmSapdImport(this)
             M_KERNEL_RESTORE -> OneiosActions.confirmRestoreKernel(this)
             M_KERNELCACHE -> picker.pickKernelcache()
             M_REMOVE -> OneiosActions.confirmRemove(this)
@@ -715,6 +721,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         private const val M_COREFP = 12
         private const val M_PATCHES = 13
         private const val M_PAUSE = 14
+        private const val M_SAPD = 15
 
         fun intent(ctx: android.content.Context): Intent = Intent(ctx, OneiosActivity::class.java)
     }

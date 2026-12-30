@@ -1866,9 +1866,20 @@ EOF
             die "could not replace $k_dir with refreshed SAPD kit"
         }
     fi
+    # The tool goes on without this one file and says so only here; iCloud refuses a sign-in without it.
+    # The kit that is there may have it: it goes along (the tool checks its SHA-256 at each start of iOS).
+    k_note=0
+    if grep -q "no arm64 AppleAccount" "$X/tool.err" 2>/dev/null; then
+        k_note=1
+        k_icloud=sapd-home/fp-engines/AppleAccount_26A434
+        if [ "$k_had" = 1 ] && [ -f "$X/old/$k_icloud" ] && [ ! -L "$X/old/$k_icloud" ]; then
+            mkdir -p "$k_dir/${k_icloud%/*}" && mv "$X/old/$k_icloud" "$k_dir/$k_icloud" && k_note=0
+        fi
+    fi
     rm -rf "$X"
     [ -n "$T" ] || sync
     say "@@RESULT kit placed $k_n files in ${k_dir#$STAGE/}"
+    [ "$k_note" = 0 ] || say "@@RESULT kit-note no-icloud"
     say "@@OK sapd-kit"
 }
 

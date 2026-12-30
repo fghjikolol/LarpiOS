@@ -9,6 +9,41 @@ import java.io.IOException
 object OneiosNativeKit {
     private val pieces = listOf("sapd-service", "sapd-mescal", "sapd-assets")
 
+    /** Whether the kit can be fetched now: iOS is installed, its runtime is there and no session is open. */
+    fun canImport(status: OneiosStatus): Boolean = status.guestOs == OneiosStatus.GUEST_OS_IOS &&
+        status.engine != OneiosEngine.GUNYAH && status.hasIosInstallation && status.runtime?.placeholder == false &&
+        !status.sessionOpen && !status.sessionReturning && !status.checking
+
+    /**
+     * The newest kit from GitHub because the user asked for it, over the one that is there. Native iKernel reads the kit
+     * beside the image. It goes into the image set as well when hosted XNU runs, or when the set carries a SAPD service
+     * of its own, which iKernel would use before the kit. A native installation needs no image set at all.
+     * Root keeps the old kit when the new one cannot be fetched or checked.
+     */
+    fun importKit(status: OneiosStatus, root: (OneiosRoot.Verb, List<String>) -> List<String>): String {
+        if (!canImport(status)) throw IOException("The SAPD kit needs an installed iOS, its runtime and no open session.")
+        val results = root(OneiosRoot.Verb.SAPD_KIT, listOf(OneiosRoot.SAPD_KIT_DIR, "replace"))
+        val count = results.singleOrNull { it.startsWith("kit placed ") }?.removePrefix("kit placed ")?.substringBefore(' ')
+            ?: throw IOException(OneiosPatches.notPlaced(results) ?: "The SAPD kit download was not confirmed.")
+        val lines = mutableListOf("The newest SAPD kit from GitHub is installed ($count files). iOS uses it from its next start.")
+        if ("kit-note no-icloud" in results) {
+            lines += "Its iCloud part could not be downloaded from Apple, and iCloud sign-in is refused without it. Import the kit again later."
+        }
+        if (status.image != null) {
+            val report = OneiosPatches.parse(root(OneiosRoot.Verb.PATCHES, emptyList()))
+                ?: throw IOException("The kit was downloaded, but what the image set carries could not be read.")
+            val fromKit = report.item("sapd-service")?.detail?.startsWith("sapd-kit/") == true
+            if (status.engine != OneiosEngine.IKERNEL || !fromKit) {
+                val placed = root(OneiosRoot.Verb.SAPD_PLACE, listOf(OneiosRoot.SAPD_KIT_DIR))
+                OneiosPatches.notPlaced(placed)?.let { throw IOException(it) }
+            }
+            if (report.item("conf")?.state == State.MISSING) {
+                lines += "SAPD or its add-on is turned off in Switches, so iOS will not start it."
+            }
+        }
+        return lines.joinToString(" ")
+    }
+
     /**
      * Use root's current status on the staging worker. Phone-built images have no file-picker receipt.
      * The caller reports optional failures separately from the completed runtime or image installation.

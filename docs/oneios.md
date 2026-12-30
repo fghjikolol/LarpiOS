@@ -679,6 +679,12 @@ reuses OneOS's One UI layouts and components:
   plug-ins), Apple Music's FairPlay kit is placed when Apple Music is installed (never auto-downloading from APKPure
   without user consent), and the SAPD kit is fetched and placed. A refusal is reported in the staging result instead
   of failing it, so an update's features work out of the box.
+- **Import the SAPD kit from GitHub** (the iOS page's menu and Patches) fetches the newest `sapd-kit-*` release over
+  the kit that is there (`sapd-kit <dir> replace`), also on a native installation without an image set, which the
+  automatic checks skip. It goes into the image set as well (`sapd-place`) for Hosted XNU, or when the set carries a
+  SAPD service of its own. Root keeps the old kit when the fetch or a check fails, and keeps its iCloud signer
+  (`AppleAccount_26A434`) when Apple's server does not give a new one; without any, the result says that iCloud
+  sign-in is refused. It works while automatic updates are paused. Host-tested only, not tried on a phone.
 - **Native services on phone-built images** ([OneiOS #468](https://github.com/akshaynexus/OneiOS/issues/468)).
   A completed image build and a runtime update use root's current status to recognize a stopped
   24B156 or 24C69 iKernel installation even without a file-picker receipt. When the verified

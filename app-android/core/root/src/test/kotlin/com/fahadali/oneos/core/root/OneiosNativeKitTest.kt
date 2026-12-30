@@ -158,4 +158,65 @@ class OneiosNativeKitTest {
             )
         }
     }
+
+    // iOS 27.3 alone in the native root, without an image set beside it.
+    private val nativeOnly = installed.copy(image = null, nativeVersion = "27.3", nativeBuild = "24C69")
+
+    private fun importKit(st: OneiosStatus, kit: List<String>, patches: List<String> = report()): Pair<String, List<Verb>> {
+        val calls = mutableListOf<Verb>()
+        val text = OneiosNativeKit.importKit(st) { verb, args ->
+            calls += verb
+            when (verb) {
+                Verb.SAPD_KIT -> kit.also { assertEquals(listOf(OneiosRoot.SAPD_KIT_DIR, "replace"), args) }
+                Verb.PATCHES -> patches
+                Verb.SAPD_PLACE -> listOf("sapd placed kernel.kc.gpuaddon 1").also { assertEquals(listOf(OneiosRoot.SAPD_KIT_DIR), args) }
+                else -> error("unexpected $verb")
+            }
+        }
+        return text to calls
+    }
+
+    @Test
+    fun askedImportGoesWhereTheSessionReadsIt() {
+        val kit = listOf("kit placed 16 files in sapd-kit")
+        fun service(detail: String) = report().map { if (it.startsWith("patch sapd-service ")) "patch sapd-service applied $detail" else it }
+        val fromKit = service("sapd-kit/sapd-ios is staged for native iKernel")
+        val fromImage = service("image/kernel.kc.gpuaddon carries sapd")
+        // A native installation without an image: the kit alone, and nothing asks for a set that is not there.
+        val (text, calls) = importKit(nativeOnly, kit)
+        assertTrue(text, "(16 files)" in text && "iCloud" !in text)
+        assertEquals(listOf(Verb.SAPD_KIT), calls)
+        // iKernel beside an image: into the image only when that carries a service iKernel would use first.
+        assertEquals(listOf(Verb.SAPD_KIT, Verb.PATCHES), importKit(installed, kit, fromKit).second)
+        assertEquals(listOf(Verb.SAPD_KIT, Verb.PATCHES, Verb.SAPD_PLACE), importKit(installed, kit, fromImage).second)
+        // Hosted XNU reads the image alone.
+        assertEquals(
+            listOf(Verb.SAPD_KIT, Verb.PATCHES, Verb.SAPD_PLACE),
+            importKit(installed.copy(engine = OneiosEngine.XNU), kit, fromKit).second,
+        )
+    }
+
+    @Test
+    fun askedImportSaysWhatWillNotWork() {
+        val kit = listOf("kit placed 15 files in sapd-kit", "kit-note no-icloud")
+        assertTrue("iCloud sign-in is refused" in importKit(nativeOnly, kit).first)
+        val off = report("conf" to "missing")
+        assertTrue("turned off in Switches" in importKit(installed, kit, off).first)
+        for (none in listOf(listOf("kit none no kit release"), emptyList())) {
+            assertTrue(runCatching { importKit(nativeOnly, none) }.exceptionOrNull() is IOException)
+        }
+    }
+
+    @Test
+    fun askedImportNeedsAStoppedIosWithItsRuntime() {
+        assertTrue(OneiosNativeKit.canImport(nativeOnly) && OneiosNativeKit.canImport(installed))
+        for (st in listOf(
+            installed.copy(image = null), nativeOnly.copy(runtime = null), nativeOnly.copy(sessionOpen = true),
+            nativeOnly.copy(checking = true),
+            installed.copy(engine = OneiosEngine.GUNYAH), installed.copy(runtime = installed.runtime!!.copy(placeholder = true)),
+        )) {
+            assertTrue(!OneiosNativeKit.canImport(st))
+            assertTrue(runCatching { OneiosNativeKit.importKit(st) { verb, _ -> error("unexpected $verb") } }.exceptionOrNull() is IOException)
+        }
+    }
 }

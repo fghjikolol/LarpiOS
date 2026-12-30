@@ -656,6 +656,15 @@ internal object OneiosActions {
             .setPositiveButton(R.string.oneios_patches_addon_run) { _, _ -> OneiosJob.mergeAddon(a) }.show()
     }
 
+    /** The newest SAPD kit from GitHub over the installed one ([OneiosJob.importSapdKit]), asked first. */
+    fun confirmSapdImport(a: AppCompatActivity) {
+        if (OneiosJob.state.busy || OneiosToolJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_sapd_import)
+        AlertDialog.Builder(a).setTitle(R.string.oneios_sapd_import)
+            .setMessage(R.string.oneios_sapd_import_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_sapd_import_run) { _, _ -> OneiosJob.importSapdKit(a) }.show()
+    }
+
     /**
      * The SAPD kit fetched into the stage and placed in the image set ([OneiosJob.placeSapd]; root's `sapd-kit`
      * and `sapd-place`), asked first: the dialog says what is fetched and which three files change.

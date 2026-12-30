@@ -1221,13 +1221,13 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
     }
 
     /**
-     * The SAPD kit into a folder of the stage (root's `sapd-kit`, the staged runtime's `oneios-tool sapd
-     * kit-fetch`), without placing it: every file line is checked by root against what the tool wrote.
+     * The newest SAPD kit from OneiOS's GitHub releases, asked for by the user ([OneiosNativeKit.importKit]): also over a
+     * kit that is there, and on a native installation without an image set. Pausing automatic updates does not stop it.
      */
-    fun fetchSapdKit(ctx: Context) =
-        job(ctx, Phase.STAGING, OneiosFlow.Job.SAPD_KIT, "Fetching the SAPD kit…") { app ->
-            val kit = placement(root(app, OneiosRoot.Verb.SAPD_KIT, listOf(OneiosRoot.SAPD_KIT_DIR, "replace")))
-            kit.reply.results.lastOrNull { it.startsWith("kit ") } ?: "The SAPD kit was fetched."
+    fun importSapdKit(ctx: Context) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.SAPD_KIT, "Fetching the SAPD kit from GitHub…") { app ->
+            patchesRead = null // A stale row would offer the kit again.
+            OneiosNativeKit.importKit(readStatus(app)) { verb, args -> must(root(app, verb, args)).reply.results }
         }
 
     /**
