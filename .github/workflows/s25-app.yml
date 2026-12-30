@@ -40,7 +40,7 @@ jobs:
       - name: Tests of the paused updates
         working-directory: app-android
         run: |
-          ./gradlew --console=plain :core:root:testDebugUnitTest --tests '*OneiosStepsTest*' \
+          ./gradlew --console=plain :core:root:testDebugUnitTest --tests '*OneiosStepsTest*' --tests '*OneiosNativeKitTest*' --tests '*OneiosScriptTest.sapdKit*' \
             :core:model:test --tests '*OneiosUpdatesTest*' --tests '*OneiosChangelogAndUpdaterTest*'
       - name: Sileo and its tools
         env:
