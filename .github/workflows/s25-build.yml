@@ -116,6 +116,7 @@ jobs:
       - name: Pinned references
         run: scripts/setup/get-references.sh virglrenderer XnuPrelink
       - name: Test the changes
+        timeout-minutes: 30
         run: |
           sh runtime/tests/pdn.sh
           sh runtime/scripts/test-cpu-cap.sh
