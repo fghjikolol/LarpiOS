@@ -67,7 +67,9 @@ new_fixture() {
     cp "$RETURN" "$STAGE/oneios_return.sh"
     chmod 700 "$STAGE/oneios_return.sh"
 
-    # Simulated clock in tenths of a second; sleep advances it without wall-clock waiting.
+    # Simulated clock in tenths of a second; sleep advances it without wall-clock waiting. The return and its guard sleep
+    # at the same time: each puts a finished file in place, so that nobody reads half a number or mixes two (a clock
+    # with two numbers in it never went on, and the return waited for ever).
     echo 1000 > "$FIXTURE/state/clock_ds"
     cat > "$FIXTURE/bin/now" <<'FAKE_NOW'
 #!/bin/sh
@@ -84,7 +86,7 @@ if [ "$1" = 0.5 ] && [ -e "$t/state/composer_ready" ] && [ ! -e "$t/state/sf_sta
 fi
 ds=$(cat "$t/state/clock_ds" 2>/dev/null || echo 1000)
 add=$(awk -v s="${1:-1}" 'BEGIN { v = int(s * 10 + 0.5); if (v < 1) v = 1; print v }')
-echo $((ds + add)) > "$t/state/clock_ds"
+echo $((ds + add)) > "$t/state/clock_ds.$$" && mv -f "$t/state/clock_ds.$$" "$t/state/clock_ds"
 FAKE_SLEEP
     cat > "$FIXTURE/bin/kill" <<'FAKE_KILL'
 #!/bin/sh
