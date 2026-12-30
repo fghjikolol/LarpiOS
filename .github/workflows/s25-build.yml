@@ -12,10 +12,10 @@ concurrency:
   group: s25-${{ github.ref }}
   cancel-in-progress: true
 env:
-  BASE: 0.1.125
-  BASE_SHA256: 757c5f31f5c23507660f3c8002c728942b7efe6d0d7ca2d7ca5c6381c68bbc1f
-  # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.125.
-  VERSION: 0.1.125.2-s25.1
+  BASE: 0.1.128
+  BASE_SHA256: ebd4b249b9d462ee473150d58f519068a7d51edb74f935be60ccc8799b13c3e1
+  # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.128.
+  VERSION: 0.1.128.1-s25.1
   CARGO_INCREMENTAL: '0'
 defaults:
   run:
@@ -123,9 +123,11 @@ jobs:
           sh runtime/scripts/test-gunyah-engine.sh
           sh runtime/scripts/test-data-line.sh
           sh userland/tests/host.sh
-          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost -p oneios-switches -p onecell -p onebridges \
-            -p oneencoder --lib -- \
-            cell baseband pdn slot base_s25 switch catalog perf nap low_power boost radio thermal codec panel hw decoder
+          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost -p oneios-switches -p onecell -p onecell-parse \
+            -p onebridges -p oneencoder --lib -- \
+            cell baseband pdn line slot base_s25 switch catalog perf nap low_power boost radio thermal codec panel hw decoder \
+            package_apps
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- sim cellular prepare_v54 host
           cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- proc::tests frame_pace hostlink
       - name: Unpack the official package
         run: .github/scripts/s25-official.sh "$RUNNER_TEMP/official"
@@ -246,12 +248,13 @@ jobs:
           put "$parts/programs/switches.json" lib/switches.json
           # The words of what this build is for.
           word() { grep -aqF -- "$2" "$stage/$1" || fail "$1 does not say $2"; }
-          for w in cell-slot 'S25 (SM-S931)' perf-mode still-screen-fps screen-off-saver screen-off-nap low_power; do
+          for w in cell-slot 'S25 (SM-S931)' 'mobile data as in One UI' "One UI's APN" 'the host keeps the bearer' perf-mode \
+            still-screen-fps screen-off-saver screen-off-nap low_power; do
             word bin/xnuhost "$w"
           done
           word bin/ikernel 'no Low Power Mode watch in this session'
-          for w in charge-heat-limit perf-mode; do word bin/oneios-tool "$w"; done
-          for w in charge_step nap_step mode_tick; do word scripts/oneios_switch.sh "$w"; done
+          for w in charge-heat-limit perf-mode preferapn oneios_sileo_placed s25-cell-on; do word bin/oneios-tool "$w"; done
+          for w in charge_step nap_step mode_tick data_line_save; do word scripts/oneios_switch.sh "$w"; done
           word scripts/oneios_return.sh charge_restore
           word "$guest/Applications/OneiOS.app/OneiOS" 'Naps with Screen Off'
           word "$guest/usr/local/lib/liboneios-boot-guard.dylib" ONEIOS_LOW_POWER_WATCH
