@@ -69,7 +69,9 @@ static int fake_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *err)
     return 0;
 }
 
-static int fake_start(qmi_client *c, int profile, const char *apn, int family, qmi_wds_started *out, uint16_t *err) {
+static const qmi_wds_login *expected_login;                  // of the APN in start_apn_override
+static int fake_start(qmi_client *c, int profile, const char *apn, const qmi_wds_login *login, int family, qmi_wds_started *out,
+                      uint16_t *err) {
     assert(c == client_token && !profile && !family && err);
     if (refused_apn && !strcmp(apn, refused_apn)) {
         *err = 0x0e;
@@ -78,6 +80,9 @@ static int fake_start(qmi_client *c, int profile, const char *apn, int family, q
         signal_count(&refusals);
         return -EREMOTEIO;
     }
+    if (expected_login) assert(login && login->auth == expected_login->auth && !strcmp(login->user, expected_login->user) &&
+                               !strcmp(login->password, expected_login->password));
+    else assert(!login || !login->auth);
     assert(!strcmp(apn, start_apn_override ? start_apn_override : (subscription ? "internet" : "broadband")));
     pthread_mutex_lock(&lock);
     out->handle = ++starts;
@@ -587,10 +592,13 @@ static void test_one_ui_line(void) {
     unsigned start_base = starts, stop_base = stops, apply_base = applies, query_base = queries, refuse_base = refusals;
     br_pdn *p = br_pdn_create("/mock", true, true, 0);
     assert(p);
-    br_pdn_prefer(p, 2, "v-internet");
+    static const qmi_wds_login login = { 1, "mms", "secret" };
+    br_pdn_prefer(p, 2, "v-internet", 1, "mms", "secret");
     start_apn_override = "v-internet";
+    expected_login = &login;
     br_pdn_update_slot_map(p, 1, 2, false);
     wait_for(&applies, apply_base + 1);
+    expected_login = NULL;                                  // no other APN gets One UI's login
     assert(subscription == 1 && starts == start_base + 1 && queries == query_base);
     // The attach APN that iOS's own client hears later is kept, and leaves the live call alone.
     pthread_mutex_lock(&p->mu);
@@ -634,11 +642,18 @@ static void test_one_ui_line(void) {
     // Neither a slot nor a name that cannot be one.
     p = br_pdn_create("/mock", true, true, 0);
     assert(p);
-    br_pdn_prefer(p, 3, "internet");
-    br_pdn_prefer(p, 0, "internet");
-    assert(!p->line_slot && !p->line_apn[0]);
-    br_pdn_prefer(p, 1, "bad..apn");
-    assert(p->line_slot == 1 && !p->line_apn[0]);
+    br_pdn_prefer(p, 3, "internet", 0, NULL, NULL);
+    br_pdn_prefer(p, 0, "internet", 0, NULL, NULL);
+    assert(!p->line_slot && !p->line.apn[0]);
+    br_pdn_prefer(p, 1, "bad..apn", 1, "mms", "secret");
+    assert(p->line_slot == 1 && !p->line.apn[0] && !p->line.login.auth);
+    char endless[200];
+    memset(endless, 'x', sizeof endless);
+    endless[sizeof endless - 1] = 0;
+    br_pdn_prefer(p, 1, "internet", 4, "mms", "secret");
+    assert(!strcmp(p->line.apn, "internet") && !p->line.login.auth);
+    br_pdn_prefer(p, 1, "internet", 3, endless, "secret");
+    assert(!p->line.login.auth);
     br_pdn_destroy(p);
 }
 

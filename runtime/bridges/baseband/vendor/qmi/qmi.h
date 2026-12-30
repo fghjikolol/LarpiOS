@@ -211,8 +211,10 @@ int qmi_voice_dtmf(qmi_client *c, int call_id, char digit, bool start, uint16_t 
 int qmi_voice_decode_calls(const qmi_msg *m, qmi_voice_calls *out);
 
 // WDS. profile_index > 0: the 3GPP profile of that index; apn: an APN instead; ip_family 4, 6 or 8 (unspecified), 0: not sent.
+// login: the APN's own (NULL, or auth 0: none); auth 1 PAP, 2 CHAP, 3 either.
 typedef struct { uint32_t handle; uint16_t end_reason, verbose_type; int verbose_reason; bool have_reason; } qmi_wds_started;
-int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int ip_family, qmi_wds_started *out, uint16_t *qmi_err);
+typedef struct { uint8_t auth; char user[128], password[128]; } qmi_wds_login;
+int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, const qmi_wds_login *login, int ip_family, qmi_wds_started *out, uint16_t *qmi_err);
 int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err);
 // After it gave -ETIMEDOUT: the same request's late answer. A call that is already gone counts as stopped.
 int qmi_wds_stop_network_late(qmi_client *c, int timeout_ms, uint16_t *qmi_err);

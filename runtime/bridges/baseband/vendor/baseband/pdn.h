@@ -13,8 +13,8 @@ br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned sl
 br_pdn *br_pdn_create_with_apn(const char *scratch, const char *fallback_apn, bool radio, bool enabled, unsigned slot);
 void br_pdn_destroy(br_pdn *p);
 // One UI's own data line: the slot that automatic selection (slot 0) takes while its card is ready, and the APN that
-// is tried first on that slot (NULL: not known).
-void br_pdn_prefer(br_pdn *p, unsigned slot, const char *apn);
+// is tried first on that slot (NULL: not known), with its login (auth 1 PAP, 2 CHAP, 3 either; 0: none).
+void br_pdn_prefer(br_pdn *p, unsigned slot, const char *apn, unsigned auth, const char *user, const char *password);
 void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot);
 void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary_slot, bool sole);
 void br_pdn_invalidate_attach(br_pdn *p, int sub, unsigned slot);

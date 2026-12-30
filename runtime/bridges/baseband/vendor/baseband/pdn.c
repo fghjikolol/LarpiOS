@@ -37,6 +37,12 @@ struct attach {
     char apn[APN_SIZE];
 };
 
+// How One UI calls on its data SIM.
+struct line {
+    char apn[APN_SIZE];
+    qmi_wds_login login;
+};
+
 struct br_pdn {
     pthread_mutex_t mu;
     pthread_cond_t changed;
@@ -45,11 +51,11 @@ struct br_pdn {
     char *scratch;
     char fallback_apn[APN_SIZE];
     unsigned slot, line_slot;
-    char line_apn[APN_SIZE];
+    struct line line;
     struct attach by_slot[2];
     bool radio, enabled, guest, stopping, busy, release_failed, release_pending, slot_map_verified;
     bool guest_reported;
-    bool line_up; // the live call runs on line_apn
+    bool line_up; // the live call runs on One UI's APN
     int active_sub;
     unsigned active_slot;
     uint64_t epoch;
@@ -174,14 +180,14 @@ static bool late_release(br_pdn *p, qmi_client *c, uint16_t *err) {
 // StartNetwork with One UI's APN, which carries the phone's internet already, else with the one of the LTE attach
 // (on some networks that one serves calls only, and 5G has none), else with the configured one. 0 once the modem
 // has started the call; *step names what failed.
-static int start_call(br_pdn *p, uint64_t epoch, qmi_client *c, const struct attach *a, const char *line,
+static int start_call(br_pdn *p, uint64_t epoch, qmi_client *c, const struct attach *a, const struct line *line,
                       qmi_wds_started *handle, uint16_t *err, const char **step) {
     static const char *const from[] = { "One UI's APN", "the attach APN", "native-cellular-apn" };
     char queried[APN_SIZE];
     const char *tried[3] = {0};
     int rc = -ENOENT;
     for (unsigned i = 0; i < 3; ++i) {
-        const char *apn = i == 0 ? line : i == 1 ? a->apn : p->fallback_apn;
+        const char *apn = i == 0 ? line->apn : i == 1 ? a->apn : p->fallback_apn;
         if (i == 1 && !apn[0]) {
             uint16_t query_error = 0;
             *step = "GetLTEAttachParameters";
@@ -199,7 +205,7 @@ static int start_call(br_pdn *p, uint64_t epoch, qmi_client *c, const struct att
         tried[i] = apn;
         *step = "StartNetwork";
         if (cancelled(p, epoch, 0)) return -ECANCELED;
-        rc = qmi_wds_start_network(c, 0, apn, 0, handle, err);
+        rc = qmi_wds_start_network(c, 0, apn, i == 0 ? &line->login : NULL, 0, handle, err);
         if (!rc) {
             pthread_mutex_lock(&p->mu);
             p->line_up = i == 0;
@@ -275,7 +281,7 @@ static enum call_end watch_call(br_pdn *p, uint64_t epoch, qmi_client *c, bool *
     }
 }
 
-static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a, const char *line) {
+static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a, const struct line *line) {
     unsigned failures = 0;
     for (int delay = 0;; delay = failures ? retry_delay(failures) : PDN_RECONNECT) {
         if (cancelled(p, epoch, delay)) return;
@@ -365,10 +371,10 @@ static void *pdn_thread(void *opaque) {
         p->busy = true;
         p->active_sub = a->sub;
         p->active_slot = (unsigned)(a - p->by_slot) + 1;
-        char line[APN_SIZE] = "";
-        if (p->active_slot == p->line_slot) memcpy(line, p->line_apn, sizeof line);
+        struct line line = {0};
+        if (p->active_slot == p->line_slot) line = p->line;
         pthread_mutex_unlock(&p->mu);
-        host_call(p, done, &current, line);
+        host_call(p, done, &current, &line);
         pthread_mutex_lock(&p->mu);
         p->busy = p->line_up = false;
         p->active_sub = -1;
@@ -413,12 +419,21 @@ br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned sl
     return br_pdn_create_with_apn(scratch, NULL, radio, enabled, slot);
 }
 
-void br_pdn_prefer(br_pdn *p, unsigned slot, const char *apn) {
+void br_pdn_prefer(br_pdn *p, unsigned slot, const char *apn, unsigned auth, const char *user, const char *password) {
     if (!p || slot > 2) return;
+    struct line line = {0};
+    if (slot && apn && apn_bytes_valid((const uint8_t *)apn, strlen(apn))) {
+        memcpy(line.apn, apn, strlen(apn));
+        if (auth && auth <= 3 && user && password && strlen(user) < sizeof line.login.user &&
+            strlen(password) < sizeof line.login.password) {
+            line.login.auth = (uint8_t)auth;
+            memcpy(line.login.user, user, strlen(user));
+            memcpy(line.login.password, password, strlen(password));
+        }
+    }
     pthread_mutex_lock(&p->mu);
     p->line_slot = slot;
-    memset(p->line_apn, 0, sizeof p->line_apn);
-    if (slot && apn && apn_bytes_valid((const uint8_t *)apn, strlen(apn))) memcpy(p->line_apn, apn, strlen(apn));
+    p->line = line;
     advance(p);
     pthread_mutex_unlock(&p->mu);
 }
