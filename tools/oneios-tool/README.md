@@ -3273,9 +3273,9 @@ For these jobs only an actual restoration clears an old disable. Later explicit 
 With either cellular setting the sync also restores missing `duetexpertd` and `mobileassetd` for
 Add New Wallpaper and `passd` and `financed` for Passbook widgets.
 
-On Galaxy S25 Ultra, `prepare-v54` and `sync-v54` restore CommCenter, its mobile helper and
+On Galaxy S25 Ultra and the base S25, `prepare-v54` and `sync-v54` restore CommCenter, its mobile helper and
 on-demand CallKit listeners by default only when Android reports `SM-S938*`, `pa3q` and
-`SM8750` together. Both commands apply the S25 Ultra's `native-cellular` setting from the
+`SM8750`, or `SM-S931*`, `pa1q` and `SM8750`, together. Both commands apply these phones' `native-cellular` setting from the
 base image, then the image overlay, then the session config. The matched S26 Ultra still
 requires `s26-cellular=1` and keeps its
 separate dual-SIM adaptation. Other phones require `native-cellular=1`. An explicit

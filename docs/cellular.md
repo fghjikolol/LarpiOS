@@ -752,7 +752,7 @@ cellular data in Settings.
 
 The fallback requires iKernel Takeover, an enabled native modem bridge and a
 matching physical phone and profile. The named matches are SM-S938 / pa3q / SM8750
-for S25 Ultra, SM-S931 / pa1q / SM8750 for the [base S25](#base-galaxy-s25-on-request)
+for S25 Ultra, SM-S931 / pa1q / SM8750 for the [base S25](#base-galaxy-s25)
 and SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
 `s26-cellular=1`. Explicit `native-cellular=0` wins. Both SM-S918B / dm3q / SM8550
 (S23 Ultra) and the [S24 Ultra](#s24-ultra-packet-data-in-ikernel) require
@@ -781,7 +781,7 @@ VOICE clients. Delayed snapshots still reach the requesting client, but an
 older snapshot cannot undo a newer routing decision. The report lacks a microphone capture
 request, so it cannot establish whether the handset delivered microphone samples.
 
-The S25 Ultra device row requests native cellular for takeover by default. A saved
+The S25 and S25 Ultra device rows request native cellular for takeover by default. A saved
 `native-cellular=0` overrides the row. `native-cellular-apn` supplies an optional fallback
 when the modem has provided no attach APN. It accepts up to 100 ASCII bytes in dot-separated
 labels of 1–63 letters or digits with internal hyphens. Invalid labels fail configuration
@@ -897,37 +897,44 @@ link and routing state with the baseline, verify One UI has reattached on the
 same SIM and load a fresh page over Android mobile data with Wi-Fi still off.
 Session exit alone does not demonstrate working data.
 
-### Base Galaxy S25 on request
+### Base Galaxy S25
 
 The base S25 (SM-S931, pa1q, SM8750) has the S25 Ultra's chip and rmnet layout. Through
-upstream 0.1.125, `native-cellular=1` on it started the iKernel modem bridge without the
-[packet data fallback](#native-packet-data-on-s25-ultra-and-s26-ultra), so iOS could see the network
-but nothing opened a data call, and the hosted engine refused the phone. Both now accept the
-matched hardware.
+upstream 0.1.128 the modem bridge, the guest's phone services and the
+[packet data fallback](#native-packet-data-on-s25-ultra-and-s26-ultra) all leave this model out:
 
-It is off unless `native-cellular=1` is set. The Ultra's automatic choice in the hosted engine
-does not apply. That the base model's modem accepts the same WDS binding (endpoint 4,
+- nothing turns native cellular on, and `prepare-v54` treats the phone as an unknown one. An existing guest keeps
+  CommCenter off in a binary `disabled.plist`, which iKernel leaves alone;
+- `native-cellular=1` starts the modem bridge without the data worker. iOS then shows the network, but nothing
+  opens a data call (read in the code; an SM-S931B had no mobile data with 0.1.128, 2026-12-30).
+
+In the native engine the matched hardware now has all three by default, as the S25 Ultra. `native-cellular=0` turns
+them off. The hosted engine keeps its old rule for this phone (only `native-cellular=1`): there a request that cannot
+be met ends the start. That the base model's modem accepts the same WDS binding (endpoint 4,
 interface 1, mux 8 on `rmnet_data7`) is inferred from the shared chip.
 Host-tested only, **not booted**. No registration, data, SMS or call has been
-observed on this model. Do not use it for emergency or otherwise critical calls.
+observed on this model with these changes. Do not use it for emergency or otherwise critical calls.
+
+The first start after the update prepares the guest again by itself (`oneios_switch.sh`, `prepare-v54`). That restores
+CommCenter and the call services and, on every phone with native cellular, writes the modem version that One UI reports
+into the guest's identity when it has none or another one. Without a version iKernel publishes no Preboot manifest and
+CommCenter never opens the modem ([Preboot lookup](#native-preboot-lookup-on-24b156)). From a computer, stop iOS and run
+`oneios-tool phone ikernel sync-v54`.
 
 1. In One UI, use an ordinary active SIM and confirm that mobile data works with Wi-Fi off.
-2. Set `native-cellular=1`. The next start from OneOS prepares the guest again by itself
-   (`oneios_switch.sh`, `prepare-v54`), which restores CommCenter and the call services and records
-   the modem firmware version. From a computer, stop iOS and run `oneios-tool phone ikernel sync-v54`.
-3. With two active SIMs, set `cell-slot=1` or `cell-slot=2` to the slot that has mobile data in
+2. With two active SIMs, set `cell-slot=1` or `cell-slot=2` to the slot that has mobile data in
    One UI. The worker does not guess, and the choice made in iOS is only read on the S26 Ultra.
    Without the setting iOS shows the network but has no internet (reported 2026-12-26 on an
    SM-S931B with two SIMs; the slot rule is the cause read from the code, not yet from a log).
-4. Start iOS and check in this order: `native Preboot manifest ready`, `CommCenter using
+3. Start iOS and check in this order: `native Preboot manifest ready`, `CommCenter using
    Android-managed firmware (live QMI)`, `opens qmux1`, `pdn: PDN up on rmnet_data7`. The
    first one missing names the step that failed.
-5. Load a page with Wi-Fi off. Return to One UI and confirm that its mobile data and an
+4. Load a page with Wi-Fi off. Return to One UI and confirm that its mobile data and an
    ordinary call still work.
 
-Text messages need no setting of their own. `native-cellular=1` also restores the Messages jobs and seeds the SMS
+Text messages need no setting of their own. Native cellular also restores the Messages jobs and seeds the SMS
 migration marker (`prepare_v54/guest.rs`), and CommCenter's message service (QMI WMS) passes the same proxy; none of that
-looks at the phone model (read 2026-12-29). Only the Galaxy S26 Ultra is confirmed, on iOS 27.3. On this model, once step 4
+looks at the phone model (read 2026-12-29). Only the Galaxy S26 Ultra is confirmed, on iOS 27.3. On this model, once step 3
 shows `opens qmux1`: send one text and receive one with the screen on, then one while iOS is locked. With
 `screen-off-nap` on, a text that arrives in a pause waits for its end, or for the network's next try. Phone calls are not
 part of this.

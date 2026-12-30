@@ -624,6 +624,8 @@ static TABLE: [HostDevice; 27] = [
             // [I] As galaxy-s25-ultra (#666): the same SM8750 and Qualcomm AV1 component. Not reported on this phone yet.
             "decoder-av1-seq=1",
             "session-mode=takeover",
+            // docs/cellular.md, "Base Galaxy S25": the S25 Ultra's modem and bridge. The native engine only (config.rs).
+            "native-cellular=1",
             "display-ack=send",
             "clocks-top=oneui",
             "gpu-level=deadline",

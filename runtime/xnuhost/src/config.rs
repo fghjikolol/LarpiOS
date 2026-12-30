@@ -2520,7 +2520,10 @@ impl Config {
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
-        if !self.given("native-cellular") && !image.given("native-cellular") && device.given("native-cellular") {
+        // The base S25's row turns the modem on for the native engine. A hosted session has it only on request: there a
+        // request that cannot be met ends the start.
+        let row_cellular = device.given("native-cellular") && (self.engine == Engine::Ikernel || !self.base_s25());
+        if !self.given("native-cellular") && !image.given("native-cellular") && row_cellular {
             self.native_cellular = device.native_cellular;
         }
         if !self.given("native-cellular-apn")
@@ -3440,9 +3443,13 @@ impl Config {
         self.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra")
     }
 
+    fn base_s25(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s25")
+    }
+
     pub(crate) fn native_cellular_request(&self) -> Option<bool> {
-        // The base S25 shares the Ultra's modem and bridge, but no phone boot has confirmed it: only on request.
-        if self.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s25") {
+        // Never the hosted engine's automatic choice: on with the row's default (native engine) or the user's setting.
+        if self.base_s25() {
             return Some(self.native_cellular == Some(true));
         }
         native_cellular_request(self.s26_ultra_cellular_profile(), self.s26_cellular, self.native_cellular)
