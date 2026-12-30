@@ -15,6 +15,7 @@ import com.fahadali.oneos.core.model.OneiosFailure
 import com.fahadali.oneos.core.model.OneiosPatches
 import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.root.OneiosFlow
+import com.fahadali.oneos.core.root.OneiosNativeKit
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosToolJob
 import dev.oneuiproject.oneui.layout.ToolbarLayout
@@ -105,6 +106,12 @@ class OneiosPatchesActivity : EdgeToEdgeActivity() {
         if (s.job == null && s.message != null && s.failure == null && !s.busy) PrebootCards.row(state, s.message)
         if (problem == null) PrebootCards.row(state, getString(R.string.oneios_patches_read_again), getString(R.string.oneios_patches_read_again_line), chevron = true, enabled = idle) {
             OneiosJob.patches(this)
+        }
+
+        if (st != null) {
+            PrebootCards.row(state, getString(R.string.oneios_sapd_import), getString(R.string.oneios_sapd_import_line), chevron = true, enabled = idle && OneiosNativeKit.canImport(st)) {
+                OneiosActions.confirmSapdImport(this)
+            }
         }
 
         if (report != null) {

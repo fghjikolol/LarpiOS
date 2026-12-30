@@ -657,6 +657,11 @@
     <string name="oneios_patches_sapd">Fetch and place the SAPD kit</string>
     <string name="oneios_patches_sapd_confirm">This downloads the SAPD kit with the staged runtime\'s oneios-tool into a folder of the iOS stage, checks every file it wrote, and then puts the kit into the staged image set: kernel.kc.gpuaddon, overlay/userland/owner-trust.json and the set\'s manifest.json are replaced, and the set\'s hash lists are rewritten. Nothing else of the set changes, and iOS\'s data is kept.\n\nRoot checks every file before anything moves. If the kit cannot be fetched, or anything does not check out, nothing is changed.</string>
     <string name="oneios_patches_sapd_run">Fetch and place</string>
+    <string name="oneios_sapd_import">Import the SAPD kit from GitHub</string>
+    <string name="oneios_sapd_import_line">The newest kit for Apple ID sign-in, also over an older one</string>
+    <string name="oneios_sapd_import_confirm">This downloads the newest SAPD kit from OneiOS\'s releases on GitHub, and the few files it needs from Apple. iOS uses it for Apple ID and iCloud sign-in from its next start.\n\nEvery file is checked first. If anything fails, the kit you have now stays. iOS\'s data is not touched.</string>
+    <string name="oneios_sapd_import_run">Import</string>
+    <string name="oneios_sapd_import_done">SAPD kit imported</string>
     <!-- One piece, as the tool names it and what it is. -->
     <string name="oneios_patches_id_kernel">Kernel patches</string>
     <string name="oneios_patches_id_kernel_about">The iOS 27 patches of the kernel in the image set. Update the kernel builds and puts them in.</string>

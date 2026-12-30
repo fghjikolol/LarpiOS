@@ -89,6 +89,7 @@ if [ "$name" = kit ]; then
         n=$((n + 1))
     done
     [ "$mode" != stray ] || echo leftover > "$out/sapd/extra.txt"
+    [ "$mode" != noicloud ] || echo "sapd kit-fetch: no arm64 AppleAccount, iCloud sign-in will be refused: timed out" >&2
     echo "kit-fetch: $n files"
     echo "@@KIT placed: $n files"
     exit 0
