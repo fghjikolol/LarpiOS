@@ -33,7 +33,9 @@ both interfaces.
 
 The [native packet data worker](../../../docs/cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
 owns the WDS client and cleanup for the whole backend generation. It binds
-only the selected SIM, or a single verified SIM when no slot is selected.
+only the selected SIM, or One UI's data SIM or a single verified SIM when no slot is
+selected. It replaces a call that the network ended and keeps mux 8 from iOS's own data
+requests while it has a SIM to call on.
 Discovery has no PDN pointer. Guest interfaces borrow the session until their
 readers exit. The packet reader never changes link flags.
 

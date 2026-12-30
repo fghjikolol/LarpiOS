@@ -21,8 +21,10 @@ void br_pdn_invalidate_attach(br_pdn *p, int sub, unsigned slot);
 // Slots are physical (1 or 2), subscriptions are QMI GW primary/secondary
 // (0 or 1). Without One UI's line an automatic selection is safe only for a single usable SIM.
 bool br_pdn_note_attach(br_pdn *p, int sub, unsigned slot, bool sole, const uint8_t *v, size_t n);
-// Do not forward a guest StartNetwork until the host has relinquished the mux.
+// Forward a guest StartNetwork on mux 8 only when this says so: the host keeps the mux while it has a SIM to call on.
 bool br_pdn_guest_start(br_pdn *p);
 void br_pdn_guest_link(br_pdn *p, bool up);
+// The modem refused the guest's StartNetwork, or never got it.
+void br_pdn_guest_refused(br_pdn *p);
 
 #endif

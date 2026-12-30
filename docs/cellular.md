@@ -789,10 +789,11 @@ data does not reach the worker. An APN that needs a user name and password is tr
 
 The log says `Mobile data of One UI: SIM 2, on, APN known` in the switch's log and `ikernel: baseband: mobile data as in
 One UI: SIM 2, mobile data on` in `xnuhost.log`, never the APN. `pdn: wait` now has the ready cards (`sim1=`, `sim2=`)
-and One UI's slot. A refused call names its APN's source and the network's reason, as in `pdn: StartNetwork with One
-UI's APN failed (QMI 0x000e, reason 6/33)` (type 6 is 3GPP TS 24.301/24.008: 27 and 33 mean a wrong or unsubscribed
-APN). From a computer, `oneios-tool phone sim data-line` shows the line, also during a session. Host-tested only,
-**not booted**.
+and One UI's slot. `pdn: the network ended the call after N s, calling again` and `pdn: iOS asked for a data call of its
+own, the host keeps the bearer` tell what became of the bearer. A refused call names its APN's source and the network's
+reason, as in `pdn: StartNetwork with One UI's APN failed (QMI 0x000e, reason 6/33)` (type 6 is 3GPP TS 24.301/24.008:
+27 and 33 mean a wrong or unsubscribed APN). From a computer, `oneios-tool phone sim data-line` shows the line, also
+during a session. Host-tested only, **not booted**.
 
 **Subscription and ownership**
 
@@ -825,10 +826,21 @@ APN). From a computer, `oneios-tool phone sim data-line` shows the line, also du
   selection change. Radio-off clears cached APNs and marks the subscription
   mapping unverified. On radio-on, existing guest proxies refresh UIM card
   status; if no proxy is open, its next open reads card status. A missing
-  fresh mapping cannot start the host bearer. A competing guest StartNetwork
-  takes priority. The proxy waits for the host to release mux 8 before
-  forwarding the request and refuses a handoff if StopNetwork failed. Once
-  the guest claims the bearer the host stays out for the rest of the generation.
+  fresh mapping cannot start the host bearer.
+- The host keeps mux 8 while it has a SIM to call on, also between two tries, and until
+  the cards are read. A guest StartNetwork for that bearer is refused then. In iKernel, iOS's
+  apps use the phone's own sockets. Only the host's call puts an address, a route and a DNS
+  record on `rmnet_data7` for them, so a call of iOS in its place would show a data connection
+  without internet (read in the code, not seen in a log). Without a SIM for the host (two active
+  ones and no choice) the guest's request goes out. The proxy first waits for the host to release
+  mux 8 and refuses the handoff if StopNetwork failed. When the modem refuses the guest's call,
+  the host may call again.
+- The worker watches its live call. The network can end it or give it another address, and the
+  modem can restart. The packet service status indication (WDS `0x0022`) is a hint and the modem's
+  own answer decides; a quiet call is asked about every 5 minutes. A call that is over is replaced
+  after 2 s, one that lasted less than a minute after 3, 5, 10, 20, 40, 60, 120 and 240 s, then
+  every 10 minutes. A call that never came up is tried again on the same schedule. The worker used
+  to stop after three tries and did not notice when the network ended the call.
 - Normal logs contain results and error codes, not SIM identities or APNs.
   Full WDS frames require the proxy's explicit private `trace_path` diagnostic;
   the shipping shim leaves it unset. The former one-shot `.wds-trace-once`
