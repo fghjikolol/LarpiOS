@@ -731,7 +731,8 @@ The fallback requires iKernel Takeover, an enabled native modem bridge and a
 matching physical phone and profile. The named matches are SM-S938 / pa3q / SM8750
 for S25 Ultra, SM-S931 / pa1q / SM8750 for the [base S25](#base-galaxy-s25-on-request)
 and SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
-`s26-cellular=1`; explicit `native-cellular=0` wins. Simulation, hosted XNU,
+`s26-cellular=1`; explicit `native-cellular=0` wins. SM-S918B / dm3q / SM8550
+(S23 Ultra) also matches, but only with `native-cellular=1` in the session's settings. Simulation, hosted XNU,
 `wifi=cell`, other profiles and disabled native cellular leave the fallback
 off. `ONEIOS_S25_PDN=0` disables it without disabling the modem bridge.
 An environment override cannot opt another phone in. The host PDN path has
