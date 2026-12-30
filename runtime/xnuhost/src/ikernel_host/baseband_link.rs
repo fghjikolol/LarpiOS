@@ -1194,6 +1194,16 @@ fn automatic_slot(first: SimSlotCode, second: SimSlotCode, radio: bool, one_ui: 
     }
 }
 
+fn pdn_line(line: &DataLine) -> onebridges::baseband::PdnLine {
+    let c = |text: &str| CString::new(text).ok();
+    let login = line.apn.as_ref().and_then(|apn| apn.login.as_ref());
+    onebridges::baseband::PdnLine {
+        slot: line.slot,
+        apn: line.apn.as_ref().and_then(|apn| c(&apn.name)),
+        login: login.and_then(|login| Some((login.auth, c(&login.user)?, c(&login.password)?))),
+    }
+}
+
 struct NativeSession {
     backend: Option<NativeQmuxBackend>,
     radio_power_on: bool,
@@ -1364,11 +1374,7 @@ impl BasebandBackend for NativeBasebandBackend {
                 radio: st.radio_power_on,
                 enabled: st.data_enabled,
                 slot,
-                line: self
-                    .cfg
-                    .one_ui
-                    .as_ref()
-                    .map(|line| (line.slot, line.apn.as_deref().and_then(|apn| CString::new(apn).ok()))),
+                line: self.cfg.one_ui.as_ref().map(pdn_line),
             };
             NativeQmuxBackend::start_with_pdn(policy, send)
         } else {

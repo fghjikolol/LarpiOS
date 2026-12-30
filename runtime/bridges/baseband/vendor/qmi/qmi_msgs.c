@@ -422,7 +422,7 @@ int qmi_wds_bind_mux_data_port(qmi_client *c, uint32_t ep_type, uint32_t iface, 
 }
 
 // WDS StartNetworkInterface (0x20). The APN value has no extra length byte.
-int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int ip_family, qmi_wds_started *out, uint16_t *qmi_err)
+int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, const qmi_wds_login *login, int ip_family, qmi_wds_started *out, uint16_t *qmi_err)
 {
   if (profile_index < 0 || profile_index > 255 ||
       (ip_family && ip_family != 4 && ip_family != 6 && ip_family != 8)) return -EINVAL;
@@ -433,6 +433,11 @@ int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int
   if (ip_family) qmi_tlv_u8(&req, 0x19, (uint8_t)ip_family);
   if (profile_index > 0) qmi_tlv_u8(&req, 0x31, (uint8_t)profile_index);
   else if (apn && apn[0]) qmi_tlv(&req, 0x14, apn, strlen(apn));
+  if (login && login->auth) {
+    qmi_tlv_u8(&req, 0x16, login->auth & 3);
+    qmi_tlv(&req, 0x17, login->user, strlen(login->user));
+    qmi_tlv(&req, 0x18, login->password, strlen(login->password));
+  }
   qmi_msg_end(&req);
   if (req.overflow) return -EMSGSIZE;
   int rc = qmi_call_ok(c, &req, &rb, &m, 15000, qmi_err);

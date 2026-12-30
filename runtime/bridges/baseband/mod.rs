@@ -20,8 +20,17 @@ pub struct PdnConfig {
     pub radio: bool,
     pub enabled: bool,
     pub slot: u8,
-    /// One UI's own data line: its slot (1 or 2) and the APN it uses there.
-    pub line: Option<(u8, Option<std::ffi::CString>)>,
+    /// One UI's own data line, for slot 0 and for its APN.
+    pub line: Option<PdnLine>,
+}
+
+/// How One UI calls on its data SIM.
+pub struct PdnLine {
+    /// 1 or 2
+    pub slot: u8,
+    pub apn: Option<std::ffi::CString>,
+    /// The APN's login: 1 PAP, 2 CHAP, 3 either; user name; password
+    pub login: Option<(u8, std::ffi::CString, std::ffi::CString)>,
 }
 
 pub type Callback = Box<dyn Fn(u64, u16, &[u8]) + Send + Sync>;

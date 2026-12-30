@@ -140,7 +140,10 @@ V=$(settings get global "mobile_data$N" 2>/dev/null)
 case "$V" in 0|1) ;; *) V=$(settings get global mobile_data 2>/dev/null) ;; esac
 echo "$V"
 echo '{SEC_APN}'
-content query --uri "content://telephony/carriers/preferapn/subId/$N" --projection apn 2>/dev/null
+U="content://telephony/carriers/preferapn/subId/$N"
+R=$(content query --uri "$U" --projection apn:user:password:authtype 2>/dev/null)
+case "$R" in "Row: "*) ;; *) R=$(content query --uri "$U" --projection apn 2>/dev/null) ;; esac
+echo "$R"
 exit 0
 "#
     )
@@ -482,7 +485,7 @@ mod tests {
     // The script itself, with the phone's commands replaced. SIM 2 has its own switch and APN.
     #[test]
     fn the_data_line_script_asks_for_the_data_sims_own_switch_and_apn() {
-        let fakes = |default: &str, switch: &str| {
+        let fakes = |default: &str, switch: &str, login: &str| {
             format!(
                 r#"dumpsys() {{ case "$1" in
 isub) printf '%s\n' 'defaultDataSubId={default}' 'Active subscriptions:' \
@@ -491,17 +494,24 @@ telephony.registry) printf '%s\n' '  Phone Id=1' '    mUserMobileDataState= fals
 esac; }}
 getprop() {{ echo '[gsm.operator.isroaming]: [false,false]'; }}
 settings() {{ case "$3" in mobile_data7) echo {switch} ;; mobile_data) echo 0 ;; *) echo null ;; esac; }}
-content() {{ [ "$3" = content://telephony/carriers/preferapn/subId/7 ] && echo 'Row: 0 apn=v-internet'; }}
+content() {{ [ "$3" = content://telephony/carriers/preferapn/subId/7 ] || return 1
+case "$5" in apn) echo 'Row: 0 apn=v-internet' ;; *) {login} ;; esac; }}
 "#
             )
         };
-        let line = |default: &str, switch: &str| {
-            let script = fakes(default, switch) + &data_line_script();
+        let answer = |default: &str, switch: &str, login: &str| {
+            let script = fakes(default, switch, login) + &data_line_script();
             let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
             assert!(out.status.success());
             parse_data_line(std::str::from_utf8(&out.stdout).unwrap()).map(|line| line.to_text())
         };
+        // An Android that keeps the login to itself still tells the APN.
+        let line = |default: &str, switch: &str| answer(default, switch, "echo 'No result found.'");
         assert_eq!(line("7", "1").as_deref(), Some("slot=2\ndata=on\napn=v-internet\n"));
+        assert_eq!(
+            answer("7", "1", "echo 'Row: 0 apn=m3-world, user=mms, password=mms, authtype=1'").as_deref(),
+            Some("slot=2\ndata=on\napn=m3-world\nauth=1\nuser=mms\npassword=mms\n")
+        );
         assert_eq!(line("7", "0").as_deref(), Some("slot=2\ndata=off\napn=v-internet\n"));
         // No setting of its own: the plain one counts.
         assert_eq!(line("7", "null").as_deref(), Some("slot=2\ndata=off\napn=v-internet\n"));

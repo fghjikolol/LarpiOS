@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Exercise WDS Get LTE Attach Parameters against a deterministic QRTR transport.
+// Exercise WDS Get LTE Attach Parameters, StartNetwork and StopNetwork against a deterministic QRTR transport.
 #include <assert.h>
 #include <errno.h>
 #include <string.h>
 #include "../qmi/qmi.h"
 
-typedef struct { qmi_transport t; int phase, mode; uint16_t txn, msg; } fake_transport;
+typedef struct { qmi_transport t; int phase, mode; uint16_t txn, msg; qmi_buf sent; } fake_transport;
 
 static int fake_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t n)
 {
@@ -16,6 +16,8 @@ static int fake_send(qmi_transport *t, uint32_t node, uint32_t port, const void 
   assert(port == 9 && qmi_parse(data, n, &m) && m.type == QMI_REQUEST);
   f->txn = m.txn;
   f->msg = m.msg;
+  memcpy(f->sent.data, data, n);
+  f->sent.size = n;
   return (int)n;
 }
 
@@ -40,8 +42,18 @@ static int fake_recv(qmi_transport *t, void *buf, size_t cap, uint32_t *node, ui
     f->phase++;
     return 20;
   }
-  assert(f->msg == 0x85 && cap >= QMI_BUF);
+  assert(cap >= QMI_BUF);
   qmi_buf response;
+  if (f->msg != 0x85) {                       // StartNetwork, StopNetwork: mode is the QMI error, 0 a success
+    qmi_msg_begin(&response, QMI_RESPONSE, f->txn, f->msg);
+    qmi_tlv_u32(&response, 0x02, f->mode ? 1u | (uint32_t)f->mode << 16 : 0);
+    if (!f->mode) qmi_tlv_u32(&response, 0x01, 0x1234);
+    else qmi_tlv(&response, 0x11, (const uint8_t[]){ 6, 0, 33, 0 }, 4);
+    qmi_msg_end(&response);
+    memcpy(buf, response.data, response.size);
+    *port = 9;
+    return (int)response.size;
+  }
   uint8_t result[4] = { (uint8_t)(f->mode == 3), 0, (uint8_t)(f->mode == 3 ? 17 : 0), 0 };
   qmi_msg_begin(&response, QMI_RESPONSE, f->txn, f->msg);
   qmi_tlv(&response, 0x02, result, sizeof result);
@@ -87,8 +99,48 @@ static void run_case(int mode, int expected)
   qmi_client_close(c);
 }
 
+static void has_tlv(const fake_transport *f, uint8_t id, const char *value)
+{
+  qmi_msg m;
+  size_t n = 0;
+  assert(qmi_parse(f->sent.data, f->sent.size, &m));
+  const uint8_t *p = qmi_find(&m, id, &n);
+  if (!value) assert(!p);
+  else assert(p && n == strlen(value) && !memcmp(p, value, n));
+}
+
+static void run_calls(void)
+{
+  fake_transport f = { .t = { fake_send, fake_recv, fake_local, fake_fd, fake_close } };
+  int err = 0;
+  qmi_client *c = qmi_client_open(&f.t, QMI_SVC_WDS, 100, &err);
+  assert(c && !err);
+  qmi_wds_started started;
+  qmi_wds_login login = { 3, "mms", "word" };
+  uint16_t qmi_err = 0;
+  assert(!qmi_wds_start_network(c, 0, "m3-world", &login, 0, &started, &qmi_err) && started.handle == 0x1234);
+  has_tlv(&f, 0x14, "m3-world"); has_tlv(&f, 0x16, "\3"); has_tlv(&f, 0x17, "mms"); has_tlv(&f, 0x18, "word");
+  login.auth = 0;
+  for (int i = 0; i < 2; i++) {
+    assert(!qmi_wds_start_network(c, 0, "internet", i ? &login : NULL, 0, &started, &qmi_err) && !started.have_reason);
+    has_tlv(&f, 0x14, "internet"); has_tlv(&f, 0x16, NULL); has_tlv(&f, 0x17, NULL); has_tlv(&f, 0x18, NULL);
+  }
+  assert(!qmi_wds_stop_network(c, 0x1234, &qmi_err));
+  f.mode = 0x0e;                              // refused, with the network's reason
+  assert(qmi_wds_start_network(c, 0, "internet", NULL, 0, &started, &qmi_err) == -EREMOTEIO && qmi_err == 0x0e);
+  assert(started.have_reason && started.verbose_type == 6 && started.verbose_reason == 33);
+  assert(qmi_wds_stop_network(c, 0x1234, &qmi_err) == -EREMOTEIO && qmi_err == 0x0e);
+  const int over[] = { 0x09, 0x0f, 0x1a };    // the call had ended before
+  for (unsigned i = 0; i < 3; i++) {
+    f.mode = over[i];
+    assert(!qmi_wds_stop_network(c, 0x1234, &qmi_err) && !qmi_err);
+  }
+  qmi_client_close(c);
+}
+
 int main(void)
 {
+  run_calls();
   run_case(0, 0);          // valid plain APN string
   run_case(1, -EPROTO);    // absent APN TLV
   run_case(2, -EPROTO);    // malformed TLV length

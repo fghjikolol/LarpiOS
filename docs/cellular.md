@@ -809,7 +809,9 @@ APN that One UI prefers there. xnuhost hands it to the worker for `cell-slot=aut
 `cell-slot=1` or `2` always wins and always turns data on, also when One UI has it off. Data counts as off only when
 nothing says otherwise: a call that is up, the switch (`mobile_data` of that SIM) or the registry's copy of it. Changes
 that One UI cannot see any more (a swapped SIM, another country) need a new start of iOS. The iOS switch for cellular
-data does not reach the worker. An APN that needs a user name and password is tried without them.
+data does not reach the worker. The user name and password of One UI's APN go along when Android's authentication type
+asks for them (WDS StartNetwork TLVs `0x16` to `0x18`), with no other APN. They stand in that record only, which root alone
+can read and the next switch removes. The call needs an IPv4 address from the network.
 
 The log says `Mobile data of One UI: SIM 2, on, APN known` in the switch's log and `ikernel: baseband: mobile data as in
 One UI: SIM 2, mobile data on` in `xnuhost.log`, never the APN. `pdn: wait` now has the ready cards (`sim1=`, `sim2=`)
