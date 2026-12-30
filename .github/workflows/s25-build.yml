@@ -121,6 +121,7 @@ jobs:
           sh runtime/scripts/test-cpu-cap.sh
           sh runtime/scripts/test-return-failsafes.sh
           sh runtime/scripts/test-gunyah-engine.sh
+          sh runtime/scripts/test-data-line.sh
           sh userland/tests/host.sh
           cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost -p oneios-switches -p onecell -p onebridges \
             -p oneencoder --lib -- \

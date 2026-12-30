@@ -330,6 +330,7 @@ names it`). xnuhost checks the same word (`config.rs` `TAKEOVER_STOPPABLE`) and 
 | `/sys/class/power_supply/battery/siop_level`, only with `charge-heat-limit=1` (by itself on SM-S931B) and Samsung's case sensor `lrp`: 60 from 40 C, 10 from 43 C, back 2 C below for 3 readings, never above One UI's value (`control/base/charge`, written before the first change) | the switch's cap | the return, after the clocks; a value that cannot be written is logged only, SSRM writes the node again with One UI |
 | `/sys/fs/cgroup/oneios_session/cgroup.freeze`, only with `screen-off-nap` above 0 and the screen off: 1 for 25 of every 30 s (`runtime/bin/xnuhost --screen-nap`, pid in `control/nap.pid`) | the switch's cap starts it | the helper itself; the cap if the helper died; the return, first of all: the helper killed, then 0 written, before xnuhost's SIGTERM |
 | `control/base/mode` (`takeover`), `control/base/stopped`, `control/base/swappiness`, `control/cpu-cap.{pid,level,log,off,ended}` | the switch, the cap | the next switch removes `control/` |
+| `control/base/data-line` (iKernel takeover on the S25 and S25 Ultra: `slot=1\|2`, `data=on\|off\|roaming-off`, `apn=`), from `oneios-tool phone sim data-line --local` with a limit of 10 s | the switch, before One UI stops | the next switch removes `control/` |
 
 **Why the cap acts on the cell only, from 50 C** (re-judged 2026-11-23). The first cap (the case at 46/48/50 C, the cell
 at 46/47/48 C) was a guess from YMGPwcca's limits. The hosted sessions of 2026-11-23 (`out/session-logs/2026-11-23-mac-*`)

@@ -30,6 +30,8 @@ if [ "$mode" = all ] || [ "$mode" = unit ]; then
   sh scripts/test-cpu-cap.sh
   # engine=gunyah in the switch preflight (docs/gunyah.md section 5).
   sh scripts/test-gunyah-engine.sh
+  # One UI's mobile data line, recorded for iOS's own data call (docs/cellular.md).
+  sh scripts/test-data-line.sh
   # Exercise the native eUICC command framing and cleanup without a modem.
   tmp_euicc=$(mktemp -d)
   trap 'rm -rf "$tmp_euicc"' EXIT

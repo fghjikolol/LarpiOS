@@ -422,6 +422,12 @@ int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int
   qmi_msg_end(&req);
   if (req.overflow) return -EMSGSIZE;
   int rc = qmi_call_ok(c, &req, &rb, &m, 15000, qmi_err);
+  if (rc == -EREMOTEIO && has(&m, 0x11)) {               // why the network or the modem refused: type and code
+    TLV(why, &m, 0x11);
+    out->verbose_type = qmi_rd_u16(&why);
+    out->verbose_reason = (int16_t)qmi_rd_u16(&why);
+    out->have_reason = !why.bad;
+  }
   if (rc) return rc;
   TLV(r, &m, 0x01);
   out->handle = qmi_rd_u32(&r);

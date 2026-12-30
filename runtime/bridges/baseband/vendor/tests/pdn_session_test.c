@@ -16,8 +16,8 @@ static int subscription;
 static bool pause_start, fail_bind, fail_stop, fail_apply, fail_query, fail_proxy_open;
 static _Atomic bool in_call;
 static unsigned late_waits;
-static const char *start_apn_override;
-static unsigned queries;
+static const char *start_apn_override, *refused_apn;
+static unsigned queries, refusals;
 static qmi_transport transport;
 static qmi_client *const client_token = (qmi_client *)&transport;
 
@@ -64,6 +64,13 @@ static int fake_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *err)
 
 static int fake_start(qmi_client *c, int profile, const char *apn, int family, qmi_wds_started *out, uint16_t *err) {
     assert(c == client_token && !profile && !family && err);
+    if (refused_apn && !strcmp(apn, refused_apn)) {
+        *err = 0x0e;
+        out->verbose_type = 6;
+        out->verbose_reason = 33;                           // 3GPP: requested service option not subscribed
+        signal_count(&refusals);
+        return -EREMOTEIO;
+    }
     assert(!strcmp(apn, start_apn_override ? start_apn_override : (subscription ? "internet" : "broadband")));
     pthread_mutex_lock(&lock);
     out->handle = ++starts;
@@ -426,6 +433,66 @@ static void test_configured_apn_fallback(void) {
     br_pdn_destroy(p);
     start_apn_override = NULL;
     fail_query = false;
+}
+
+// Two ready cards and no selection: One UI's data SIM decides, with One UI's APN.
+static void test_one_ui_line(void) {
+    unsigned start_base = starts, stop_base = stops, apply_base = applies, query_base = queries, refuse_base = refusals;
+    br_pdn *p = br_pdn_create("/mock", true, true, 0);
+    assert(p);
+    br_pdn_prefer(p, 2, "v-internet");
+    start_apn_override = "v-internet";
+    br_pdn_update_slot_map(p, 1, 2, false);
+    wait_for(&applies, apply_base + 1);
+    assert(subscription == 1 && starts == start_base + 1 && queries == query_base);
+    // The attach APN that iOS's own client hears later is kept, and leaves the live call alone.
+    pthread_mutex_lock(&p->mu);
+    uint64_t epoch = p->epoch;
+    pthread_mutex_unlock(&p->mu);
+    assert(br_pdn_note_attach(p, 1, 2, false, (const uint8_t *)"internet", 8));
+    pthread_mutex_lock(&p->mu);
+    assert(p->epoch == epoch && !strcmp(p->by_slot[1].apn, "internet"));
+    pthread_mutex_unlock(&p->mu);
+    // A selection wins. That slot has no APN of One UI.
+    start_apn_override = NULL;
+    br_pdn_configure(p, true, true, 1);
+    wait_for(&applies, apply_base + 2);
+    assert(subscription == 0 && stops == stop_base + 1 && queries == query_base + 1);
+    // Back to automatic, where the network refuses One UI's APN now: the attach APN follows on the same client.
+    refused_apn = "v-internet";
+    unsigned close_base = closes;
+    br_pdn_configure(p, true, true, 0);
+    wait_for(&applies, apply_base + 3);
+    assert(subscription == 1 && refusals == refuse_base + 1 && closes == close_base + 1);
+    assert(starts == start_base + 3 && queries == query_base + 1);
+    // Now the call runs on the attach APN, so a new one starts it again.
+    pthread_mutex_lock(&p->mu);
+    epoch = p->epoch;
+    pthread_mutex_unlock(&p->mu);
+    start_apn_override = "internet2";
+    assert(br_pdn_note_attach(p, 1, 2, false, (const uint8_t *)"internet2", 9));
+    wait_for(&applies, apply_base + 4);
+    pthread_mutex_lock(&p->mu);
+    assert(p->epoch == epoch + 1);
+    pthread_mutex_unlock(&p->mu);
+    assert(refusals == refuse_base + 2);
+    start_apn_override = NULL;
+    refused_apn = NULL;
+    // One UI's card is gone: the only one left carries data, with its own APN (known from before).
+    br_pdn_update_slot_map(p, 1, 0, true);
+    wait_for(&applies, apply_base + 5);
+    assert(subscription == 0 && queries == query_base + 1 && refusals == refuse_base + 2);
+    br_pdn_destroy(p);
+
+    // Neither a slot nor a name that cannot be one.
+    p = br_pdn_create("/mock", true, true, 0);
+    assert(p);
+    br_pdn_prefer(p, 3, "internet");
+    br_pdn_prefer(p, 0, "internet");
+    assert(!p->line_slot && !p->line_apn[0]);
+    br_pdn_prefer(p, 1, "bad..apn");
+    assert(p->line_slot == 1 && !p->line_apn[0]);
+    br_pdn_destroy(p);
 }
 
 static br_pdn *connecting(void) {
@@ -1006,6 +1073,7 @@ int main(void) {
     test_radio_recovery_without_proxy();
     test_radio_recovery();
     test_configured_apn_fallback();
+    test_one_ui_line();
     test_call_suspends_data();
     puts("PDN session tests passed");
 }

@@ -11,9 +11,11 @@
 //! | `ip -4 route get 1.1.1.1` | [`uplink`] | the default network's interface and table |
 //!
 //! No ICCID, IMSI, EID, phone number or cell identity is kept: the dumps carry them, the parsers skip them.
+//! [`line`] takes One UI's own data line from the first three, for a session whose iOS opens its data call itself.
 //! [`Snapshot::summary`] is one line (`cell: ...`) and [`Snapshot::cell_uplink`] the verdict for `wifi=cell`.
 
 pub mod isub;
+pub mod line;
 pub mod props;
 pub mod registry;
 pub mod uplink;

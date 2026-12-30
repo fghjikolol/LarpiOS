@@ -42,7 +42,9 @@ matching physical board. They use the worker's modem DNS and bearer identity
 when Wi-Fi drops. `ONEIOS_S25_PDN=0` restores legacy link discovery.
 
 The worker copies the optional `native-cellular-apn` at session creation. It is used
-only if the attach APN is unavailable. The host configuration parser checks the
+only if the attach APN is unavailable or refused. `br_pdn_prefer` adds One UI's own line
+([the rules](../../../docs/cellular.md#one-uis-data-line)): its slot for an automatic
+selection, and its APN before the attach one. The host configuration parser checks the
 same 100-byte total and 63-byte label limits as the C session constructor.
 
 `vendor/baseband/pdn_net.c` records link state before changing it and deletes

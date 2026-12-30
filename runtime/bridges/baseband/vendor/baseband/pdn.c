@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, ATTEMPTS = 3, RELEASE_WAIT_S = 3600 };
@@ -28,9 +29,11 @@ struct br_pdn {
     struct br_pdn_net guest_net;
     char *scratch;
     char fallback_apn[APN_SIZE];
-    unsigned slot;
+    unsigned slot, line_slot;
+    char line_apn[APN_SIZE];
     struct attach by_slot[2];
     bool radio, enabled, guest, stopping, busy, release_failed, release_pending, slot_map_verified;
+    bool line_up; // the live call runs on line_apn
     int active_sub;
     unsigned active_slot;
     uint64_t epoch;
@@ -66,16 +69,21 @@ static bool parse_apn(const uint8_t *v, size_t n, char out[APN_SIZE]) {
     return true;
 }
 
-// Called with mu held. Do not infer a choice from which proxy spoke first.
+// Called with mu held. The slot of mobile data, or 0: the selected one, else One UI's, else the only card. A slot
+// counts only while its card is ready. Do not infer a choice from which proxy spoke first.
+static unsigned chosen(const br_pdn *p) {
+    unsigned slot = p->slot ? p->slot : p->line_slot;
+    if (slot && p->by_slot[slot - 1].mapped) return slot;
+    for (unsigned i = 0; !p->slot && i < 2; i++)
+        if (p->by_slot[i].mapped && p->by_slot[i].sole) return i + 1;
+    return 0;
+}
+
+// Called with mu held.
 static const struct attach *wanted(const br_pdn *p) {
     if (!p->enabled || !p->radio || !p->slot_map_verified || p->stopping || p->guest || p->release_failed) return NULL;
-    if (p->slot) {
-        const struct attach *a = &p->by_slot[p->slot - 1];
-        return a->mapped ? a : NULL;
-    }
-    for (unsigned i = 0; i < 2; i++)
-        if (p->by_slot[i].mapped && p->by_slot[i].sole) return &p->by_slot[i];
-    return NULL;
+    unsigned slot = chosen(p);
+    return slot ? &p->by_slot[slot - 1] : NULL;
 }
 
 static void advance(br_pdn *p) {
@@ -145,7 +153,50 @@ static bool late_release(br_pdn *p, qmi_client *c, uint16_t *err) {
     return !rc;
 }
 
-static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
+// StartNetwork with One UI's APN, which carries the phone's internet already, else with the one of the LTE attach
+// (on some networks that one serves calls only, and 5G has none), else with the configured one. 0 once the modem
+// has started the call; *step names what failed.
+static int start_call(br_pdn *p, uint64_t epoch, qmi_client *c, const struct attach *a, const char *line,
+                      qmi_wds_started *handle, uint16_t *err, const char **step) {
+    static const char *const from[] = { "One UI's APN", "the attach APN", "native-cellular-apn" };
+    char queried[APN_SIZE];
+    const char *tried[3] = {0};
+    int rc = -ENOENT;
+    for (unsigned i = 0; i < 3; ++i) {
+        const char *apn = i == 0 ? line : i == 1 ? a->apn : p->fallback_apn;
+        if (i == 1 && !apn[0]) {
+            uint16_t query_error = 0;
+            *step = "GetLTEAttachParameters";
+            if (cancelled(p, epoch, 0)) return -ECANCELED;
+            int query_rc = qmi_wds_get_lte_attach_apn(c, queried, sizeof queried, &query_error);
+            if (query_rc) {
+                fprintf(stderr, "pdn: GetLTEAttachParameters rc=%d qmi=0x%04x\n", query_rc, query_error);
+                if (!tried[0]) { rc = query_rc; *err = query_error; }
+                continue;
+            }
+            if (!remember_queried_apn(p, epoch, a->sub, queried)) return -ECANCELED;
+            apn = queried;
+        }
+        if (!apn[0] || (tried[0] && !strcasecmp(apn, tried[0])) || (tried[1] && !strcasecmp(apn, tried[1]))) continue;
+        tried[i] = apn;
+        *step = "StartNetwork";
+        if (cancelled(p, epoch, 0)) return -ECANCELED;
+        rc = qmi_wds_start_network(c, 0, apn, 0, handle, err);
+        if (!rc) {
+            pthread_mutex_lock(&p->mu);
+            p->line_up = i == 0;
+            pthread_mutex_unlock(&p->mu);
+            return 0;
+        }
+        fprintf(stderr, "pdn: StartNetwork with %s failed (QMI 0x%04x, reason %u/%d)\n", from[i], *err,
+                handle->verbose_type, handle->verbose_reason);
+        // Without an answer that call may still start. Nothing else goes out on this client: closing it ends the call.
+        if (rc != -EREMOTEIO) return rc;
+    }
+    return rc;
+}
+
+static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a, const char *line) {
     for (unsigned attempt = 1; attempt <= ATTEMPTS; ++attempt) {
         if (cancelled(p, epoch, attempt == 1 ? 0 : 60)) return;
         uint16_t err = 0;
@@ -164,27 +215,7 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
         if (cancelled(p, epoch, 0) || qmi_bind_subscription(c, a->sub, &err)) goto release;
         step = "bind mux";
         if (cancelled(p, epoch, 0) || qmi_wds_bind_mux_data_port(c, 4, 1, PDN_MUX_ID, &err)) goto release;
-        char apn[APN_SIZE];
-        const char *selected_apn = a->apn;
-        if (!selected_apn[0]) {
-            uint16_t query_error = 0;
-            step = "GetLTEAttachParameters";
-            if (cancelled(p, epoch, 0)) goto release;
-            int query_rc = qmi_wds_get_lte_attach_apn(c, apn, sizeof apn, &query_error);
-            if (query_rc) {
-                fprintf(stderr, "pdn: GetLTEAttachParameters rc=%d qmi=0x%04x\n", query_rc, query_error);
-                if (!p->fallback_apn[0]) {
-                    err = query_error;
-                    goto release;
-                }
-                selected_apn = p->fallback_apn;
-            } else {
-                if (!remember_queried_apn(p, epoch, a->sub, apn)) goto release;
-                selected_apn = apn;
-            }
-        }
-        step = "StartNetwork";
-        if (cancelled(p, epoch, 0) || qmi_wds_start_network(c, 0, selected_apn, 0, &handle, &err)) goto release;
+        if (start_call(p, epoch, c, a, line, &handle, &err, &step)) goto release;
         started = true;
         step = "GetCurrentSettings";
         for (unsigned i = 0; i < 30; ++i) {
@@ -231,9 +262,10 @@ static void *pdn_thread(void *opaque) {
         const struct attach *a = wanted(p);
         if (!a || done == p->epoch) {
             if (reported != p->epoch) {
-                fprintf(stderr, "pdn: wait radio=%u enabled=%u slot=%u apn1=%u apn2=%u guest=%u release_failed=%u\n",
-                        p->radio, p->enabled, p->slot, p->by_slot[0].apn[0] != 0,
-                        p->by_slot[1].apn[0] != 0, p->guest, p->release_failed);
+                fprintf(stderr, "pdn: wait radio=%u enabled=%u slot=%u one-ui=%u sim1=%u sim2=%u apn1=%u apn2=%u guest=%u "
+                        "release_failed=%u\n", p->radio, p->enabled, p->slot, p->line_slot, p->by_slot[0].mapped,
+                        p->by_slot[1].mapped, p->by_slot[0].apn[0] != 0, p->by_slot[1].apn[0] != 0, p->guest,
+                        p->release_failed);
                 reported = p->epoch;
             }
             pthread_cond_wait(&p->changed, &p->mu);
@@ -244,10 +276,12 @@ static void *pdn_thread(void *opaque) {
         p->busy = true;
         p->active_sub = a->sub;
         p->active_slot = (unsigned)(a - p->by_slot) + 1;
+        char line[APN_SIZE] = "";
+        if (p->active_slot == p->line_slot) memcpy(line, p->line_apn, sizeof line);
         pthread_mutex_unlock(&p->mu);
-        host_call(p, done, &current);
+        host_call(p, done, &current, line);
         pthread_mutex_lock(&p->mu);
-        p->busy = false;
+        p->busy = p->line_up = false;
         p->active_sub = -1;
         p->active_slot = 0;
         pthread_cond_broadcast(&p->changed);
@@ -286,6 +320,16 @@ fail:
 
 br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot) {
     return br_pdn_create_with_apn(scratch, NULL, radio, enabled, slot);
+}
+
+void br_pdn_prefer(br_pdn *p, unsigned slot, const char *apn) {
+    if (!p || slot > 2) return;
+    pthread_mutex_lock(&p->mu);
+    p->line_slot = slot;
+    memset(p->line_apn, 0, sizeof p->line_apn);
+    if (slot && apn && apn_bytes_valid((const uint8_t *)apn, strlen(apn))) memcpy(p->line_apn, apn, strlen(apn));
+    advance(p);
+    pthread_mutex_unlock(&p->mu);
 }
 
 void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary_slot, bool sole) {
@@ -328,7 +372,7 @@ void br_pdn_invalidate_attach(br_pdn *p, int sub, unsigned slot) {
     struct attach *a = &p->by_slot[slot - 1];
     if (a->mapped && a->sub == sub) {
         bool had_apn = a->apn[0] != 0;
-        bool selected = p->slot ? p->slot == slot : a->sole;
+        bool selected = chosen(p) == slot;
         bool active = p->busy && p->active_sub == sub && p->active_slot == slot;
         a->apn[0] = 0;
         if (active || (had_apn && selected)) advance(p);
@@ -349,7 +393,8 @@ bool br_pdn_note_attach(br_pdn *p, int sub, unsigned slot, bool sole, const uint
     }
     const struct attach *previous = wanted(p);
     *old = a;
-    if (previous != wanted(p) || previous == old) advance(p);
+    // A live call on One UI's APN does not need the attach APN.
+    if (previous != wanted(p) || (previous == old && !p->line_up)) advance(p);
     pthread_mutex_unlock(&p->mu);
     return true;
 }

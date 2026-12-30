@@ -29,6 +29,7 @@
 #   return-failsafes runtime/scripts/test-return-failsafes.sh: in-place return failsafe regression tests (audioserver
 #             restart/deferral, MediaTek/non-hardcoded composer discovery, shmem_enabled builtin echo restore)
 #   gunyah-engine runtime/scripts/test-gunyah-engine.sh: engine=gunyah in the switch preflight against a fake phone
+#   data-line runtime/scripts/test-data-line.sh: the switch's record of One UI's mobile data line, against a fake phone
 #   metal-amd only with METAL_AMD=1: the Galaxy A56's guest GPU stack. On Linux, userland/metal-amd/host-test.sh (the
 #             guest Mesa: its patches apply to Mesa cecc0e9, Mesa builds for Linux with radeonsi and the amdgpu virtio
 #             context, and the Darwin vdrm backend against a fake of the kernel's user client); then
@@ -131,6 +132,7 @@ suite() {
   part thermal-cap sh runtime/scripts/test-cpu-cap.sh
   part return-failsafes sh runtime/scripts/test-return-failsafes.sh
   part gunyah-engine sh runtime/scripts/test-gunyah-engine.sh
+  part data-line sh runtime/scripts/test-data-line.sh
   part display-link-policy "${CXX:-c++}" -std=c++17 -Werror -Wall -Wextra -fsyntax-only userland/metal/tests/display_links_policy.cpp
   # METAL_AMD=1: the A56's guest Mesa and its Metal layer (Mesa builds of several minutes each and about 1.7 GB in
   # out/metal-amd, so not by default; they need external/mesa-droidvm). The guest Mesa test is Linux only.

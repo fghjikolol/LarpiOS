@@ -485,6 +485,15 @@ fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled:
     }
 }
 
+/// What One UI used for mobile data, as oneios_switch.sh recorded it before it stopped One UI (`oneios-tool phone sim
+/// data-line --local`). None without the record: an older switch, or no answer from Android.
+fn one_ui_data_line(path: &str) -> Option<onecell::line::DataLine> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(1024).read_to_string(&mut text).ok()?;
+    onecell::line::DataLine::from_text(&text)
+}
+
 fn pdn_profile(config: &Config) -> Option<&str> {
     let profile = config
         .host
@@ -871,6 +880,7 @@ pub fn main(config: &Config) -> i32 {
         .then(|| s.root.clone()),
         native_cellular_apn: config.native_cellular_apn.clone(),
         cell_slot: config.cell_slot,
+        one_ui_data: if s25_pdn { one_ui_data_line("/data/control/base/data-line") } else { None },
         codec_socket: s.codec_socket(),
         carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
         carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },
@@ -1449,6 +1459,18 @@ fn gpu_runs_window_server(accel: &onebridges::hw::treble::GpuAccel, profile: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_uis_data_line_is_read_from_the_switchs_record() {
+        let file = std::env::temp_dir().join(format!("oneios-data-line-{}", std::process::id()));
+        let read = || one_ui_data_line(file.to_str().unwrap()).map(|line| line.to_text());
+        assert_eq!(read(), None);
+        for (text, line) in [("slot=1\ndata=on\napn=internet\n", true), ("", false), ("slot=1\n", false)] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read().as_deref(), line.then_some(text));
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn restart_request_maps_to_exit_restart_after_teardown() {

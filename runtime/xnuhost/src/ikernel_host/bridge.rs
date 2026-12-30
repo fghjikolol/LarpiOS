@@ -107,6 +107,8 @@ pub struct Paths {
     pub native_cellular_apn: Option<String>,
     /// `cell-slot=`: the SIM slot of iOS's mobile data (0: automatic).
     pub cell_slot: u8,
+    /// One UI's own data line, which `cell-slot=auto` follows.
+    pub one_ui_data: Option<onecell::line::DataLine>,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -181,6 +183,7 @@ impl Default for Paths {
             s26_slot_preferences_root: None,
             native_cellular_apn: None,
             cell_slot: 0,
+            one_ui_data: None,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -527,6 +530,7 @@ impl Bridge {
                 self.paths.s26_slot_preferences_root.clone(),
                 self.paths.native_cellular_apn.clone(),
                 self.paths.cell_slot,
+                self.paths.one_ui_data.clone(),
             );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {

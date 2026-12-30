@@ -13,13 +13,15 @@ pub mod euicc;
 use crate::proto::*;
 
 /// Only the exclusive native S25 and S25 Ultra backend provides this policy.
-/// Slot 0 means automatic selection when exactly one SIM is available.
+/// Slot 0 means automatic selection: One UI's line, or the only SIM.
 pub struct PdnConfig {
     pub scratch: std::ffi::CString,
     pub apn: Option<std::ffi::CString>,
     pub radio: bool,
     pub enabled: bool,
     pub slot: u8,
+    /// One UI's own data line: its slot (1 or 2) and the APN it uses there.
+    pub line: Option<(u8, Option<std::ffi::CString>)>,
 }
 
 pub type Callback = Box<dyn Fn(u64, u16, &[u8]) + Send + Sync>;

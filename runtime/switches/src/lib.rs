@@ -770,8 +770,9 @@ pub const SWITCHES: &[Switch] = &[
             conf("cell-slot", Kind::Choice(&["auto", "1", "2"]), "auto", None),
             "Cellular",
             "Data SIM",
-            "The SIM slot for mobile data in iOS. With two active SIMs, choose 1 or 2: with auto, native cellular \
-             starts data only when a single SIM is ready (the S26 Ultra follows the choice made in iOS).",
+            "The SIM that iOS uses for mobile data. auto follows One UI on the S25 and S25 Ultra: the same SIM, and no \
+             mobile data while it is off there or you roam without data roaming. Elsewhere auto needs a single \
+             active SIM (S26 Ultra: the choice made in iOS). 1 or 2 forces a SIM and is always on.",
         )
     },
     Switch {
