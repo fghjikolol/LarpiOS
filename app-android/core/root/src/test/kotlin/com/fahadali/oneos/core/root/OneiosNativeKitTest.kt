@@ -160,7 +160,7 @@ class OneiosNativeKitTest {
     }
 
     // iOS 27.3 alone in the native root, without an image set beside it.
-    private val nativeOnly = installed.copy(image = null, nativeVersion = "27.3", nativeBuild = "24C69")
+    private val nativeOnly = installed.copy(image = null, nativeBuild = "24C69")
 
     private fun importKit(st: OneiosStatus, kit: List<String>, patches: List<String> = report()): Pair<String, List<Verb>> {
         val calls = mutableListOf<Verb>()
