@@ -3225,19 +3225,29 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CellularHost {
+    S25,
     S25Ultra,
     S26Ultra,
     Other,
 }
 
+impl CellularHost {
+    /// xnuhost's device table turns native cellular on for these. Their guests follow the setting both ways, also one
+    /// that was prepared before the default.
+    fn on_by_default(self) -> bool {
+        matches!(self, Self::S25 | Self::S25Ultra)
+    }
+}
+
 /// Keep the physical checks in sync with xnuhost's session::native_cellular_host.
 /// A forced profile, vendor model fallback or SoC alone cannot select a radio default.
 fn cellular_host(model: &str, device: &str, soc_model: &str) -> CellularHost {
-    if model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
-        && device == "pa3q"
-        && soc_model.eq_ignore_ascii_case("SM8750")
-    {
+    let line = |prefix: &[u8]| model.as_bytes().get(..7).is_some_and(|m| m.eq_ignore_ascii_case(prefix));
+    let sm8750 = soc_model.eq_ignore_ascii_case("SM8750");
+    if line(b"SM-S938") && device == "pa3q" && sm8750 {
         CellularHost::S25Ultra
+    } else if line(b"SM-S931") && device == "pa1q" && sm8750 {
+        CellularHost::S25
     } else if model.eq_ignore_ascii_case("SM-S948B") && device == "m3q" && soc_model.eq_ignore_ascii_case("SM8850") {
         CellularHost::S26Ultra
     } else {
@@ -3249,7 +3259,7 @@ fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool>
     let native = session_flag_opt(conf, "native-cellular")?;
     let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
     Ok(match host {
-        CellularHost::S25Ultra => native.unwrap_or(true),
+        CellularHost::S25 | CellularHost::S25Ultra => native.unwrap_or(true),
         CellularHost::S26Ultra => s26 && native != Some(false),
         CellularHost::Other => native.unwrap_or(false),
     })
@@ -3275,7 +3285,7 @@ fn sync_native_cellular_from_snapshot(snapshot: &str, conf: &str) -> Result<bool
         (Some(model), Some(device), Some(soc), None) => cellular_host(model.trim(), device.trim(), soc.trim()),
         _ => CellularHost::Other,
     };
-    if host == CellularHost::S25Ultra {
+    if host.on_by_default() {
         let mut settings = String::new();
         for line in snapshot.lines().filter_map(|line| line.strip_prefix("@@V54_IMAGE ")) {
             settings.push_str(line);
@@ -5747,17 +5757,26 @@ esac
     }
 
     #[test]
-    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_ultra() {
+    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25s() {
         use CellularHost::*;
-        for model in ["SM-S938B", "SM-S938U1", "sm-s938n"] {
-            let host = cellular_host(model, "pa3q", "sm8750");
-            assert_eq!(host, S25Ultra);
+        for (model, device, row) in [
+            ("SM-S938B", "pa3q", S25Ultra),
+            ("SM-S938U1", "pa3q", S25Ultra),
+            ("sm-s938n", "pa3q", S25Ultra),
+            ("SM-S931B", "pa1q", S25),
+            ("SM-S931U1", "pa1q", S25),
+        ] {
+            let host = cellular_host(model, device, "sm8750");
+            assert_eq!(host, row);
             assert!(sync_native_cellular_for_host("", host).unwrap());
             assert!(sync_native_cellular_for_host("native-cellular=1\ns26-cellular=0", host).unwrap());
             assert!(!sync_native_cellular_for_host("native-cellular=0\ns26-cellular=1", host).unwrap());
         }
         for (model, device, soc) in [
-            ("SM-S931B", "pa1q", "SM8750"),
+            ("SM-S931B", "pa3q", "SM8750"),
+            ("SM-S931B", "pa1q", "SM8650"),
+            ("SM-S938B", "pa1q", "SM8750"),
+            ("SM-S937B", "pa1q", "SM8750"),
             ("SM-S936B", "pa3q", "SM8750"),
             ("SM-S938U", "pa2q", "SM8750"),
             ("SM-S938U", "PA3Q", "SM8750"),
@@ -5814,6 +5833,9 @@ esac
         let overlay = format!("{image}@@V54_IMAGE native-cellular=1\n");
         assert!(sync_native_cellular_from_snapshot(&overlay, "").unwrap());
         assert!(!sync_native_cellular_from_snapshot(&overlay, "native-cellular=0").unwrap());
+        let base = "@@V54_CELLULAR\tSM-S931B\tpa1q\tSM8750\n@@V54_IMAGE native-cellular=0\n";
+        assert!(!sync_native_cellular_from_snapshot(base, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(base, "native-cellular=1").unwrap());
         for incomplete in ["", "@@V54_CELLULAR\tSM-S938B\tpa3q", "@@V54_CELLULAR\tSM-S938B\tpa3q\tSM8750\textra"] {
             assert!(!sync_native_cellular_from_snapshot(incomplete, "").unwrap());
         }
@@ -5833,7 +5855,7 @@ esac
             assert!(sync_native_cellular_for_host(&format!("  s26-cellular={value}\r\n"), S26Ultra).unwrap());
         }
         for value in ["0", "no", "false"] {
-            for host in [S25Ultra, Other] {
+            for host in [S25, S25Ultra, Other] {
                 assert!(!sync_native_cellular_for_host(&format!("native-cellular=1\nnative-cellular={value}\n"), host)
                     .unwrap());
             }

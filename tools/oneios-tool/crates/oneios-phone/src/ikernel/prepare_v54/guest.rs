@@ -3,9 +3,9 @@
 //! known V54 default root or a verified upgrade candidate.
 
 use super::super::{
-    airplay_clock_default, camera_lens_map, current_cellular_host, pin_bundle_in_icon_state,
-    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, AUTH_HELPERS, CAMERA_PREFS,
-    ONEIOS_APP_BUNDLE_ID,
+    airplay_clock_default, camera_lens_map, current_cellular_host, load_sync_identity_profile,
+    pin_bundle_in_icon_state, sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, AUTH_HELPERS,
+    CAMERA_PREFS, ONEIOS_APP_BUNDLE_ID,
 };
 use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
@@ -32,6 +32,8 @@ const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCa
 const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
+const IDENTITY: &str = "System/Library/Caches/idroid/identity";
+const MODEM_KEY: &str = "baseband_version=";
 const SMS_RECORD_STORE: &str = oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_PREFS;
 const ICON_STATES: [&str; 2] = [
     "private/var/mobile/Library/SpringBoard/IconState.plist",
@@ -69,9 +71,34 @@ pub(super) struct Payload {
     camera_zoom: bool,
     cellular_host: CellularHost,
     pub(super) native_cellular: bool,
+    /// The modem version that One UI reports, with native cellular.
+    modem: Option<String>,
     jailbreak: bool,
     nativemetal: bool,
     synthesized_sums: bool,
+}
+
+fn host_modem() -> Option<String> {
+    let prop = Command::new("/system/bin/getprop").arg("gsm.version.baseband").output().ok()?;
+    let version = String::from_utf8(prop.stdout).ok().filter(|_| prop.status.success())?;
+    load_sync_identity_profile(None, Some(&version)).baseband_version
+}
+
+/// The guest's identity with One UI's modem version, when it has another one or none. CommCenter takes over Android's
+/// running modem only with it (runtime/ikernel/src/baseband.rs, prepare_guest_preboot), and a guest that was prepared
+/// before native cellular never got one.
+fn identity_with_modem(root: &Path, modem: Option<&str>) -> Result<Option<String>> {
+    let path = root.join(IDENTITY);
+    let (Some(modem), Some(meta)) = (modem, optional(&path)?) else { return Ok(None) };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    if text.lines().rev().find_map(|line| line.strip_prefix(MODEM_KEY)) == Some(modem) {
+        return Ok(None);
+    }
+    let kept = text.lines().filter(|line| !line.starts_with(MODEM_KEY));
+    Ok(Some(kept.chain([format!("{MODEM_KEY}{modem}").as_str()]).map(|line| format!("{line}\n")).collect()))
 }
 
 fn uicache_enabled(root: &Path, jailbreak: bool) -> Result<bool> {
@@ -339,7 +366,7 @@ impl Payload {
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
-        if cellular_host == CellularHost::S25Ultra {
+        if cellular_host.on_by_default() {
             // Migrate old roots once and refresh when the effective setting changes.
             stamp.push_str(if native_cellular { ":s25-cell-on" } else { ":s25-cell-off" });
         }
@@ -348,11 +375,22 @@ impl Payload {
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
         let jailbreak = stamp_jailbreak(&mut stamp, &stage.join("ikernel-root"), config)?;
-        Ok(Self { files, stamp, camera_zoom, cellular_host, native_cellular, jailbreak, nativemetal, synthesized_sums })
+        let modem = if native_cellular { host_modem() } else { None };
+        Ok(Self {
+            files,
+            stamp,
+            camera_zoom,
+            cellular_host,
+            native_cellular,
+            modem,
+            jailbreak,
+            nativemetal,
+            synthesized_sums,
+        })
     }
 
     pub(super) fn sync_cellular_overrides(&self, root: &Path) -> Result<()> {
-        if self.cellular_host == CellularHost::S25Ultra {
+        if self.cellular_host.on_by_default() {
             parent_dirs(root, DISABLED)?;
             launchd::sync_cellular_overrides(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native cellular overrides: {e}"))?;
@@ -502,7 +540,10 @@ impl Payload {
                 return Ok(false);
             }
         }
-        if optional(&root.join(LEGACY_CELL_DATA))?.is_some() || sileo_to_place(root, self.jailbreak)?.is_some() {
+        if optional(&root.join(LEGACY_CELL_DATA))?.is_some()
+            || sileo_to_place(root, self.jailbreak)?.is_some()
+            || identity_with_modem(root, self.modem.as_deref())?.is_some()
+        {
             return Ok(false);
         }
         if self.cellular_host == CellularHost::S26Ultra
@@ -573,6 +614,12 @@ impl Payload {
                 fs::write(target, bytes)?;
                 updates.push((SMS_RECORD_STORE, 0o600));
             }
+        }
+        if let Some(text) = identity_with_modem(root, self.modem.as_deref())? {
+            let target = tmp.join(IDENTITY);
+            fs::create_dir_all(target.parent().unwrap())?;
+            fs::write(target, text)?;
+            updates.push((IDENTITY, fs::metadata(root.join(IDENTITY))?.permissions().mode() & 0o777));
         }
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         configure_bootstrap_jobs(&tmp.join(LAUNCHD), self.jailbreak, uicache_enabled(root, self.jailbreak)?)?;
@@ -1000,6 +1047,7 @@ mod tests {
             camera_zoom: false,
             cellular_host: CellularHost::Other,
             native_cellular,
+            modem: None,
             jailbreak: false,
             nativemetal: false,
             synthesized_sums: false,
@@ -1407,6 +1455,41 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_prepared_without_the_modem_version_gets_the_one_of_one_ui() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        // No identity file (another guest) and no answer from One UI change nothing.
+        assert_eq!(identity_with_modem(&root, Some("S931BXXUCDZIF")).unwrap(), None);
+        member(&root, IDENTITY, b"product=iPhone18,2\nserial=ABC\nbaseband_chipset=mav25\n");
+        assert_eq!(identity_with_modem(&root, None).unwrap(), None);
+        let text = identity_with_modem(&root, Some("S931BXXUCDZIF")).unwrap().unwrap();
+        assert_eq!(text, "product=iPhone18,2\nserial=ABC\nbaseband_chipset=mav25\nbaseband_version=S931BXXUCDZIF\n");
+        member(&root, IDENTITY, text.as_bytes());
+        assert_eq!(identity_with_modem(&root, Some("S931BXXUCDZIF")).unwrap(), None);
+        // A One UI update brings a new modem: one line, everything else as it was.
+        let text = identity_with_modem(&root, Some("S931BXXUDEAA1")).unwrap().unwrap();
+        assert_eq!(text.matches(MODEM_KEY).count(), 1);
+        assert!(text.starts_with("product=iPhone18,2\nserial=ABC\n") && text.ends_with("=S931BXXUDEAA1\n"));
+
+        let payload = |modem: Option<&str>| Payload {
+            files: Vec::new(),
+            stamp: "runtime".into(),
+            camera_zoom: false,
+            cellular_host: CellularHost::S25,
+            native_cellular: true,
+            modem: modem.map(str::to_owned),
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, b"runtime");
+        assert!(payload(None).current(&root).unwrap());
+        assert!(payload(Some("S931BXXUCDZIF")).current(&root).unwrap());
+        assert!(!payload(Some("S931BXXUDEAA1")).current(&root).unwrap());
+    }
+
+    #[test]
     fn sileo_gets_its_place_on_the_home_screen_once() {
         use oneios_fwprep::plistx::{dict, marshal_binary, s, strs, unmarshal};
         let (stage, _guard) = super::super::tests::fixture();
@@ -1424,6 +1507,7 @@ mod tests {
             camera_zoom: false,
             cellular_host: CellularHost::Other,
             native_cellular: false,
+            modem: None,
             jailbreak,
             nativemetal: false,
             synthesized_sums: false,
@@ -1464,23 +1548,25 @@ mod tests {
         legacy_kit(&stage);
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
-        let load = |conf, host| Payload::load_for_host(&stage, conf, "SM-S938B", "24C69", host).unwrap();
-        let other = load("", CellularHost::Other);
-        let default = load("", CellularHost::S25Ultra);
-        let off = load("native-cellular=0", CellularHost::S25Ultra);
-        assert!(default.native_cellular && !off.native_cellular && !other.native_cellular);
-        assert_eq!(default.stamp, load("native-cellular=1", CellularHost::S25Ultra).stamp);
-        assert_ne!(other.stamp, default.stamp);
-        assert_ne!(default.stamp, off.stamp);
-        let saved = dict([("com.apple.CommCenter", b(true)), ("com.example.unrelated", b(true))]);
-        member(&root, DISABLED, &marshal_binary(&saved).unwrap());
-        let flags = || unmarshal(&fs::read(root.join(DISABLED)).unwrap()).unwrap();
-        other.sync_cellular_overrides(&root).unwrap();
-        assert_eq!(flags(), saved);
-        default.sync_cellular_overrides(&root).unwrap();
-        assert_eq!(flags(), dict([("com.example.unrelated", b(true))]));
-        off.sync_cellular_overrides(&root).unwrap();
-        assert_eq!(flags().as_dictionary().unwrap()["com.apple.CommCenter"], b(true));
+        for (host, model) in [(CellularHost::S25Ultra, "SM-S938B"), (CellularHost::S25, "SM-S931B")] {
+            let load = |conf, host| Payload::load_for_host(&stage, conf, model, "24C69", host).unwrap();
+            let other = load("", CellularHost::Other);
+            let default = load("", host);
+            let off = load("native-cellular=0", host);
+            assert!(default.native_cellular && !off.native_cellular && !other.native_cellular);
+            assert_eq!(default.stamp, load("native-cellular=1", host).stamp);
+            assert_ne!(other.stamp, default.stamp);
+            assert_ne!(default.stamp, off.stamp);
+            let saved = dict([("com.apple.CommCenter", b(true)), ("com.example.unrelated", b(true))]);
+            member(&root, DISABLED, &marshal_binary(&saved).unwrap());
+            let flags = || unmarshal(&fs::read(root.join(DISABLED)).unwrap()).unwrap();
+            other.sync_cellular_overrides(&root).unwrap();
+            assert_eq!(flags(), saved);
+            default.sync_cellular_overrides(&root).unwrap();
+            assert_eq!(flags(), dict([("com.example.unrelated", b(true))]));
+            off.sync_cellular_overrides(&root).unwrap();
+            assert_eq!(flags().as_dictionary().unwrap()["com.apple.CommCenter"], b(true));
+        }
     }
 
     #[test]
@@ -1497,6 +1583,7 @@ mod tests {
             camera_zoom: false,
             cellular_host: CellularHost::Other,
             native_cellular: false,
+            modem: None,
             jailbreak: false,
             nativemetal: false,
             synthesized_sums: false,
@@ -1559,6 +1646,7 @@ mod tests {
             camera_zoom: false,
             cellular_host: CellularHost::Other,
             native_cellular: false,
+            modem: None,
             jailbreak: false,
             nativemetal: false,
             synthesized_sums: false,

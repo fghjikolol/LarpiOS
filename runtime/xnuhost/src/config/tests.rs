@@ -2079,6 +2079,18 @@ fn host_device() {
     // perf_mode.rs: only this phone has a mode by itself; a nap is never a default.
     assert_eq!((c.perf_mode, c.still_screen_fps, c.screen_off_saver), (PerfMode::Balanced, 60, true));
     assert!(c.charge_heat_limit && c.screen_off_nap == 0);
+    // Mobile data: by itself in the native engine, on request in a hosted session, and an explicit 0 always wins.
+    assert_eq!((c.engine, c.native_cellular_request()), (Engine::Xnu, Some(false)));
+    for (sets, on) in [
+        (&["engine=ikernel"][..], true),
+        (&["engine=ikernel", "native-cellular=0"], false),
+        (&["native-cellular=1"], true),
+        (&["native-cellular=0"], false),
+    ] {
+        let c = rig.finish_sets(Some(&props), None, sets).unwrap();
+        assert_eq!(c.native_cellular_request(), Some(on), "{sets:?}");
+        assert_eq!(c.switch_value("native-cellular").as_deref(), Some(if on { "1" } else { "0" }), "{sets:?}");
+    }
     let user = rig.finish_sets(Some(&props), None, &["perf-mode=fast", "still-screen-fps=0"]).unwrap();
     assert_eq!((user.perf_mode, user.still_screen_fps, user.screen_off_saver), (PerfMode::Fast, 0, true));
     assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
@@ -4463,7 +4475,7 @@ fn cellular_apn_uses_the_modem_label_limits_and_respects_overrides() {
 }
 
 #[test]
-fn base_s25_native_cellular_is_only_on_request() {
+fn base_s25_native_cellular_is_never_the_hosted_engines_own_choice() {
     let mut config = Config { host: onebridges::hw::host_find("galaxy-s25").map(Host), ..Config::default() };
     assert!(config.host.is_some());
     assert_eq!(config.native_cellular_request(), Some(false));

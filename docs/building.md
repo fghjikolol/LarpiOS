@@ -1557,7 +1557,8 @@ the same missing-job migration during the guest update on the default 24B156 roo
 
 Both `prepare-v54` and `sync-v54` restore CommCenter, its mobile helper and on-demand CallKit
 listeners by default on a Galaxy S25 Ultra whose Android properties match `SM-S938*`, `pa3q`
-and `SM8750` together. Set `native-cellular=0` to disable them. On this phone the session
+and `SM8750` together, and on a base S25 with `SM-S931*`, `pa1q` and `SM8750`. Set `native-cellular=0`
+to disable them. On these phones the session
 setting takes precedence over the image overlay, which overrides the base image. The matched S26 Ultra still
 requires `s26-cellular=1`. Other phones require `native-cellular=1`. An explicit
 `native-cellular=0` wins on every phone.
@@ -3238,7 +3239,7 @@ with the v31 launchd policy. For an offline copy of a v14 through v30 iPhone roo
 `out/ikernel/host/fwprep job -root DIR` updates the cache in place using its stock backup.
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
-metadata. On the matched S25 Ultra, the updated phone tool restores the stock cellular jobs by
+metadata. On the matched S25 and S25 Ultra, the updated phone tool restores the stock cellular jobs by
 default in `prepare-v54` and honors `native-cellular=0` when migrating existing Data.
 Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
 

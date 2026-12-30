@@ -752,14 +752,15 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         line: false,
         auto: Some(
-            "Automatic in Takeover on Galaxy S25 Ultra with iKernel, and on matched S24 Ultra or S25 Ultra with hosted XNU.",
+            "Automatic in Takeover on Galaxy S25 and S25 Ultra with iKernel, and on matched S24 Ultra or S25 Ultra with \
+             hosted XNU.",
         ),
         ..text(
             conf("native-cellular", BOOL, "0", None),
             "Cellular",
             "Native cellular baseband",
-            "1: request the native Qualcomm QMUX/QRTR baseband bridge in Takeover. 0: disable it, including on S25 Ultra \
-             and when s26-cellular=1. Re-run sync-v54 after changing iKernel settings.",
+            "1: request the native Qualcomm QMUX/QRTR baseband bridge in Takeover. 0: disable it, including on S25, S25 \
+             Ultra and when s26-cellular=1. Re-run sync-v54 after changing iKernel settings.",
         )
     },
     Switch {

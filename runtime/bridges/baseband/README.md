@@ -54,8 +54,7 @@ Run `sh runtime/tests/pdn.sh` from the repository root to exercise the
 transactions and concurrent handoff without a modem. The revised S25 Ultra
 code has not been phone-booted.
 
-The matched base S25 uses the same worker
-[on request](../../../docs/cellular.md#base-galaxy-s25-on-request).
+The matched [base S25](../../../docs/cellular.md#base-galaxy-s25) uses the same worker.
 
 ## Boot 37 and validation
 
