@@ -1437,10 +1437,10 @@ from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `oneios-tool release
 ## The S25 test build of this fork
 
 This is not a release. A push to a branch named `s25-*` runs `.github/workflows/s25-build.yml`. It puts what the branch
-changes into the official 0.1.128 package, and nothing else. The result is the run's artifact `oneios-runtime-s25`, kept
+changes into the official 0.1.129 package, and nothing else. The result is the run's artifact `oneios-runtime-s25`, kept
 for 14 days. Three jobs:
 
-- `programs` checks its own recipe first. It builds the untouched 0.1.128 with the compiler of the official package (rustc
+- `programs` checks its own recipe first. It builds the untouched 0.1.129 with the compiler of the official package (rustc
   1.100.1), in folders with the names that the official programs contain, and stops unless every program comes out byte for
   byte. Then it builds the branch the same way. A program that the branch does not change comes out like the official one;
   the others go on, with `lib/switches.json` from the branch's catalog.
@@ -1451,8 +1451,8 @@ for 14 days. Three jobs:
   its published SHA-256, `oneios-tool package manifest` writes its `runtime.json` again byte for byte, no other file
   changed, and every setting of the official catalog is still there.
 
-Its version is `0.1.128.1-s25.N`. OneOS compares the numbers before the `-`, so the official 0.1.128 does not replace
-it, and 0.1.129 does. The same fork's `s25-app*` branches hold the matching OneOS app, whose **Pause automatic updates**
+Its version is `0.1.129.1-s25.N`. OneOS compares the numbers before the `-`, so the official 0.1.129 does not replace
+it, and 0.1.130 does. The same fork's `s25-app*` branches hold the matching OneOS app, whose **Pause automatic updates**
 keeps such a build on the phone. It carries the jailbreak files of the official app, byte for byte.
 
 ## Versions

@@ -1,7 +1,7 @@
 #!/bin/bash
 # The official runtime package of $BASE, checked against $BASE_SHA256 and unpacked into a new folder (s25-build.yml).
 # BASE_COMMIT, the commit it was built from, goes to the job's environment.
-#   BASE=0.1.128 BASE_SHA256=... .github/scripts/s25-official.sh DIR
+#   BASE=0.1.129 BASE_SHA256=... .github/scripts/s25-official.sh DIR
 set -euo pipefail
 dir=$1 name=oneios-runtime-$BASE-arm64.tar.zst
 mkdir "$dir"

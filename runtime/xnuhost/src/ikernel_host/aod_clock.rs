@@ -697,12 +697,13 @@ impl Drop for AodClock {
 }
 
 /// How many points of a BGRA picture are lit, of those looked at: every eighth in every eighth row.
+#[cfg(any(test, target_os = "android"))]
 fn count_lit(pixels: &[u8], width: usize) -> (u32, u32) {
     // Darker than this no eye finds it at AOD's brightness.
     const DARK: u8 = 24;
     let (mut lit, mut of) = (0, 0);
     for row in pixels.chunks_exact(width * 4).step_by(8) {
-        for p in row.chunks_exact(4).step_by(8) {
+        for p in row.as_chunks::<4>().0.iter().step_by(8) {
             of += 1;
             lit += u32::from(p[0].max(p[1]).max(p[2]) > DARK);
         }
@@ -848,7 +849,7 @@ mod tests {
             let p = picture(w as u32, h as u32, &reading, minute);
             assert_eq!(p.pixels.len(), w * h * 4);
             let mut lit = 0;
-            for (i, px) in p.pixels.chunks_exact(4).enumerate() {
+            for (i, px) in p.pixels.as_chunks::<4>().0.iter().enumerate() {
                 assert!(px[0] == px[1] && px[1] == px[2] && px[3] == 0);
                 if px[0] != 0 {
                     let (x, y) = (i % w, i / w);
@@ -875,7 +876,7 @@ mod tests {
     #[test]
     fn a_black_picture_has_no_lit_points() {
         let mut bgra = vec![0u8; 640 * 480 * 4];
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             p[3] = 255; // the fourth byte is no light
         }
         assert_eq!(count_lit(&bgra, 640), (0, 4800));
@@ -1048,7 +1049,7 @@ mod tests {
         let mut ppm = b"P6\n3240 2340\n255\n".to_vec();
         for y in 0..2340 {
             for p in &out {
-                for px in p.pixels[y * 1080 * 4..(y + 1) * 1080 * 4].chunks_exact(4) {
+                for px in p.pixels[y * 1080 * 4..(y + 1) * 1080 * 4].as_chunks::<4>().0 {
                     ppm.extend_from_slice(&px[..3]);
                 }
             }

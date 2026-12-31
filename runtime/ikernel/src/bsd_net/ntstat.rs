@@ -631,7 +631,7 @@ impl Message {
         let cell = s.kind & CELL != 0;
         let index = if cell { bsd_if::IFINDEX_CELL } else { bsd_if::IFINDEX_WIFI };
         // CELLULAR | EXPENSIVE, or WIFI | WIFI_INFRA, and NON_LOCAL.
-        let properties = 0x1000 | if cell { 0x44 } else { 0x1_0008 };
+        let properties = 0x1000 | if cell { 0x44 } else { 0x0001_0008 };
         let pid = s.pid as u32;
         let ids = self.u64(u64::from(pid)).u64(u64::from(pid)).u64(s.begun_ticks).u64(crate::commpage::absolute_time());
         let name = |m: Message| m.bytes(&s.who.name).zeros(64 - s.who.name.len());
@@ -692,7 +692,7 @@ impl Source {
 
 impl Watch {
     fn takes(&self, pid: i32, kind: u32, who: &Who) -> bool {
-        let properties = 0x1000 | if kind & CELL != 0 { 0x44 } else { 0x1_0008 };
+        let properties = 0x1000 | if kind & CELL != 0 { 0x44 } else { 0x0001_0008 };
         let interfaces = self.filter & FILTER_INTERFACES;
         self.provider == if kind & 1 == 0 { TCP } else { UDP }
             && (interfaces == 0 || interfaces & properties != 0)
@@ -1129,7 +1129,10 @@ mod tests {
         assert_eq!((kind, m.len()), (UPDATE, 152 + 280));
         assert_eq!((u64_of(&m, 64), u64_of(&m, 80), u64_of(&m, 88)), (0, 300, 100));
         let udp = &m[152..];
-        assert_eq!((u32_of(udp, 112), u32_of(udp, 128), u32_of(udp, 196), u32_of(udp, 272)), (4, 200, 200, 0x1_1008));
+        assert_eq!(
+            (u32_of(udp, 112), u32_of(udp, 128), u32_of(udp, 196), u32_of(udp, 272)),
+            (4, 200, 200, 0x0001_1008)
+        );
         assert_eq!(&udp[132..139], b"Safari\0");
         let (kind, _, m) = next(&ios).unwrap();
         assert_eq!((kind, u64_of(&m, 0)), (SUCCESS, 9));

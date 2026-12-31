@@ -2550,7 +2550,7 @@ mod tests {
                         st[20..24].copy_from_slice(&500u32.to_le_bytes());
                         peer.write_all(&st).unwrap();
                     }
-                    MSG_POWER => frames.push((MSG_POWER, u16::from(req[8]) | u16::from(req[5] & POWER_HELD) * HELD)),
+                    MSG_POWER => frames.push((MSG_POWER, u16::from(req[8]) | (u16::from(req[5] & POWER_HELD) * HELD))),
                     MSG_SET => frames.push((MSG_SET, u16::from_le_bytes([req[8], req[9]]))),
                     _ => {}
                 }
