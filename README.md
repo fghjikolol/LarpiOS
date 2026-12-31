@@ -1,7 +1,7 @@
 # OneiOS Keep
 
 "Performance" and "Naps with Screen Off" inside the OneiOS app in iOS, for official OneiOS runtimes, as a module for
-KernelSU, KernelSU Next, APatch or Magisk. It lives beside OneiOS, changes none of its files, and so survives every update of the
+KernelSU, KernelSU Next or APatch. It lives beside OneiOS, changes none of its files, and so survives every update of the
 runtime and the app.
 
 ## What it does while iOS runs
