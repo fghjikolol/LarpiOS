@@ -80,7 +80,8 @@ jobs:
           sudo mkdir -p "$run"
           sudo chown "$(id -u)" "$run"
           answer() {
-            printf '{"version":1,"mode":"%s","nap_minutes":0,"nap_available":true,"cpu_percent":%s,"answered":%s,"note":""}\n' "$@" > "$run/keep.json"
+            printf '{"version":1,"mode":"%s","nap_minutes":0,"nap_available":true,"cpu_percent":%s,"answered":%s,"note":""}\n' "$@" > "$run/keep.json.new"
+            mv -f "$run/keep.json.new" "$run/keep.json"
           }
           answer balanced 65 0
           device=$(xcrun simctl list devices available -j |
@@ -94,8 +95,6 @@ jobs:
             while [ ! -e out/stop ]; do
               if [ -f "$run/keep.request" ]; then
                 mv "$run/keep.request" out/request
-                sleep 1
-                xcrun simctl io "$device" screenshot --type=jpeg out/page.jpg
                 state=(cool 55 "$(sed -n 's/^id=//p' out/request)")
               fi
               answer "${state[@]}"
@@ -108,6 +107,7 @@ jobs:
             ! grep -q "TRY done\|TRY no button" out/console.txt || break
             sleep 1
           done
+          xcrun simctl io "$device" screenshot --type=jpeg out/page.jpg
           touch out/stop
           xcrun simctl terminate "$device" org.oneios.ControlCenter || true
           grep "TRY\|Keep" out/console.txt | cut -c1-240 || head -c 3000 out/console.txt

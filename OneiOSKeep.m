@@ -101,12 +101,12 @@ static NSDictionary *fresh_report(void) {
     NSDictionary *report = fresh_report();
     BOOL changed = !(report == _report || [report isEqual:_report]);
     _report = report;
-    if (_askedKey != nil) {
-        if ([number_of(report, @"answered") integerValue] == _askedID) {
+    if (_askedKey != nil || _unanswered) { // a late answer counts too
+        if (_askedID != 0 && [number_of(report, @"answered") integerValue] == _askedID) {
             _askedKey = nil;
             _unanswered = NO;
             changed = YES;
-        } else if (-_askedAt.timeIntervalSinceNow > kAnswerWithin) {
+        } else if (_askedKey != nil && -_askedAt.timeIntervalSinceNow > kAnswerWithin) {
             _askedKey = nil;
             _unanswered = YES;
             changed = YES;
