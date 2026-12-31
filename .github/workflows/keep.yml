@@ -12,6 +12,14 @@ defaults:
   run:
     shell: bash
 jobs:
+  official:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The files of the official release and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/akshaynexus/OneiOS/releases/tags/$OFFICIAL" --jq '.assets[] | [.name, .size, .digest] | @tsv'
   script:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -59,6 +67,9 @@ jobs:
           mkdir -p "$app"
           xcrun --sdk iphonesimulator clang -target x86_64-apple-ios26.0-simulator "${common[@]}" "${sources[@]}" -o "$app/OneiOS"
           cp "$s/Info.plist" "$app/"
+          plutil -replace CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$app/Info.plist"
+          plutil -replace DTPlatformName -string iphonesimulator "$app/Info.plist"
+          plutil -remove UIRequiredDeviceCapabilities "$app/Info.plist"
           cp out/sim.dylib "$app/OneiOSKeep.dylib"
           sh module/keep.sh library "$app/OneiOS" @executable_path/OneiOSKeep.dylib
           codesign --force --sign - "$app/OneiOSKeep.dylib"
