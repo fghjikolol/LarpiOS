@@ -686,7 +686,7 @@ Passing `--with-ikernel` (or `WITH_IKERNEL=1`) to `build runtime`, `build packag
 the matching Reims host and shader compiler, Turnip, the Vulkan shim and all four hooks, the signed
 `reims-graphics.bundle`, and the mandatory verified `UniXNU/NativeMetal` bundle (`lib/guest/NativeAdrenoMetal.bundle`
 and `NativeAdrenoMetal.build.json`) and notices so users can switch freely between `ikernel-gpu-engine=reims` (default)
-and `nativemetal` in the Switches UI. It builds `lib,driver,bundle` (plus `native-metal` when `METAL_DIR` does not
+and `nativemetal` in the Switches UI. It builds `lib,tuned,driver,bundle` (plus `native-metal` when `METAL_DIR` does not
 already supply `UniXNU/NativeMetal`) when `IKERNEL_DIR` is unset. `build all --with-ikernel` requires the default
 `--metal-runtime nativemetal` (reusing the single `guest` lane build without building `UniXNU/NativeMetal` twice).
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the

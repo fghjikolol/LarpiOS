@@ -1220,7 +1220,7 @@ mod tests {
                 "--guest-parts",
                 "audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer,netbench",
                 "--gpu-parts",
-                "lib,driver,bundle",
+                "lib,tuned,driver,bundle",
                 "--out",
                 "/repo/out/ikernel"
             ]
@@ -1236,7 +1236,7 @@ mod tests {
         let args = &native.next().unwrap().args;
         assert!(native.next().is_none());
         assert!(args.iter().any(|arg| arg.ends_with(",netbench,audio-mac,dns-mac,mac-input")));
-        assert!(args.iter().any(|arg| arg == "lib,driver,bundle,bundle-mac"));
+        assert!(args.iter().any(|arg| arg == "lib,tuned,driver,bundle,bundle-mac"));
 
         let rt_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel", "--no-package"]).unwrap());
         let rt_lanes = build_lanes(&rt_plan, 12);
