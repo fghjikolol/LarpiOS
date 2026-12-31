@@ -16,6 +16,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 /// as long as the panel can distinguish them from its off level.
 pub const AOD_DIM_LEVEL_DEFAULT: u32 = 4096;
 
+/// From how much light around the phone on each of [`Options::aod_light`]'s three values holds, in millilux: more than
+/// a dark room, a lit room, daylight.
+const AOD_LIGHT_FROM: [u32; 3] = [5_000, 100_000, 1_000_000];
+
+/// The AOD light step (0: dark) for `millilux`, coming from step `was`. A step is left only well
+/// under where it begins, so a reading at its edge does not make the clock flicker.
+fn aod_light_step(was: usize, millilux: u32) -> usize {
+    let up = AOD_LIGHT_FROM.iter().filter(|&&from| millilux >= from).count();
+    let kept = AOD_LIGHT_FROM.iter().filter(|&&from| millilux >= from / 5 * 3).count();
+    up.max(was.min(kept))
+}
+
 /// Three-state display power model matching `ikernel` `MSG_POWER` / `hostlink::power_mode`:
 /// `Off` (0: panel at floor, touch IC asleep with DT2W LPM), `On` (1: active brightness, touch IC awake),
 /// `Aod` (2: OLED Always-On dimmed ceiling, touch IC kept awake for instant tap-to-wake; falls back to `Off` on
@@ -131,6 +143,15 @@ pub struct Options {
     pub oled_aod: Option<bool>,
     /// Slider-scale ceiling (`0..=FULL`) applied in OLED AOD mode (`ONEIOS_AOD_DIM_LEVEL`, 0 => [`AOD_DIM_LEVEL_DEFAULT`]).
     pub aod_dim_level: u32,
+    /// The least the panel shows in AOD for the light around the phone, as values of its node: more than a dark room, a
+    /// lit room, daylight (`ONEIOS_AOD_LIGHT=DIM,ROOM,DAY`); in the dark half of the first. iOS asks for the same 1.8 of
+    /// its 500 nits whatever the light, and fades to nothing when it leaves AOD. All 0: iOS's level under the dim
+    /// ceiling alone.
+    pub aod_light: [u32; 3],
+    /// In AOD the touch IC listens for the firmware's double tap, as with the display off, instead of sending contacts
+    /// (`ONEIOS_AOD_TOUCH_SLEEP=1`). For a phone whose reader finds no double tap in contacts
+    /// (`WakePolicy::Firmware`): an awake IC gives no `KEY_WAKEUP`, so nothing but the side key ended AOD there.
+    pub aod_touch_sleep: bool,
     /// None: /sys/class/lcd/panel (Samsung/Android panel capability sysfs probed read-only for OLED/LTPO detection).
     pub lcd_dir: Option<PathBuf>,
     /// Optional model/codename override for OLED detection in host tests (None reads host properties on Android).
@@ -146,6 +167,13 @@ fn env_u32(name: &str, fallback: u32) -> u32 {
         Ok(text) if !text.is_empty() => parse::strtoul(&text, 10).map_or(0, |(v, _)| v as u32),
         _ => fallback,
     }
+}
+
+/// Three numbers with commas between them; anything else is all 0.
+fn env_three(name: &str) -> [u32; 3] {
+    let text = std::env::var(name).unwrap_or_default();
+    let numbers: Vec<u32> = text.split(',').map_while(|part| part.trim().parse().ok()).collect();
+    numbers.try_into().unwrap_or_default()
 }
 
 fn env_opt_bool(name: &str) -> Option<bool> {
@@ -164,7 +192,7 @@ fn env_opt_bool(name: &str) -> Option<bool> {
 
 impl Options {
     /// The phone's paths, with ONEIOS_BRIGHT_MAX, _MIN, _NITS, _START, ONEIOS_ALS_SCALE, ONEIOS_TSP_OFF, ONEIOS_PEN_IC,
-    /// ONEIOS_BRIGHTNESS_HOLD_OFF, ONEIOS_AOD, ONEIOS_AOD_DIM_LEVEL.
+    /// ONEIOS_BRIGHTNESS_HOLD_OFF, ONEIOS_AOD, ONEIOS_AOD_DIM_LEVEL, ONEIOS_AOD_LIGHT, ONEIOS_AOD_TOUCH_SLEEP.
     pub fn from_env() -> Options {
         Options {
             ceiling: env_u32("ONEIOS_BRIGHT_MAX", 0),
@@ -178,6 +206,8 @@ impl Options {
             hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
             oled_aod: env_opt_bool("ONEIOS_AOD"),
             aod_dim_level: env_u32("ONEIOS_AOD_DIM_LEVEL", 0),
+            aod_light: env_three("ONEIOS_AOD_LIGHT"),
+            aod_touch_sleep: env_u32("ONEIOS_AOD_TOUCH_SLEEP", 0) == 1,
             ..Options::default()
         }
     }
@@ -246,6 +276,8 @@ struct State {
     output_cap: Option<u32>,
     /// Always-On Display dim ceiling active while `power == DisplayPower::Aod`.
     aod_cap: Option<u32>,
+    /// The light around the phone ([`aod_light_step`]). Until the first reading: a dim room.
+    light: usize,
     /// What the worker does to the IC next.
     touch_request: TouchRequest,
     /// The guest still sends clock levels but the host declined its AOD request.
@@ -281,6 +313,9 @@ struct Panel {
     hold_off: bool,
     /// Slider-scale dim ceiling used during OLED Always-On Display (`DisplayPower::Aod`).
     aod_dim_level: u32,
+    /// Options.aod_light, Options.aod_touch_sleep.
+    aod_light: [u32; 3],
+    aod_touch_sleep: bool,
     state: Mutex<State>,
     wake: Condvar,
     touch: Mutex<Touch>,
@@ -378,12 +413,13 @@ impl Panel {
                     s.pending = false;
                 }
                 value = map(s.level, s.linear, self.floor, self.ceiling);
-                let effective_cap = match (s.output_cap, s.aod_cap) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
-                };
-                if let Some(cap) = effective_cap {
+                if let Some(cap) = s.aod_cap {
+                    // iOS's level under the ceiling, or what the light around needs. A limit of the host's (heat) is
+                    // stronger than either.
+                    let least = s.light.checked_sub(1).map_or(self.aod_light[0] / 2, |step| self.aod_light[step]);
+                    value = value.min(map(cap, false, self.floor, self.ceiling)).max(least.min(self.ceiling));
+                }
+                if let Some(cap) = s.output_cap {
                     value = value.min(map(cap, false, self.floor, self.ceiling));
                 }
                 more = s.pending;
@@ -569,6 +605,8 @@ impl Bright {
             failures: AtomicU32::new(0),
             hold_off: o.hold_off,
             aod_dim_level,
+            aod_light: o.aod_light,
+            aod_touch_sleep: o.aod_touch_sleep,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -581,6 +619,7 @@ impl Bright {
                 started: Instant::now(),
                 output_cap: None,
                 aod_cap: None,
+                light: 1,
                 touch_request: TouchRequest::None,
                 aod_blocked: false,
                 power: DisplayPower::On,
@@ -906,9 +945,10 @@ impl Bright {
     /// - `Off`: sleeps the touch/pen ICs (unless `ONEIOS_TSP_OFF=0`; hardware DT2W `aot_enable,1` remains active), then
     ///   drops the panel to its floor while retaining the pre-off brightness level for wake.
     /// - `Aod`: on OLED / LTPO panels (`info.aod_supported`), caps the panel to `aod_dim_level` (while still honoring
-    ///   dimmer CoreBrightness levels above the panel floor), preserves the pre-AOD brightness for wake, and keeps the
-    ///   touch IC awake for instant tap-to-wake and power-button wake. On non-OLED LCD panels, safely falls back to
-    ///   `Off` so an LCD backlight is never left lit while locked.
+    ///   dimmer CoreBrightness levels above the panel floor, and [`Options::aod_light`]), preserves the pre-AOD
+    ///   brightness for wake, and keeps the touch IC awake for instant tap-to-wake and power-button wake, or leaves the
+    ///   double tap to its firmware ([`Options::aod_touch_sleep`]). On non-OLED LCD panels, safely falls back to `Off`
+    ///   so an LCD backlight is never left lit while locked.
     /// - `On`: removes any AOD cap, restores the pre-off / pre-AOD brightness when needed, and wakes the touch/pen ICs.
     pub fn display_power(&self, mode: DisplayPower, why: Option<&str>) -> DisplayPower {
         let requested_aod_blocked = mode == DisplayPower::Aod && !self.info.aod_supported;
@@ -973,8 +1013,11 @@ impl Bright {
                         s.started = Instant::now();
                         s.pending = true;
                     }
-                    // Keep touch IC awake during AOD: wake it if coming from full-off; leave it awake from On.
-                    if prev == DisplayPower::Off {
+                    // The touch IC's own double tap, or contacts for the reader: then wake it if coming from
+                    // full-off, and leave it awake from On.
+                    if self.panel.aod_touch_sleep {
+                        s.touch_request = TouchRequest::Sleep;
+                    } else if prev == DisplayPower::Off {
                         s.touch_request = TouchRequest::Wake;
                     }
                 }
@@ -1014,8 +1057,15 @@ impl Bright {
         match effective {
             DisplayPower::On => br_info!("brightness: iOS's display on ({reason}): the touch IC woken"),
             DisplayPower::Aod => br_info!(
-                "brightness: iOS's display aod ({reason}): OLED dim cap {}, touch IC awake",
-                self.panel.aod_dim_level
+                "brightness: iOS's display aod ({reason}): OLED dim cap {}{}, touch IC {}",
+                self.panel.aod_dim_level,
+                match self.panel.aod_light {
+                    [0, 0, 0] => String::new(),
+                    [dim, room, day] => {
+                        format!(", at least {dim}/{room}/{day} by the light (step {})", lock(&self.panel.state).light)
+                    }
+                },
+                if self.panel.aod_touch_sleep && self.panel.touch_sleep { "waits for its double tap" } else { "awake" }
             ),
             DisplayPower::Off => {
                 if requested_aod_blocked {
@@ -1090,6 +1140,17 @@ impl Bright {
     /// is the first, changed by a tenth (or 1 lux), or 2 s after the last one sent. No time gate as the evdev sensor's:
     /// the hub reports on change, and a reading held back would stay the guest's last one.
     pub fn als_feed(&self, millilux: u32) {
+        {
+            let mut s = lock(&self.panel.state);
+            let step = aod_light_step(s.light, millilux);
+            if step != s.light {
+                s.light = step;
+                if s.power == DisplayPower::Aod && self.info.panel && self.panel.aod_light != [0; 3] {
+                    s.pending = true;
+                    self.panel.wake.notify_one();
+                }
+            }
+        }
         let Some(ext) = &self.ext else { return };
         let Some(f) = lock(&ext.listener).clone() else { return };
         let mut sent = lock(&ext.sent);
@@ -1469,6 +1530,8 @@ mod panel_write_tests {
             failures: AtomicU32::new(0),
             hold_off: false,
             aod_dim_level: AOD_DIM_LEVEL_DEFAULT,
+            aod_light: [0; 3],
+            aod_touch_sleep: false,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -1481,6 +1544,7 @@ mod panel_write_tests {
                 started: Instant::now(),
                 output_cap: None,
                 aod_cap: None,
+                light: 1,
                 touch_request: TouchRequest::None,
                 aod_blocked: false,
                 power: DisplayPower::On,

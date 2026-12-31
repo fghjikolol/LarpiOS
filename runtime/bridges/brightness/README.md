@@ -109,7 +109,7 @@ xnuhost's evdev reader. The panel's worker writes:
 | the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1` |
 | a level of 0 (any source), the display on | the backlight's floor only: the IC stays awake |
 | iOS's display off (`Bright::display(false, _)` / `DisplayPower::Off`) | `1,0`, `1,1`, then the backlight's floor; the level is kept (DT2W `aot_enable,1` stays armed) |
-| iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`); non-OLED LCD panels fall back to `Off` |
+| iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`), or goes to its gesture mode as for `Off` with `ONEIOS_AOD_TOUCH_SLEEP=1`; `ONEIOS_AOD_LIGHT=DIM,ROOM,DAY` raises the level with the light around; non-OLED LCD panels fall back to `Off` |
 | iOS's display on (every time, also a repeat) | the level from before the off/AOD (when nothing set another), then `2,0`, `2,1` |
 | a power-key press (`Bright::key`) | `2,0`, `2,1`, whatever the IC is believed to be (an off that follows sleeps it again) |
 | the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1` |
@@ -263,6 +263,12 @@ ceiling itself rounds to Off. If the first distinct step is at most 1%
 of the configured range the bridge uses it for the default ceiling.
 This leaves the S23 and S24 Ultra ranges unchanged. An explicit
 `ONEIOS_AOD_DIM_LEVEL` still wins, even if it rounds to the floor.
+
+`ONEIOS_AOD_LIGHT=DIM,ROOM,DAY` (node values; the base S25: `50,150,300`)
+is the least AOD shows from 5, 100 and 1000 lux on (half of DIM in the
+dark), so a level that iOS faded to its floor still leaves a readable
+clock. A step ends at three fifths of where it begins. The host's temporary
+cap still holds.
 
 The known-model check accepts UTF-8 device names. If a prefix would
 end inside a character, the bridge skips that prefix and continues

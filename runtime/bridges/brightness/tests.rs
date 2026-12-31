@@ -1145,3 +1145,85 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     assert_eq!(Options::from_env().oled_aod, Some(true));
     std::env::remove_var("ONEIOS_AOD");
 }
+
+/// The base S25's AOD (host_device.rs): a clock that can be read in a lit room, and a touch IC whose firmware sends the
+/// double tap, as with the display off.
+#[test]
+fn aod_follows_the_light_and_leaves_the_double_tap_to_the_firmware() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("aod-light");
+    let (panel, sec) = (tmp.path("panel0-backlight"), tmp.path("sec"));
+    mkdir(&panel);
+    mkdir(&sec);
+    put(&panel, "max_brightness", "12750\n");
+    put(&panel, "brightness", "500\n");
+    touch_node(&sec, "tsp", "sec_touchscreen\n", false);
+    std::env::set_var("ONEIOS_AOD_LIGHT", "50,150,300");
+    std::env::set_var("ONEIOS_AOD_TOUCH_SLEEP", "1");
+    let row = Options::from_env();
+    assert_eq!((row.aod_light, row.aod_touch_sleep), ([50, 150, 300], true));
+    for wrong in ["50,150", "50,150,x", "1,2,3,4", ""] {
+        std::env::set_var("ONEIOS_AOD_LIGHT", wrong);
+        assert_eq!(Options::from_env().aod_light, [0; 3], "{wrong}");
+    }
+    std::env::remove_var("ONEIOS_AOD_LIGHT");
+    std::env::remove_var("ONEIOS_AOD_TOUCH_SLEEP");
+    assert!(!Options::from_env().aod_touch_sleep);
+
+    let (sent, received) = std::sync::mpsc::channel();
+    let b = Bright::open(&Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(sec.clone()),
+        lcd_dir: Some(tmp.path("no-lcd")),
+        device_model: Some("SM-S931B".into()),
+        als_external: Some("test".into()),
+        aod_light: row.aod_light,
+        aod_touch_sleep: row.aod_touch_sleep,
+        trace: Some(Arc::new(move |event, value| sent.send(format!("{event} {value}")).unwrap())),
+        ..Options::default()
+    })
+    .unwrap();
+    let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let quiet = || assert!(received.recv_timeout(Duration::from_millis(60)).is_err());
+    assert_eq!((next(), next()), ("touch 2,0".into(), "touch 2,1".into()));
+    b.set_native(FULL / 4, true, 0);
+    assert_eq!(next(), format!("panel {}", map(FULL / 4, true, 1, 12750)));
+
+    // iOS asks for 1.8 nits. Before the first reading the room counts as a dim one.
+    b.set_native(232, true, 0);
+    assert_eq!(next(), "panel 46");
+    b.display_aod(Some("lock"));
+    assert_eq!((next(), next(), next()), ("touch 1,0".into(), "touch 1,1".into(), "panel 50".into()));
+    // A lit room, then a reading just under its edge, then a dim one, a dark one and daylight.
+    b.als_feed(300_000);
+    assert_eq!(next(), "panel 150");
+    b.als_feed(70_000);
+    quiet();
+    b.als_feed(40_000);
+    assert_eq!(next(), "panel 50");
+    b.als_feed(1_000);
+    assert_eq!(next(), "panel 46");
+    b.als_feed(2_000_000);
+    assert_eq!(next(), "panel 300");
+    // iOS's fade to nothing leaves the clock, in the dark at the last level; a limit of the host's does not.
+    b.set_native(0, true, 0);
+    quiet();
+    b.als_feed(0);
+    assert_eq!(next(), "panel 46");
+    b.als_feed(2_000_000);
+    assert_eq!(next(), "panel 300");
+    b.set_output_cap(Some(0));
+    assert_eq!(next(), "panel 1");
+    b.set_output_cap(None);
+    assert_eq!(next(), "panel 300");
+    // The wake gives iOS its level and its contacts back; outside AOD the light changes nothing here.
+    b.set_native(FULL / 4, true, 0);
+    quiet();
+    b.display(true, Some("KEY_WAKEUP"));
+    assert_eq!(next(), format!("panel {}", map(FULL / 4, true, 1, 12750)));
+    assert_eq!((next(), next()), ("touch 2,0".into(), "touch 2,1".into()));
+    b.als_feed(1_000);
+    quiet();
+    b.close();
+    assert_eq!(get(&panel, "brightness"), 500);
+}
