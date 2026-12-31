@@ -450,6 +450,18 @@ pub(crate) fn caller_thread_key(caller: *mut ThreadHost) -> u64 {
     unsafe { (*th).thread_port_key.load(Ordering::Acquire) }
 }
 
+/// `f` on every thread that can run guest code; none of them ends meanwhile. (One the list had no room for is not
+/// found, as by `with_thread`.)
+pub(crate) fn each_live_thread(mut f: impl FnMut(&ThreadHost)) {
+    let _h = RetiredHold::new();
+    for slot in &g_live {
+        // SAFETY: a listed block's thread cannot retire while g_retired_lock is held.
+        if let Some(th) = unsafe { slot.load(Ordering::SeqCst).as_ref() } {
+            f(th);
+        }
+    }
+}
+
 /// The retirement lock also serializes a peer voucher change with the
 /// final startup resume, which closes the window before it wakes the thread.
 pub(crate) fn with_thread_voucher_target(

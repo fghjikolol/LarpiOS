@@ -240,6 +240,7 @@ fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
         EXIT_OWNER.store(0, Ordering::Relaxed);
         shm::reset_after_fork();
         crate::loader::readahead::after_fork_child();
+        crate::start_order::after_fork();
     }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
@@ -2389,6 +2390,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
         [c"PATH=/usr/bin:/bin:/usr/sbin:/sbin".as_ptr(), c"HOME=/var/root".as_ptr(), c"TMPDIR=/tmp/".as_ptr(), null()];
     stay_if_ending();
     threads::kill_others();
+    crate::start_order::end();
     crate::bsd_aio::exec();
     kevent::reset_after_exec();
     iokit::on_process_exit();
@@ -2554,6 +2556,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     }
     set_dyld_info(dyld.all_image_info);
     crate::home_cores::on_exec(path_cstr.to_bytes());
+    crate::start_order::begin(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
     loop {
@@ -3626,6 +3629,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         // Other threads of the old image end with it, before the file actions change what they use.
         stay_if_ending();
         threads::kill_others();
+        crate::start_order::end();
         crate::bsd_aio::exec();
         trap::reset_sync_after_fork(true);
         gpu::reset_after_fork();
@@ -3927,6 +3931,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     // Other threads of the old image end with it (exec keeps only the calling thread).
     stay_if_ending();
     threads::kill_others();
+    crate::start_order::end();
     crate::bsd_aio::exec();
     kevent::reset_after_exec();
     iokit::on_process_exit();

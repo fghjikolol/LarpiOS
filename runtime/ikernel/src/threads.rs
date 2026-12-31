@@ -283,6 +283,24 @@ fn set_thread_nice(tid: c_int, nice: c_int) {
     }
 }
 
+/// The nice of a thread that runs the program's code: `usual`, or its place while iOS starts (`start_order.rs`). The
+/// engine's own helpers keep theirs: nothing would find them again at the end of the start.
+fn set_guest_nice(tid: c_int, usual: c_int) {
+    loop {
+        // Again if the program's place changed meanwhile: `apply_nice_again` may have come before this one was set.
+        let nice = crate::start_order::nice(usual);
+        set_thread_nice(tid, nice);
+        if crate::start_order::nice(usual) == nice {
+            return;
+        }
+    }
+}
+
+/// The nice of every thread that runs the program's code again, after `start_order::nice` changed.
+pub fn apply_nice_again() {
+    crate::signals::each_live_thread(apply_state_nice);
+}
+
 pub(crate) fn reset_helper_nice() {
     set_thread_nice(0, current_process_sched_tier().baseline_nice());
 }
@@ -291,7 +309,7 @@ pub(crate) fn reset_helper_nice() {
 /// Intended for `bsdthread_ctl` QoS updates without requiring `CAP_SYS_NICE`.
 pub fn apply_qos_nice_for_priority(pp: u64) {
     let nice = nice_for_pthread_priority(current_process_sched_tier(), pp);
-    set_thread_nice(0, nice);
+    set_guest_nice(0, nice);
 }
 
 /// Maps a packed XNU importance (relative to `BASEPRI_DEFAULT = 31`) to a Linux nice value
@@ -349,12 +367,15 @@ fn change_state(th: &ThreadHost, change: qos::Change) {
     {
         was = now;
     }
+    apply_state_nice(th);
+}
+
+fn apply_state_nice(th: &ThreadHost) {
     loop {
         // Again if another change came meanwhile: the last nice set is the last state's.
-        let state = th.sched_state.load(Ordering::SeqCst);
-        let nice = nice_for_state(current_process_sched_tier(), state, th.base_nice.load(Ordering::SeqCst));
-        set_thread_nice(th.host_tid, nice);
-        if th.sched_state.load(Ordering::SeqCst) == state {
+        let (state, base) = (th.sched_state.load(Ordering::SeqCst), th.base_nice.load(Ordering::SeqCst));
+        set_guest_nice(th.host_tid, nice_for_state(current_process_sched_tier(), state, base));
+        if (th.sched_state.load(Ordering::SeqCst), th.base_nice.load(Ordering::SeqCst)) == (state, base) {
             return;
         }
     }
@@ -403,8 +424,8 @@ pub fn reset_own_state_with_qos(initial_qos: u32) {
     let base = tier.baseline_nice();
     let state = qos::state_of(initial_qos);
     let nice = nice_for_state(tier, state, base);
-    set_thread_nice(0, nice);
     start_state_packed(state, base);
+    set_guest_nice(0, nice);
 }
 
 struct Start {
@@ -456,10 +477,10 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     if s.worker.is_null() {
         // Explicit initial nice so plain pthreads spawned from a demoted background worker still get their
         // process/QoS tier, and background pthreads do not inherit nice -8 / -4. Before the port is published: from
-        // then on another thread can find this one and set a policy on it.
+        // then on another thread can find this one and set a policy on it. The state first: `apply_nice_again` goes by it.
         let base = current_process_sched_tier().baseline_nice();
-        set_thread_nice(0, s.initial_nice);
         start_state_packed(s.initial_state, base);
+        set_guest_nice(0, s.initial_nice);
     }
     let initial = if s.worker.is_null() {
         if s.regs.x[1] == s.port.name as u64 {
@@ -805,7 +826,7 @@ fn wq_regs(w: *mut Worker, flags: u32, reuse: bool, out: &mut GuestRegs, changes
             th.base_nice.store(want_nice, Ordering::SeqCst);
         }
         if touched || w.last_nice.load(Ordering::Relaxed) != want_nice {
-            set_thread_nice(0, want_nice);
+            set_guest_nice(0, want_nice);
             w.last_nice.store(want_nice, Ordering::Release);
         }
     }
@@ -907,7 +928,7 @@ fn dispatch_worker_request(rq: &Request) {
                 let prev = (*w).last_nice.load(Ordering::Acquire);
                 let tid = (*w).host_tid.load(Ordering::Acquire);
                 if tid > 0 && prev != kNiceUnset && want_nice < prev {
-                    set_thread_nice(tid, want_nice);
+                    set_guest_nice(tid, want_nice);
                     (*w).last_nice.store(want_nice, Ordering::Release);
                 }
                 (*w).wake.store(1, Ordering::Release);

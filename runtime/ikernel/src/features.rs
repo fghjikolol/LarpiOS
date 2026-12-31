@@ -38,6 +38,9 @@ pub enum Feature {
     Ntstat = 10,
     /// Always-On Display until a wake (brightness.rs), where the phone's row asks for it.
     AodKeep = 11,
+    /// While iOS starts, the daemons that only sync behind those SpringBoard waits for (start_order.rs, iDroid #5682),
+    /// where the phone's row asks for it. Not without `qos-policy`.
+    StartOrder = 12,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -53,6 +56,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::FrameHint, "frame-hint"),
     (Feature::Ntstat, "ntstat"),
     (Feature::AodKeep, "aod-keep"),
+    (Feature::StartOrder, "start-order"),
 ];
 
 const READ: u32 = 1 << 31;

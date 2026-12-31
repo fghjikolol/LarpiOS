@@ -171,6 +171,8 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-ntstat",
     "aod-keep",
     "-aod-keep",
+    "start-order",
+    "-start-order",
     // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
     "guest-oom-first",
     "-guest-oom-first",
@@ -722,7 +724,7 @@ pub const SWITCHES: &[Switch] = &[
             "iDroid features",
             "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
              export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint; \
-             on the Galaxy S25 also ntstat, aod-keep. Empty leaves every feature on by default.",
+             on the Galaxy S25 also ntstat, aod-keep, start-order. Empty leaves every feature on by default.",
         )
     },
     Switch {
@@ -1715,7 +1717,7 @@ mod tests {
         let table = table.split("const NAMES").nth(1).and_then(|t| t.split("];").next()).expect("features.rs: NAMES");
         let names: Vec<&str> =
             table.lines().filter_map(|l| l.trim().strip_prefix("(Feature::")?.split('"').nth(1)).collect();
-        assert!(names.len() >= 12 && names.contains(&"aod-keep"), "{names:?}");
+        assert!(names.len() >= 13 && names.contains(&"start-order"), "{names:?}");
         let rule = switch("ikernel-features").unwrap().rule();
         for name in names {
             assert_eq!(check(&rule, name), Ok(()), "{name}");

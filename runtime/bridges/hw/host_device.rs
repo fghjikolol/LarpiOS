@@ -661,6 +661,8 @@ static TABLE: [HostDevice; 27] = [
             "ONEIOS_AOD_TOUCH_SLEEP=1",
             // docs/cellular.md, "Mobile data of each app": [I], host-tested.
             "ONEIOS_NTSTAT=1",
+            // docs/s25.md, "Base S25: who runs first while iOS starts": [I], host-tested.
+            "ONEIOS_START_ORDER=1",
         ],
         takeover: true,
     },

@@ -73,6 +73,7 @@ mod qos;
 mod regions;
 mod shm;
 mod signals;
+mod start_order;
 mod sys;
 mod sysv_sem;
 mod sysv_shm;
@@ -768,6 +769,7 @@ mod main_cpp {
                 libc::umask(0o022);
             }
             crate::home_cores::init(core_programs);
+            crate::start_order::init();
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
             crate::brightness::init();

@@ -141,6 +141,7 @@ fn host_device() {
                     || v.starts_with("ONEIOS_GPU_BURST_HOLD_MS=")
                     || v.starts_with("ONEIOS_THERMAL_PACE_BG=")
                     || v.starts_with("ONEIOS_NTSTAT=")
+                    || v.starts_with("ONEIOS_START_ORDER=")
                     || v.starts_with("ONEIOS_AOD_KEEP=")
                     || v.starts_with("ONEIOS_AOD_LIGHT=")
                     || v.starts_with("ONEIOS_AOD_TOUCH_SLEEP=")

@@ -69,6 +69,27 @@ fn efficiency_ceiling(policies: &[(u64, Vec<usize>)]) -> Option<u64> {
     Some(slowest + slowest / 20)
 }
 
+/// The cores of the slowest cluster, where another is faster, and every core there is.
+fn slower_of(policies: &[(u64, Vec<usize>)]) -> Option<(libc::cpu_set_t, libc::cpu_set_t)> {
+    let ceiling = efficiency_ceiling(policies)?;
+    let set = |most: u64| {
+        // SAFETY: a cpu_set_t is plain bits; every index is below CPU_SETSIZE.
+        unsafe {
+            let mut set: libc::cpu_set_t = zeroed();
+            for (_, cpus) in policies.iter().filter(|p| p.0 <= most) {
+                cpus.iter().for_each(|c| libc::CPU_SET(*c, &mut set));
+            }
+            set
+        }
+    };
+    Some((set(ceiling), set(u64::MAX)))
+}
+
+/// This phone's (`start_order`). None where its cores are all alike.
+pub(crate) fn slower_cores() -> Option<(libc::cpu_set_t, libc::cpu_set_t)> {
+    slower_of(&read_policies(Path::new("/sys/devices/system/cpu"), "cpuinfo_max_freq", None))
+}
+
 /// SpringBoard's transient placement requires at least two faster cores.
 fn fast_of(policies: &[(u64, Vec<usize>)]) -> Option<libc::cpu_set_t> {
     let ceiling = efficiency_ceiling(policies)?;
@@ -156,7 +177,7 @@ fn choose(cluster: &libc::cpu_set_t, allowed: &libc::cpu_set_t) -> Option<libc::
     }
 }
 
-fn affinity(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
+pub(crate) fn affinity(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
     // SAFETY: the call fills the local.
     unsafe {
         let mut set: libc::cpu_set_t = zeroed();
@@ -164,7 +185,7 @@ fn affinity(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
     }
 }
 
-fn set_affinity(tid: libc::pid_t, set: &libc::cpu_set_t) -> bool {
+pub(crate) fn set_affinity(tid: libc::pid_t, set: &libc::cpu_set_t) -> bool {
     // SAFETY: the call reads the set.
     unsafe { libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), set) == 0 }
 }
@@ -497,6 +518,13 @@ mod tests {
         assert!(fast_of(&[(1800000, vec![0, 1, 2]), (2800000, vec![3])]).is_none(), "one fast core is no choice");
         assert!(fast_of(&[]).is_none());
         assert_eq!(cpu_list("0-2,5 7\n"), [0, 1, 2, 5, 7]);
+        // SM8750: 6 + 2 of the same kind, the two at a higher clock. The start order's daemons keep to the six.
+        let s25 = [(3532800, vec![0, 1, 2, 3, 4, 5]), (4473600, vec![6, 7])];
+        assert!(fast_of(&s25).is_some_and(|f| same(&f, &set(&[6, 7]))));
+        let (slower, all) = slower_of(&s25).unwrap();
+        assert!(same(&slower, &set(&[0, 1, 2, 3, 4, 5])) && same(&all, &set(&[0, 1, 2, 3, 4, 5, 6, 7])));
+        assert!(slower_of(&s24).is_some_and(|(slower, _)| same(&slower, &set(&[0, 1]))));
+        assert!(slower_of(&[(2000000, vec![0, 1, 2, 3]), (2100000, vec![4, 5])]).is_none());
     }
 
     #[test]
