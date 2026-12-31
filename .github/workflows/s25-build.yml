@@ -15,7 +15,7 @@ env:
   BASE: 0.1.129
   BASE_SHA256: e286b19a0fc352b8f1c39ddc6ca165861d5f5e77998c22fb2f9b40f0e550b0b0
   # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.129.
-  VERSION: 0.1.129.1-s25.1
+  VERSION: 0.1.129.1-s25.2
   CARGO_INCREMENTAL: '0'
 defaults:
   run:
@@ -129,6 +129,7 @@ jobs:
             cell baseband pdn line slot base_s25 switch catalog perf nap low_power boost radio thermal codec panel hw decoder \
             package_apps aod brightness screen_nap bt_link
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- sim cellular prepare_v54 host
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-sapd --lib -- kit_tests
           cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- proc::tests frame_pace hostlink brightness:: \
             bsd_net::ntstat bsd_net::netsrc bt:: features::
       - name: Unpack the official package
