@@ -303,10 +303,19 @@ mod tests {
                         init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
                     esac
                 }}
-                pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
+                pidof() {{
+                    case "$1" in
+                        audioserver) echo "$svc_pid" ;;
+                        surfaceflinger) echo 303 ;;
+                    esac
+                }}
                 sleep() {{ :; }}
+                say() {{ :; }}
+                wait_found() {{ [ "$1" = SurfaceFlinger ]; }}
                 failsafe() {{ exit 9; }}
                 setprop() {{
+                    # The display's part of the block, between the request and the checks.
+                    case "$*" in "service.bootanim.exit 0"|"ctl.start bootanim") return 0 ;; esac
                     [ "$2" = audioserver ] || exit 1
                     seen_cmd="$1"
                     case "$1:$svc_state:$live" in
