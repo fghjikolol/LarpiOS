@@ -44,8 +44,8 @@ jobs:
             :core:model:test --tests '*OneiosUpdatesTest*' --tests '*OneiosChangelogAndUpdaterTest*'
       - name: Sileo and its tools
         env:
-          OFFICIAL: https://github.com/akshaynexus/OneiOS/releases/download/v0.1.128/OneiOS-0.5.273-debug.apk
-          OFFICIAL_SHA256: 4bb3d640d0dd470d4b8b5dd997be8236a58e60fbaefac39b5d2f3f9de0fc39da
+          OFFICIAL: https://github.com/akshaynexus/OneiOS/releases/download/v0.1.129/OneiOS-0.5.275-debug.apk
+          OFFICIAL_SHA256: 525e80349cfc6ca6716c2d5ddb1b8e0a04a2102f114a4e6d856f6e2be952636e
           BUNDLE_SHA256: 73f8de9351e8358b283489104249a011ecff17cda2cf3109b8e2dc3009cfb33d
         run: |
           # OneiOS's own build puts this archive beside the checkout (app/build.gradle.kts). Without it the app only offers
