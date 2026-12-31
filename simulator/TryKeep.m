@@ -38,31 +38,34 @@ static void tell(UITableViewController *page) {
     }
 }
 
-__attribute__((constructor)) static void begin(void) {
-    after(6, ^{
-        UINavigationController *n = navigation(root());
-        UIBarButtonItem *button = nil;
-        for (UIBarButtonItem *b in n.viewControllers.firstObject.navigationItem.rightBarButtonItems) {
-            NSLog(@"TRY bar button %@", b.accessibilityIdentifier);
-            if ([b.accessibilityIdentifier isEqual:@"org.oneios.keep.performance"]) button = b;
-        }
-        if (button == nil) {
-            NSLog(@"TRY no button");
-            return;
-        }
-        [button.primaryAction performWithSender:button target:nil];
-        after(2, ^{
-            UITableViewController *page = (UITableViewController *)n.topViewController;
-            NSLog(@"TRY page %@ %@", NSStringFromClass([page class]), page.title);
-            if (![page isKindOfClass:[UITableViewController class]]) return;
+/// The simulator can take minutes to show the app: a look every second, 150 times.
+static void look(int left) {
+    UINavigationController *n = navigation(root());
+    UIBarButtonItem *button = nil;
+    for (UIBarButtonItem *b in n.viewControllers.firstObject.navigationItem.rightBarButtonItems) {
+        if ([b.accessibilityIdentifier isEqual:@"org.oneios.keep.performance"]) button = b;
+    }
+    if (button == nil) {
+        if (left == 0) NSLog(@"TRY no button");
+        if (left > 0) after(1, ^{ look(left - 1); });
+        return;
+    }
+    [button.primaryAction performWithSender:button target:nil];
+    after(5, ^{
+        UITableViewController *page = (UITableViewController *)n.topViewController;
+        NSLog(@"TRY page %@ %@", NSStringFromClass([page class]), page.title);
+        if (![page isKindOfClass:[UITableViewController class]]) return;
+        tell(page);
+        [page tableView:page.tableView didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
+        tell(page);
+        NSLog(@"TRY asked");
+        after(15, ^{
             tell(page);
-            [page tableView:page.tableView didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
-            tell(page);
-            NSLog(@"TRY asked");
-            after(10, ^{
-                tell(page);
-                NSLog(@"TRY done");
-            });
+            NSLog(@"TRY done");
         });
     });
+}
+
+__attribute__((constructor)) static void begin(void) {
+    after(1, ^{ look(150); });
 }

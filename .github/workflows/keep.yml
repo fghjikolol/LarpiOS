@@ -91,7 +91,7 @@ jobs:
           (
             # Android's half: a fresh report, and an answer to the choice.
             state=(balanced 65 0)
-            for _ in $(seq 1 600); do
+            while [ ! -e out/stop ]; do
               if [ -f "$run/keep.request" ]; then
                 mv "$run/keep.request" out/request
                 sleep 1
@@ -104,10 +104,11 @@ jobs:
           ) &
           SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$PWD/out/try.dylib" \
             xcrun simctl launch --console-pty "$device" org.oneios.ControlCenter > out/console.txt 2>&1 &
-          for _ in $(seq 1 120); do
+          for _ in $(seq 1 300); do
             ! grep -q "TRY done\|TRY no button" out/console.txt || break
             sleep 1
           done
+          touch out/stop
           xcrun simctl terminate "$device" org.oneios.ControlCenter || true
           grep "TRY\|Keep" out/console.txt | cut -c1-240 || head -c 3000 out/console.txt
           cat out/request
