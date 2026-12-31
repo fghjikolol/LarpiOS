@@ -1145,8 +1145,21 @@ pub fn write_held(addr: u64) -> bool {
     while g_holding.load(Ordering::SeqCst) == 1 {
         shm::wait(&g_holding, 1, 100 * 1000000, None);
     }
-    // One taken while the range was held; a fault there long after it is another matter.
-    monotonic_ns() - g_released_ns.load(Ordering::SeqCst) < 2 * 1000000000
+    // One taken while the range was held; a fault there long after it is another matter. A thread has one such fault at
+    // most: the next was taken since, and is the guest's own, or a copy-on-write copy's where the address is used again.
+    // Told so for two seconds, that write ran again and again until the time was up (iDroid #5193).
+    // Each place holds a thread and the time of the move it was let through for. Two threads that share a place cost each
+    // other one more try, never the one they have a right to.
+    static RETRIED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let released = g_released_ns.load(Ordering::SeqCst);
+    // SAFETY: no precondition.
+    let tid = unsafe { libc::gettid() } as u64;
+    let (place, mine) = (&RETRIED[tid as usize % RETRIED.len()], tid << 40 | released as u64 & ((1 << 40) - 1));
+    if place.load(Ordering::Relaxed) == mine || monotonic_ns() - released >= 2 * 1000000000 {
+        return false;
+    }
+    place.store(mine, Ordering::Relaxed);
+    true
 }
 
 /// Test hook: holds (or lets go of) writers to [lo, hi) as make_shareable does.
