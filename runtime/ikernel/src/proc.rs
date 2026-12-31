@@ -2395,7 +2395,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
+    trap::reset_sync_after_fork(true);
     crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
@@ -3617,7 +3617,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         gpu::reset_after_fork();
         iosurface::reset_after_fork();
         iokit::reset_after_fork();
-        trap::reset_sync_after_fork();
+        trap::reset_sync_after_fork(false);
         guest_signals_on_fork(current_thread());
         trap::necp_reset(trap::NecpReset::Spawn);
     }
@@ -3627,7 +3627,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         stay_if_ending();
         threads::kill_others();
         crate::bsd_aio::exec();
-        trap::reset_sync_after_fork();
+        trap::reset_sync_after_fork(true);
         gpu::reset_after_fork();
     }
     gpu::release_spawn_surface_ram();
@@ -3862,7 +3862,7 @@ pub fn fork() -> Sys {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
+    trap::reset_sync_after_fork(false);
     let th = current_thread();
     if !th.is_null() {
         guest_signals_on_fork(th);
@@ -3933,7 +3933,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
+    trap::reset_sync_after_fork(true);
     crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);

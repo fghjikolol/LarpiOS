@@ -1786,32 +1786,107 @@ unsafe fn psynch_cvsignal(a: &[u64]) -> Sys {
 // mutex's handoffs are counted (a drop that comes before its waiter is not lost): a
 // waiter takes one and returns, and libpthread then takes the lock or, if another
 // thread got it first (firstfit), waits again.
+//
+// A mutex is here while it has a waiter or a handoff nobody took, as XNU keeps its queue (iDroid #5263): a process can
+// wait at any number of mutexes in its life (objects with a lock of their own), and an error is no answer for
+// libpthread, which aborts on one from mutexdrop and asks again without end on one from mutexwait. An entry nobody uses
+// goes to its bucket's spare ones and is never freed, so a late wake of its futex finds memory and at worst makes a
+// waiter of another mutex look again.
 struct MutexGrant {
-    addr: AtomicU64,
+    next: *mut MutexGrant,
+    addr: u64,
+    waiters: u32,
     grants: AtomicU32,
 }
 
-const kMutexSlots: usize = 4096;
-static g_mutex_grants: [MutexGrant; kMutexSlots] =
-    [const { MutexGrant { addr: AtomicU64::new(0), grants: AtomicU32::new(0) } }; kMutexSlots];
+struct MutexLists {
+    used: *mut MutexGrant,
+    spare: *mut MutexGrant,
+}
 
-fn mutex_slot(m: u64) -> Option<&'static MutexGrant> {
-    let h = ((m >> 3).wrapping_mul(2654435761) as u32) as usize % kMutexSlots;
-    for i in 0..kMutexSlots {
-        let g = &g_mutex_grants[(h + i) % kMutexSlots];
-        let cur = g.addr.load(Ordering::SeqCst);
-        if cur == m {
-            return Some(g);
+struct MutexBucket {
+    lock: crate::lock::Lock,
+    lists: core::cell::UnsafeCell<MutexLists>,
+}
+// SAFETY: the lists, and every field of an entry but its futex word, are read and written under the bucket's lock.
+unsafe impl Sync for MutexBucket {}
+
+const kMutexBuckets: usize = 256;
+static g_mutex_buckets: [MutexBucket; kMutexBuckets] = [const {
+    MutexBucket {
+        lock: crate::lock::Lock::new(),
+        lists: core::cell::UnsafeCell::new(MutexLists { used: ptr::null_mut(), spare: ptr::null_mut() }),
+    }
+}; kMutexBuckets];
+
+fn mutex_bucket(m: u64) -> &'static MutexBucket {
+    // (the top bits, of 256: all of m counts)
+    &g_mutex_buckets[(((m >> 3).wrapping_mul(2654435761) as u32) >> 24) as usize]
+}
+
+impl MutexLists {
+    /// The mutex's entry, made if it has none.
+    ///
+    /// # Safety
+    /// The caller holds the bucket's lock.
+    unsafe fn entry(&mut self, m: u64) -> *mut MutexGrant {
+        let mut g = self.used;
+        while !g.is_null() {
+            if (*g).addr == m {
+                return g;
+            }
+            g = (*g).next;
         }
-        if cur == 0 {
-            match g.addr.compare_exchange(0, m, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(g),
-                Err(prev) if prev == m => return Some(g),
-                Err(_) => {}
+        g = self.spare;
+        if g.is_null() {
+            g = Box::into_raw(Box::new(MutexGrant { next: g, addr: 0, waiters: 0, grants: AtomicU32::new(0) }));
+        } else {
+            self.spare = (*g).next;
+        }
+        (*g).addr = m;
+        (*g).next = self.used;
+        self.used = g;
+        g
+    }
+
+    /// Puts an entry nobody waits at and with no handoff kept among the spare ones.
+    ///
+    /// # Safety
+    /// The caller holds the bucket's lock, and `g` is one of its used entries.
+    unsafe fn release(&mut self, g: *mut MutexGrant) {
+        if (*g).waiters != 0 || (*g).grants.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let mut at: *mut *mut MutexGrant = &mut self.used;
+        while *at != g {
+            at = &mut (**at).next;
+        }
+        *at = (*g).next;
+        (*g).next = self.spare;
+        self.spare = g;
+    }
+}
+
+/// A fork's child has none of the threads that waited, and one of them may have been changing a list, so the child
+/// leaves the entries alone. An exec has seen every other thread out of its call: the lists are whole, no lock is
+/// held, and the entries serve the new image.
+fn reset_mutexes(exec: bool) {
+    for b in &g_mutex_buckets {
+        // SAFETY: the only thread there is.
+        unsafe {
+            let lists = &mut *b.lists.get();
+            if !exec {
+                *lists = MutexLists { used: ptr::null_mut(), spare: ptr::null_mut() };
+                b.lock.reset();
+            }
+            while !lists.used.is_null() {
+                let g = lists.used;
+                (*g).waiters = 0;
+                (*g).grants.store(0, Ordering::SeqCst);
+                lists.release(g);
             }
         }
     }
-    None
 }
 
 // psynch read-write locks. libpthread keeps the lock's L/S/U sequence words and comes here
@@ -2303,7 +2378,8 @@ fn ulock_stripe(addr: u64) -> &'static UlockStripe {
     &ULOCKS[(((addr >> 2) ^ (addr >> 10) ^ (addr >> 18)) as usize) & (ULOCKS.len() - 1)]
 }
 
-pub fn reset_sync_after_fork() {
+/// In a fork's child, or on `exec` once the other threads have ended: forgets what threads waited for.
+pub fn reset_sync_after_fork(exec: bool) {
     memobj::reset_lock_after_fork();
     path::reset_sys_cache_after_fork();
     for stripe in &ULOCKS {
@@ -2316,10 +2392,7 @@ pub fn reset_sync_after_fork() {
             stripe.overflow.get().write(Vec::new());
         }
     }
-    for g in &g_mutex_grants {
-        g.addr.store(0, Ordering::SeqCst);
-        g.grants.store(0, Ordering::SeqCst);
-    }
+    reset_mutexes(exec);
     unsafe {
         for q in (*g_rw_queues.get()).iter_mut() {
             *q = RwQueue::new();
@@ -2329,43 +2402,62 @@ pub fn reset_sync_after_fork() {
 }
 
 fn psynch_mutexwait(m: u64) -> Sys {
-    let Some(g) = mutex_slot(m) else {
-        return Sys::fail(d::ENOMEM_);
-    };
-    loop {
-        let v = g.grants.load(Ordering::SeqCst);
-        if v > 0 {
-            if g.grants.compare_exchange_weak(v, v - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                return Sys::ok(0);
+    let b = mutex_bucket(m);
+    let mut r = Sys::ok(0);
+    let mut pass_on = false;
+    b.lock.lock();
+    // SAFETY: under the bucket's lock but for the futex wait, which only reads the word of an entry that is never freed.
+    let g = unsafe {
+        let g = (*b.lists.get()).entry(m);
+        (*g).waiters += 1;
+        loop {
+            if crate::signals::thread_ending() {
+                // Takes nothing. The wake it may have had is another waiter's.
+                r = Sys::fail(d::EINTR_);
+                pass_on = (*g).grants.load(Ordering::SeqCst) != 0 && (*g).waiters > 1;
+                break;
             }
-            continue;
+            if (*g).grants.load(Ordering::SeqCst) != 0 {
+                (*g).grants.fetch_sub(1, Ordering::SeqCst);
+                break;
+            }
+            b.lock.unlock();
+            mutex_futex(g, FUTEX_WAIT_PRIVATE, 0);
+            b.lock.lock();
         }
-        if crate::signals::thread_ending() {
-            return Sys::fail(d::EINTR_);
-        }
-        unsafe {
-            syscall(
-                SYS_futex,
-                g.grants.as_ptr(),
-                FUTEX_WAIT_PRIVATE,
-                0,
-                ptr::null::<c_void>(),
-                ptr::null::<c_void>(),
-                0,
-            );
-        }
+        (*g).waiters -= 1;
+        (*b.lists.get()).release(g);
+        g
+    };
+    b.lock.unlock();
+    if pass_on {
+        mutex_futex(g, FUTEX_WAKE_PRIVATE, 1);
     }
+    r
 }
 
 fn psynch_mutexdrop(m: u64) -> Sys {
-    let Some(g) = mutex_slot(m) else {
-        return Sys::fail(d::ENOMEM_);
+    let b = mutex_bucket(m);
+    b.lock.lock();
+    // SAFETY: under the bucket's lock.
+    let (g, wake) = unsafe {
+        let g = (*b.lists.get()).entry(m);
+        (*g).grants.fetch_add(1, Ordering::SeqCst);
+        (g, (*g).waiters != 0)
     };
-    g.grants.fetch_add(1, Ordering::SeqCst);
-    unsafe {
-        syscall(SYS_futex, g.grants.as_ptr(), FUTEX_WAKE_PRIVATE, 1, ptr::null::<c_void>(), ptr::null::<c_void>(), 0);
+    b.lock.unlock();
+    // Not under the lock, which the woken waiter takes first.
+    if wake {
+        mutex_futex(g, FUTEX_WAKE_PRIVATE, 1);
     }
     Sys::ok(0)
+}
+
+fn mutex_futex(g: *mut MutexGrant, op: c_int, val: c_int) {
+    // SAFETY: an entry is never freed.
+    unsafe {
+        syscall(SYS_futex, (*g).grants.as_ptr(), op, val, ptr::null::<c_void>(), ptr::null::<c_void>(), 0);
+    }
 }
 
 // Change an exact address count under its stripe lock. Look for an
@@ -5006,5 +5098,65 @@ mod tests {
         assert_eq!(sec_out, 0);
 
         unsafe { libc::munmap(page as *mut c_void, vm::kPage as usize) };
+    }
+
+    // The test's mutexes: addresses no other test uses. Nothing is read or written there.
+    const MUTEXES: u64 = 0x71_0000_0000;
+
+    #[test]
+    fn a_process_can_wait_at_any_number_of_mutexes() {
+        // There were 4096 places, and none was given back: the 4097th mutex got ENOMEM.
+        for i in 0..10_000 {
+            let m = MUTEXES + i * 64;
+            assert_eq!(psynch_mutexdrop(m).err, 0, "drop {i}");
+            assert_eq!(psynch_mutexwait(m).err, 0, "wait {i}");
+        }
+    }
+
+    #[test]
+    fn an_entry_is_kept_for_a_waiter_or_a_handoff_and_used_again_after() {
+        let mut lists = MutexLists { used: ptr::null_mut(), spare: ptr::null_mut() };
+        // SAFETY: the lists are this test's own.
+        unsafe {
+            let a = lists.entry(8);
+            assert_eq!(lists.entry(8), a, "one entry for one mutex");
+            (*a).waiters = 1;
+            lists.release(a);
+            assert_eq!(lists.used, a, "a waiter is there");
+            (*a).waiters = 0;
+            (*a).grants.store(1, Ordering::SeqCst);
+            lists.release(a);
+            assert_eq!(lists.used, a, "a handoff that came before its waiter is not lost");
+            let b = lists.entry(16);
+            (*a).grants.store(0, Ordering::SeqCst);
+            lists.release(a);
+            assert_eq!((lists.used, (*b).next, lists.spare), (b, ptr::null_mut(), a));
+            assert_eq!(lists.entry(24), a, "a spare one before a new one");
+            assert_eq!((*a).addr, 24);
+            drop((Box::from_raw(a), Box::from_raw(b)));
+        }
+    }
+
+    #[test]
+    fn each_handoff_of_a_mutex_wakes_one_waiter() {
+        let m = MUTEXES - 64;
+        let waiters: Vec<_> =
+            (0..4).map(|_| std::thread::spawn(move || (0..200).all(|_| psynch_mutexwait(m).err == 0))).collect();
+        for _ in 0..800 {
+            assert_eq!(psynch_mutexdrop(m).err, 0);
+        }
+        assert!(waiters.into_iter().all(|w| w.join().unwrap()));
+        // Every handoff was taken, so the mutex has no entry left.
+        let b = mutex_bucket(m);
+        b.lock.lock();
+        // SAFETY: under the bucket's lock.
+        unsafe {
+            let mut g = (*b.lists.get()).used;
+            while !g.is_null() {
+                assert_ne!((*g).addr, m);
+                g = (*g).next;
+            }
+        }
+        b.lock.unlock();
     }
 }
