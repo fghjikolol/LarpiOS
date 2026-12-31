@@ -89,13 +89,16 @@ jobs:
           xcrun simctl bootstatus "$device"
           xcrun simctl install "$device" out/OneiOS.app
           (
-            for _ in $(seq 1 240); do
+            # Android's half: a fresh report, and an answer to the choice.
+            state=(balanced 65 0)
+            for _ in $(seq 1 600); do
               if [ -f "$run/keep.request" ]; then
                 mv "$run/keep.request" out/request
+                sleep 1
                 xcrun simctl io "$device" screenshot --type=jpeg out/page.jpg
-                answer cool 55 "$(sed -n 's/^id=//p' out/request)"
-                break
+                state=(cool 55 "$(sed -n 's/^id=//p' out/request)")
               fi
+              answer "${state[@]}"
               sleep 0.5
             done
           ) &
