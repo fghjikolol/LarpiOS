@@ -960,8 +960,8 @@ In the native engine the matched hardware now has all three by default, as the S
 them off. The hosted engine keeps its old rule for this phone (only `native-cellular=1`): there a request that cannot
 be met ends the start. That the base model's modem accepts the same WDS binding (endpoint 4,
 interface 1, mux 8 on `rmnet_data7`) is inferred from the shared chip.
-Host-tested only, **not booted**. No registration, data, SMS or call has been
-observed on this model with these changes. Do not use it for emergency or otherwise critical calls.
+The owner of an SM-S931B reports working mobile data in iOS with the fork's build `0.1.128.1-s25.1` (2026-12-31; no log
+of it here yet). SMS and calls have not been reported. Do not use it for emergency or otherwise critical calls.
 
 The first start after the update prepares the guest again by itself (`oneios_switch.sh`, `prepare-v54`). That restores
 CommCenter and the call services and, on every phone with native cellular, writes the modem version that One UI reports
@@ -988,3 +988,28 @@ shows `opens qmux1`: send one text and receive one with the screen on, then one 
 part of this.
 
 To revert, set `native-cellular=0` and start a new session.
+
+### Mobile data of each app
+
+Settings, Mobile Data shows what every app used. CommCenter adds that up from Darwin's network statistics
+(`com.apple.network.statistics`, [ntstat.h](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/ntstat.h)),
+and iKernel gave that control a number and never an answer: 0 KB for every app (reported 2026-12-31 on an SM-S931B). With
+`ONEIOS_NTSTAT=1`, set in the base S25's row only, `runtime/ikernel/src/bsd_net/ntstat.rs` answers it:
+
+- **Counting.** The bytes of every TCP and UDP socket are added up where they pass (`transfer`, the batched datagram calls,
+  `connectx`) in shared memory: by program, TCP or UDP, `en0` or `pdp_ip0`. A socket that one program holds for another
+  (`SO_DELEGATED`, as Safari's networking process and background downloads do) counts for that other one. Loopback and VPN
+  tunnels do not count, and a peek counts nothing.
+- **Sources.** XNU has one for every socket. Here one stands for what a program moved in one way until it pauses for 20 s,
+  for two minutes, or until it ends; then the client gets its last counts and the next traffic is a new source. So a client
+  that polls and one that only waits for ended sources both get every byte once. A client's thread sleeps while nothing moves.
+- **The whole.** `pdp_ip0` and `en0` report the host link's bytes and packets (`/proc/net/dev`), never less than before when
+  a new link begins at 0.
+- **Who may ask.** Root, or a program with `com.apple.private.network.statistics`, as in XNU. A program that opens the
+  control in three processes within ten minutes gets the old silence for the session, so that a crash there cannot take
+  mobile data with it.
+
+That CommCenter's app list is fed by nothing else is not proven [I]. Host-tested, not booted. Proof lines:
+`ikernel: ntstat: the network statistics of every program are kept` at the start and no `ikernel: ntstat: no statistics for
+CommCenter`. Then load pages over mobile data for a minute, wait two, and open Settings, Mobile Data.
+`ikernel-features=-ntstat` in `xnuhost.conf` brings the silence back.

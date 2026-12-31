@@ -1101,6 +1101,15 @@ fn encode_interfaces_with_baseband(
             id[3] = mac_len; // ifi_addrlen
             id[4] = if mac_len != 0 { 14 } else { 0 }; // ifi_hdrlen
             id[8..12].copy_from_slice(&mtu.to_ne_bytes()); // ifi_mtu
+            let carried = carried(ifaces, u32::from(index));
+            if v2 {
+                put_carried(id, carried);
+            } else {
+                // struct if_data keeps the low 32 bits: ifi_ipackets, ifi_opackets, ifi_ibytes, ifi_obytes.
+                for (at, n) in [20, 40, 28, 44].into_iter().zip(carried) {
+                    id[at..at + 4].copy_from_slice(&(n as u32).to_ne_bytes());
+                }
+            }
         }
         m[hdr_len..].copy_from_slice(&sdl);
 
@@ -1425,6 +1434,7 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         d[3] = addrlen;
         d[4] = hdrlen;
         d[8..12].copy_from_slice(&mtu.to_ne_bytes());
+        put_carried(d, carried(&ifaces, idx as u32));
         if let Some(tun) = crate::bsd_net::utun::interface(idx as u32) {
             d[24..32].copy_from_slice(&tun.stats_in[0].to_ne_bytes());
             d[32..40].copy_from_slice(&tun.stats_in[2].to_ne_bytes());
@@ -2240,6 +2250,23 @@ fn if_type_words(lo: bool, cell: bool) -> [u32; 3] {
 fn wifi_media_words(up: bool) -> [i32; 5] {
     let media: i32 = IFM_IEEE80211_AUTO;
     [media, 0, if up { 3 } else { 1 }, media, 1]
+}
+
+/// Received packets and bytes, sent packets and bytes of an interface that the host has: the whole phone's, as iOS keeps
+/// its own totals from them. All 0 without `ONEIOS_NTSTAT`, and for the others.
+fn carried(ifaces: &NetInterfaces, index: u32) -> [u64; 4] {
+    match index {
+        IFINDEX_WIFI => crate::bsd_net::ntstat::link_counters(0, &ifaces.wifi.linux_name),
+        IFINDEX_CELL => crate::bsd_net::ntstat::link_counters(1, &ifaces.cell.linux_name),
+        _ => [0; 4],
+    }
+}
+
+/// `carried` in a struct if_data64: ifi_ipackets, ifi_ibytes, ifi_opackets, ifi_obytes.
+fn put_carried(data: &mut [u8], carried: [u64; 4]) {
+    for (at, n) in [24, 64, 40, 72].into_iter().zip(carried) {
+        data[at..at + 8].copy_from_slice(&n.to_ne_bytes());
+    }
 }
 
 /// en0's SIOCGIFFLAGS: up and running with an address; up (the radio on, no network) without; down with the radio

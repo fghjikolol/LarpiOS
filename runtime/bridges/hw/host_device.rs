@@ -659,6 +659,8 @@ static TABLE: [HostDevice; 27] = [
             "ONEIOS_AOD_KEEP=1",
             "ONEIOS_AOD_LIGHT=50,150,300",
             "ONEIOS_AOD_TOUCH_SLEEP=1",
+            // docs/cellular.md, "Mobile data of each app": [I], host-tested.
+            "ONEIOS_NTSTAT=1",
         ],
         takeover: true,
     },

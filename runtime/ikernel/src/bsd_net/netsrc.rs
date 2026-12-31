@@ -15,7 +15,12 @@ const DIRECT: u32 = 0x40;
 const AWDL: u32 = 0x80;
 
 pub(super) fn connect_control(fd: c_int, address: &[u8]) -> Sys {
-    if !is_inert_ctl(fd) || address.len() < 12 || address[2..4] != 2u16.to_ne_bytes() {
+    connect_self(fd, address, PREFIX)
+}
+
+/// Connects a control socket to itself, under an abstract name that begins with `prefix` (11 bytes).
+pub(super) fn connect_self(fd: c_int, address: &[u8], prefix: &[u8]) -> Sys {
+    if !is_inert_ctl(fd) || address.len() < 12 || address[2..4] != 2u16.to_ne_bytes() || prefix.len() != PREFIX.len() {
         return Sys::fail(d::EINVAL_);
     }
     // SAFETY: a fixed-size abstract name fits entirely inside the local sockaddr.
@@ -23,7 +28,7 @@ pub(super) fn connect_control(fd: c_int, address: &[u8]) -> Sys {
         let mut addr: sockaddr_un = zeroed();
         addr.sun_family = AF_UNIX as _;
         let name = core::slice::from_raw_parts_mut(addr.sun_path.as_mut_ptr().cast(), NAME_LEN);
-        name[..PREFIX.len()].copy_from_slice(PREFIX);
+        name[..PREFIX.len()].copy_from_slice(prefix);
         if !fill_random(&mut name[PREFIX.len()..]) {
             return Sys::fail(d::EIO_);
         }
@@ -38,6 +43,10 @@ pub(super) fn connect_control(fd: c_int, address: &[u8]) -> Sys {
 }
 
 pub(super) fn is_fd(fd: c_int) -> bool {
+    is_self(fd, PREFIX)
+}
+
+pub(super) fn is_self(fd: c_int, prefix: &[u8]) -> bool {
     // SAFETY: getsockname is bounded by the local storage. Check the family and length before reading the name.
     unsafe {
         let mut addr: sockaddr_un = zeroed();
@@ -45,7 +54,7 @@ pub(super) fn is_fd(fd: c_int) -> bool {
         getsockname(fd, ptr::from_mut(&mut addr).cast(), &mut len) == 0
             && addr.sun_family as c_int == AF_UNIX
             && len as usize == UNIX_PATH_OFFSET + NAME_LEN
-            && core::slice::from_raw_parts(addr.sun_path.as_ptr().cast::<u8>(), PREFIX.len()) == PREFIX
+            && core::slice::from_raw_parts(addr.sun_path.as_ptr().cast::<u8>(), PREFIX.len()) == prefix
     }
 }
 

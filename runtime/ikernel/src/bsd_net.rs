@@ -23,6 +23,7 @@ use crate::{bsd_if, kevent, lock, path, shm, vm};
 mod delegation;
 pub(crate) mod netagent;
 pub(crate) mod netsrc;
+pub(crate) mod ntstat;
 pub(crate) mod policy_session;
 mod socket_attrs;
 mod unix_peer;
@@ -183,6 +184,8 @@ pub(crate) fn control_send(fd: c_int, vectors: &[iovec]) -> Option<Sys> {
     if is_inert_ctl(fd) {
         if netsrc::is_fd(fd) {
             Some(netsrc::send_vectors(fd, vectors))
+        } else if ntstat::is_fd(fd) {
+            Some(ntstat::send_vectors(fd, vectors))
         } else {
             netagent::send_vectors(fd, vectors)
         }
@@ -238,6 +241,7 @@ fn clear_fd_type_cache(fd: c_int) {
     if let Some(slot) = FD_KIND.get(fd as usize) {
         slot.store(0, Ordering::Release);
     }
+    ntstat::forget(fd);
 }
 
 fn socket_kind(fd: c_int) -> SocketKind {
@@ -1028,7 +1032,7 @@ pub fn necp_to_fileport(fd: c_int, key: u64) -> bool {
 }
 
 pub fn necp_from_fileport(key: u64, fd: c_int) {
-    if netagent::is_fd(fd) || netsrc::is_fd(fd) {
+    if netagent::is_fd(fd) || netsrc::is_fd(fd) || ntstat::is_fd(fd) {
         set_inert_ctl(fd, true);
     }
     if !G_HAS_NECP.load(Ordering::SeqCst) {
@@ -2110,6 +2114,7 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                             *out = Sys::fail(d::err(errno()));
                         } else {
                             written = sent as usize;
+                            ntstat::moved(fd, true, written as u64);
                         }
                     }
                     if (a[6] != 0 && !write_guest(a[6], &written)) || (a[7] != 0 && !write_guest(a[7], &1u32)) {
@@ -2136,6 +2141,11 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                         && !is_bind
                     {
                         *out = netsrc::connect_control(fd, &ctl[..len]);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == ntstat::CONTROL_ID
+                        && !is_bind
+                    {
+                        *out = ntstat::connect_control(fd, &ctl[..len]);
                     } else if len >= 8
                         && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == utun::CONTROL_ID
                         && is_bind
@@ -3201,6 +3211,7 @@ fn send_datagrams(fd: c_int, addr: u64, count: u64, flags: u32) -> Sys {
         if result.err != 0 {
             return if i == 0 { result } else { Sys::ok(i) };
         }
+        ntstat::moved(fd, true, result.v0);
         let len = msg + offset_of!(DarwinMsghdrX, data_len) as u64;
         if !write_guest(len, &result.v0) {
             return if i == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(i) };
@@ -3238,6 +3249,7 @@ fn receive_datagrams(fd: c_int, addr: u64, count: u32, flags: u32) -> Sys {
         if result.err != 0 {
             return if received == 0 { result } else { Sys::ok(received) };
         }
+        ntstat::moved(fd, false, result.v0);
         if !write_guest(msg + offset_of!(DarwinMsghdrX, data_len) as u64, &result.v0) {
             return if received == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(received) };
         }
@@ -3402,7 +3414,8 @@ fn socket_message_inner(fd: c_int, addr: u64, flags: c_int, receive: bool, h: &m
             return Sys::fail(d::EFAULT_);
         }
         for received_fd in rights {
-            set_inert_ctl(received_fd, netagent::is_fd(received_fd) || netsrc::is_fd(received_fd));
+            let control = netagent::is_fd(received_fd) || netsrc::is_fd(received_fd) || ntstat::is_fd(received_fd);
+            set_inert_ctl(received_fd, control);
             clear_fd_type_cache(received_fd);
             clear_fd_net_opts(received_fd);
             crate::fsevents::fd_received(received_fd);

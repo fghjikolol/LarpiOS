@@ -34,6 +34,10 @@ pub enum Feature {
     /// Performance hint sessions for the GPU host's and iOS's frame threads against the refresh period (iDroid #3081,
     /// #3623). Without it xnuhost passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD`.
     FrameHint = 9,
+    /// The network statistics of every program (bsd_net/ntstat.rs), where the phone's row asks for them.
+    Ntstat = 10,
+    /// Always-On Display until a wake (brightness.rs), where the phone's row asks for it.
+    AodKeep = 11,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -47,6 +51,8 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::HomeCores, "home-cores"),
     (Feature::TsdReads, "tsd-reads"),
     (Feature::FrameHint, "frame-hint"),
+    (Feature::Ntstat, "ntstat"),
+    (Feature::AodKeep, "aod-keep"),
 ];
 
 const READ: u32 = 1 << 31;

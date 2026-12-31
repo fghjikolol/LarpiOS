@@ -222,10 +222,12 @@ fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
     let gnss = crate::gnss::before_fork();
     let fsevents = crate::fsevents::before_fork();
     crate::bsd_net::utun::before_fork();
+    crate::bsd_net::ntstat::before_fork();
     // Snapshot branch sites, RX permissions and their shared-cache pools together.
     let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
     drop(patches);
+    crate::bsd_net::ntstat::after_fork(child == 0);
     crate::bsd_net::utun::after_fork(child == 0);
     fsevents.after_fork(child == 0);
     gnss.after_fork(child == 0);

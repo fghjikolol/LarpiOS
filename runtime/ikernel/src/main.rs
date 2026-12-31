@@ -791,6 +791,7 @@ mod main_cpp {
             crate::fsevents::init();
             crate::bsd_net::netagent::init();
             crate::bsd_net::policy_session::init();
+            crate::bsd_net::ntstat::init();
             crate::sysv_sem::init();
             crate::sysv_shm::init();
             memobj::init();

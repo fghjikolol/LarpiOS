@@ -315,7 +315,8 @@ pub fn init() {
     if p.is_null() {
         return;
     }
-    let aod_keep = std::env::var("ONEIOS_AOD_KEEP").is_ok_and(|v| v == "1");
+    let aod_keep = std::env::var("ONEIOS_AOD_KEEP").is_ok_and(|v| v == "1")
+        && crate::features::on(crate::features::Feature::AodKeep);
     // SAFETY: freshly allocated shm block of size_of::<Shared>() bytes, initialized once before fork.
     unsafe { p.write(Shared { aod_keep, ..Shared::default_new() }) };
     SHARED.store(p, Ordering::Release);

@@ -1531,8 +1531,9 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                         }
                     } else if &name[..nul] == bsd_net::netsrc::NAME {
                         guest_put!(arg, bsd_net::netsrc::CONTROL_ID);
-                    } else if let Some(id) =
-                        bsd_net::netagent::control_id(&name[..nul]).or_else(|| bsd_net::utun::control_id(&name[..nul]))
+                    } else if let Some(id) = bsd_net::netagent::control_id(&name[..nul])
+                        .or_else(|| bsd_net::utun::control_id(&name[..nul]))
+                        .or_else(|| bsd_net::ntstat::control_id(&name[..nul]))
                     {
                         guest_put!(arg, id);
                         if id == bsd_net::utun::CONTROL_ID {
@@ -2578,7 +2579,11 @@ fn is_loopback_darwin_addr(addr: u64, len: u64) -> bool {
 /// Counts successful guest file I/O (virtual disk) and IPv4/IPv6 socket transfers on macOS,
 /// feeding Activity Monitor / IOKit IOBlockStorageDriver and en0/lo0 counters.
 pub fn transfer(fd: c_int, write: bool, result: Sys, darwin_peer: u64, darwin_peer_len: u64) -> Sys {
-    if result.err != 0 || result.v0 == 0 || !crate::identity::mac() {
+    if result.err != 0 || result.v0 == 0 {
+        return result;
+    }
+    bsd_net::ntstat::moved(fd, write, result.v0);
+    if !crate::identity::mac() {
         return result;
     }
     let mut st: libc::stat = unsafe { zeroed() };
