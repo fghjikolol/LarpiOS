@@ -1389,6 +1389,20 @@ fn add_virtual_services_for(is_mac: bool) {
         publish(disk, platform);
     }
 
+    // Where a phone's factory calibration is read from. MobileGestalt asks it for the values it has from nowhere else
+    // and waits five seconds for the service where there is none: at each start backboardd waited so for its display's
+    // brightness, and SpringBoard for backboardd. Without the data (AppleDiagnosticDataSysCfg) the answer is at once
+    // that there is no value, as it was after the wait (iDroid #5298). A Mac's device tree says so (oneios-fwprep).
+    if !is_mac && !g_nodes().iter().any(|n| n.cls == b"AppleDiagnosticDataAccessReadOnly") {
+        let mut calibration = Node::default();
+        calibration.name = b"AppleDiagnosticDataAccessReadOnly".to_vec();
+        calibration.cls = calibration.name.clone();
+        calibration.chain =
+            chain(&[b"AppleDiagnosticDataAccessReadOnly", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        calibration.props.dict = kvs(vec![(b"IOClass", vstr(b"AppleDiagnosticDataAccessReadOnly"))]);
+        publish(calibration, platform);
+    }
+
     // Metal looks up the guest driver bundle on an IOAcceleratorES service.
     if !gpu::present() {
         return;
@@ -12671,10 +12685,19 @@ mod tests {
         building_registry().g_nodes = vec![platform.clone()];
         add_virtual_services_for(false);
         assert!(!g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver"));
+        // The calibration service MobileGestalt waits five seconds for where there is none: a phone has one, once.
+        let calibration = |n: &&Node| n.cls == b"AppleDiagnosticDataAccessReadOnly";
+        add_virtual_services_for(false);
+        assert_eq!(g_nodes().iter().filter(calibration).count(), 1);
+        let service = g_nodes().iter().find(calibration).expect("the calibration service");
+        assert_eq!((service.name.as_slice(), service.parent), (b"AppleDiagnosticDataAccessReadOnly".as_slice(), 0));
+        assert!(service.chain.iter().any(|c| c == b"IOService"));
+        assert!(service.props.get(b"AppleDiagnosticDataSysCfg").is_none(), "no data, so no value is made up");
 
         // macOS publishes IOBlockStorageDriver and reports live counters via node_properties.
         building_registry().g_nodes = vec![platform];
         add_virtual_services_for(true);
+        assert!(!g_nodes().iter().any(|n| calibration(&n)), "a Mac's device tree says that it has none");
         let driver = g_nodes().iter().position(|n| n.cls == b"IOBlockStorageDriver").expect("IOBlockStorageDriver");
         record_io(false, 4096);
         record_io(false, 8192);

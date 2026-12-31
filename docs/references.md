@@ -319,6 +319,8 @@ The [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md)
 include changes to the native scheduler, IOKit, motion and GPU helpers.
 The [next 440 changes](port-handoff/idroid-1a7bdada.md) include the ten commits between
 that audit and the previous gitlink, followed by the 430 commits from there to this pin.
+Of the 496 changes after it, up to `666fa2a1`, the [performance work](port-handoff/idroid-666fa2a1-performance.md)
+was read and the parts that fit taken over; the pin did not move.
 The runtime uses the Rust port in `bin/ikernel`. The C++ reference binary
 is built separately with `oneios-tool build ikernel ref`.
 For clones that still point at the old fork or skip submodule updates, run both commands.

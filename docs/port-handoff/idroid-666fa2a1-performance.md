@@ -1,0 +1,16 @@
+# iDroid's performance work after 1a7bdada
+
+The [previous audit](idroid-1a7bdada.md) ends at `1a7bdada` (2026-12-26). iDroid made
+[496 changes](https://github.com/tiann/iDroid/compare/1a7bdada05131e92e64c99215f5cbeb6381c6528...666fa2a1caaedbe0404ad2f207abed73b1f880b3)
+up to `666fa2a1` (v0.15.1, 2026-12-31). This note covers the ones that make iOS start faster, run smoother or heat the
+phone less, read for the base Galaxy S25 (SM8750, Adreno 830, Turnip). It is no audit of the others, and the pin stays
+at `1a7bdada`.
+
+The numbers are iDroid's own, most of them from an Adreno 840 phone at 120 Hz. OneiOS measured none of this:
+host-tested only, no phone booted.
+
+## Taken over: the engine
+
+| Upstream | Change | OneiOS |
+|---|---|---|
+| [`56b12af0`](https://github.com/tiann/iDroid/commit/56b12af0f0b4bfe187130b7df68cde196947fc07) [#5298](https://github.com/tiann/iDroid/pull/5298) | publish the diagnostic data service a phone's boot waited 5 s for | `iokit.rs`, `add_virtual_services_for`. MobileGestalt looks for `AppleDiagnosticDataAccessReadOnly` and waits five seconds where there is none; backboardd asked at each start, and SpringBoard waits for backboardd. The service has no data, so the answer stays that there is no value. A Mac's device tree already says so. iDroid: 11.0 to 7.9 s to the Home Screen on a Galaxy S26 Ultra. Every phone |

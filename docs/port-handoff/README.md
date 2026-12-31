@@ -11,6 +11,7 @@ realtime threads for the threads iOS marks realtime.
 
 The [current audit](idroid-1a7bdada.md) covers all upstream changes since the
 [previous ledger](idroid-40914818.md), including the gap before the old gitlink.
+iDroid's [performance work after it](idroid-666fa2a1-performance.md), up to v0.15.1, has a note of its own.
 See [GPU patch replay](gpu-patches.md) for the exact post-application trees.
 
 1. `git fetch origin && git checkout native-runtime/ikernel-rust` (worktree `out/wt-native-runtime`). Every agent reads `AGENT-BRIEF.md` first.
