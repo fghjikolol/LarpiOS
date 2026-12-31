@@ -6,6 +6,7 @@
 //! no cpuset, no uclamp ceiling, no `clocks-top`; no GPU level caps. [`Resources`] is what the session applies and
 //! the `ikernel: cpus=...` line the phone run is checked by.
 
+use super::gpu_library::GpuLibrary;
 use std::collections::BTreeSet;
 
 /// The panel link's default port (iDroid's).
@@ -276,6 +277,8 @@ pub struct Settings {
     /// ikernel-gpu-adapt=0|1 (0): opt-in Vulkan 1.1/1.2 -> 1.3 adapter shim (`ikernel-gpuhost --adapt`) for Treble
     /// vendor ICDs (Mali, PowerVR, older Adreno). Off by default so S24 Ultra behavior is unchanged.
     pub gpu_adapt: bool,
+    /// ikernel-gpu-library=stock|auto|tuned (stock): which `libreims_vgpu.so` the GPU host loads (gpu_library.rs)
+    pub gpu_library: GpuLibrary,
     /// ikernel-panel-port=N: the panel link's TCP port on 127.0.0.1 (the audio link is N + 1)
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
@@ -333,6 +336,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-driver",
     "ikernel-gpu-engine",
     "ikernel-gpu-adapt",
+    "ikernel-gpu-library",
     "ikernel-panel-port",
     "ikernel-ppi",
     "ikernel-realtime",
@@ -370,6 +374,7 @@ impl Default for Settings {
             gpu_driver: "auto".to_owned(),
             gpu_engine: GpuEngine::Reims,
             gpu_adapt: false,
+            gpu_library: GpuLibrary::Stock,
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
             realtime: true,
@@ -465,6 +470,7 @@ impl Settings {
                 };
             }
             "ikernel-gpu-adapt" => self.gpu_adapt = parse_bool(value)?,
+            "ikernel-gpu-library" => self.gpu_library = GpuLibrary::parse(value).ok_or(KeyError::Bad)?,
             "ikernel-panel-port" => {
                 // the audio link takes the next port
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
@@ -558,6 +564,7 @@ impl Settings {
                 "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
                 "ikernel-gpu-engine" => self.gpu_engine = lower.gpu_engine,
                 "ikernel-gpu-adapt" => self.gpu_adapt = lower.gpu_adapt,
+                "ikernel-gpu-library" => self.gpu_library = lower.gpu_library,
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,

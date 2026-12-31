@@ -2774,6 +2774,7 @@ impl Config {
     /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
     fn finish_ikernel(&mut self, image: &Config, device: &Config) -> Result<(), ConfigError> {
         self.ikernel.merge_under(&image.ikernel);
+        self.ikernel.merge_under(&device.ikernel);
         take!(self, image, "ram-session-reserve", ram_session_reserve);
         if !self.given("ram-session-reserve")
             && !image.given("ram-session-reserve")
@@ -3438,6 +3439,7 @@ impl Config {
             | "aod-clock"
             | "screen-off-nap"
             | "charge-heat-limit" => self.given(key) || image.given(key),
+            "ikernel-gpu-library" => self.ikernel.was_set(key) || image.ikernel.was_set(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -3617,6 +3619,7 @@ fn device_key(key: &str) -> bool {
             | "aod-clock"
             | "screen-off-nap"
             | "charge-heat-limit"
+            | "ikernel-gpu-library"
             | "touch-rotate"
             | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
@@ -4343,6 +4346,7 @@ impl Config {
             "ikernel-features" => self.ikernel.features.clone(),
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
+            "ikernel-gpu-library" => self.ikernel.gpu_library.as_str().to_string(),
             "native-cellular" => on(self.native_cellular.unwrap_or(false)),
             "s26-cellular" => on(self.s26_cellular),
             "cell-slot" => {

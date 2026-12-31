@@ -754,6 +754,20 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         part: "ikernel",
         line: false,
+        auto: Some("auto on the base Galaxy S25."),
+        ..text(
+            conf("ikernel-gpu-library", Kind::Choice(&["stock", "auto", "tuned"]), "stock", None),
+            "iKernel",
+            "Graphics library",
+            "stock: the project's own. auto: the tuned one, where this runtime has it: less memory traffic, fewer pauses \
+             while shaders load, not run on a phone by the project. After a crash with it the next start takes the stock \
+             one. tuned: always the tuned one.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
         warning: Some(
             "Experimental opt-in for Adreno 740/750 (SM8550/SM8650) only; unsupported GPUs or a missing \
              UniXNU/NativeMetal bundle fall back to Reims/metal2vulkan.",

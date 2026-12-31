@@ -24,6 +24,7 @@ use xh_core::{loge, logi};
 use super::bridge::{Bridge, Paths, ReturnHook, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
+use super::gpu_library;
 use super::gpu_warmup;
 use super::options::{self, GpuEngine, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
@@ -1233,6 +1234,7 @@ fn run_children(
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
+    let mut tuned_library = None;
     // Full Vulkan hardware (Adreno KGSL and Samsung Xclipse/amdgpu) runs both apps and backboardd on the GPU
     // with the full floor. Only Mali/other non-Adreno non-amdgpu GPUs (e.g. Pixel 6 Pro's Mali-G78) fall back
     // to M2V_SMALL_FLOOR=1 and `--gpu-not backboardd`.
@@ -1260,6 +1262,10 @@ fn run_children(
             let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
                 std::path::Path::new(d).is_dir()
             });
+            tuned_library = gpu_library::choose(s.gpu_library, &config.runtime, &config.data);
+            if let Some(tuned) = &tuned_library {
+                tuned.put_first(&mut gpu_env);
+            }
             if config.require_metal {
                 set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
             }
@@ -1296,6 +1302,9 @@ fn run_children(
                     gpu_pid = Some(gpu.pid);
                     let mut log = childlog::reader(gpu.log);
                     if !gpu_ready(gpu.pid, &mut log, config.require_metal) {
+                        if let Some(tuned) = &tuned_library {
+                            tuned.failed("it did not start");
+                        }
                         supervisor::kill_all();
                         return EXIT_SETUP;
                     }
@@ -1414,6 +1423,9 @@ fn run_children(
             // The panel's software frames cannot restore the guest's Metal connections.
             loge!("ikernel: gpu-host (pid {pid}) ended ({}): returning to One UI", supervisor::status_text(status));
             super::killer::log_if_killed("gpu-host", pid, status);
+            if let Some(tuned) = tuned_library.as_ref().filter(|_| gpu_library::crashed(status)) {
+                tuned.failed(&supervisor::status_text(status));
+            }
             bridge.stop();
         }
         End::Stopped => {}

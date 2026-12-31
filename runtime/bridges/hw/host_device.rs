@@ -642,6 +642,8 @@ static TABLE: [HostDevice; 27] = [
             "charge-heat-limit=1",
             // docs/s25.md, "Base S25: Always-On Display": [I], host-tested.
             "aod-clock=auto",
+            // docs/gpu.md, "The tuned library": [I], tested on a software driver.
+            "ikernel-gpu-library=auto",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

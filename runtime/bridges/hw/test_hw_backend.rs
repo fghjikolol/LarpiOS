@@ -113,6 +113,7 @@ fn host_device() {
                     | "screen-off-saver"
                     | "charge-heat-limit"
                     | "aod-clock"
+                    | "ikernel-gpu-library"
                     | "cell-iradio"
                     | "native-cellular"
                     | "ipsw-profile"

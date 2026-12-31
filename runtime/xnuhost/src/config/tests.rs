@@ -2093,6 +2093,14 @@ fn host_device() {
         assert_eq!(c.native_cellular_request(), Some(on), "{sets:?}");
         assert_eq!(c.switch_value("native-cellular").as_deref(), Some(if on { "1" } else { "0" }), "{sets:?}");
     }
+    use crate::ikernel_host::gpu_library::GpuLibrary;
+    let native = |more: &[&str]| {
+        let sets = [&["mode=ikernel", "ikernel-bin=/bin/true", "ikernel-root=/tmp"], more].concat();
+        rig.finish_sets(Some(&props), None, &sets).unwrap()
+    };
+    let stock = native(&["ikernel-gpu-library=stock"]);
+    assert_eq!((native(&[]).ikernel.gpu_library, stock.ikernel.gpu_library), (GpuLibrary::Auto, GpuLibrary::Stock));
+    assert!(stock.host_line.contains("ikernel-gpu-library=auto not taken"), "{}", stock.host_line);
     let user =
         rig.finish_sets(Some(&props), None, &["perf-mode=fast", "still-screen-fps=0", "aod-clock=always"]).unwrap();
     assert_eq!((user.perf_mode, user.still_screen_fps, user.screen_off_saver), (PerfMode::Fast, 0, true));
@@ -2106,7 +2114,7 @@ fn host_device() {
                 "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
             )
             && c.host_line
-                .contains("screen-off-saver=1, charge-heat-limit=1, aod-clock=auto, ONEIOS_THERMAL_SOC_TRIPS=1")
+                .contains("screen-off-saver=1, charge-heat-limit=1, aod-clock=auto, ikernel-gpu-library=auto, ONEIOS_THERMAL_SOC_TRIPS=1")
             && c.host_line.contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
