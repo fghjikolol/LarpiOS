@@ -783,3 +783,26 @@ fn aoskit_fetch_stops_as_soon_as_entry_is_complete_in_truncated_bzip2_slice() {
     assert_eq!(std::fs::read(dir.join(crate::AOSKIT_REL)).unwrap(), macho);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The app refuses a kit folder with a file that no `@@KIT file:` line names (0.1.129 left a checksum beside one).
+#[test]
+fn every_file_of_the_kit_folder_is_named_once() {
+    let dir = temp("name-the-rest");
+    std::fs::create_dir_all(dir.join("sapd-home/engines")).unwrap();
+    std::fs::write(dir.join("sapd-ios"), b"program").unwrap();
+    std::fs::write(dir.join("sapd-home/engines/engine"), b"engine").unwrap();
+    std::fs::write(dir.join("sapd-home/engines/engine.sha256"), b"sum\n").unwrap();
+    let mut placed = vec![
+        Placed { path: "sapd-ios".into(), sha256: oneios_common::sha256_hex(b"program"), bytes: 7 },
+        Placed { path: "sapd-home/engines/engine".into(), sha256: oneios_common::sha256_hex(b"engine"), bytes: 6 },
+    ];
+    name_the_rest(&dir, &mut placed).unwrap();
+    assert_eq!(placed.len(), 3);
+    assert_eq!(
+        placed[2].line(),
+        format!("@@KIT file: sapd-home/engines/engine.sha256 {} 4", oneios_common::sha256_hex(b"sum\n"))
+    );
+    name_the_rest(&dir, &mut placed).unwrap();
+    assert_eq!(placed.len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

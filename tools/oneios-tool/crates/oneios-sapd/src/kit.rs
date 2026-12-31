@@ -19,7 +19,7 @@
 //! 5. Apple's four files are extracted from `OSXUpd10.9.pkg` (XAR table of contents, the payload's bzip2 stream,
 //!    its cpio archive) into `DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/` and each is checked
 //!    against its pinned size and SHA-256;
-//! 6. one `@@KIT file: PATH SHA256 BYTES` line per file written (`PATH` relative to `DIR`), then
+//! 6. one `@@KIT file: PATH SHA256 BYTES` line per file written, checksums beside a file included (`PATH` relative to `DIR`), then
 //!    `@@KIT placed: N files`.
 //!
 //! Exit status: 0 (placed, or nothing to do), 1 (`@@KIT error: WHY`), 3 (a wrong command line).
@@ -308,8 +308,37 @@ pub fn run(io: &dyn KitIo, opts: &Opts) -> Result<Outcome> {
             Ok(files) => placed.extend(files),
             Err(e) => eprintln!("sapd kit-fetch: no arm64 FairPlay pair, continuing without it: {e:#}"),
         }
+        name_the_rest(&opts.out, placed)?;
     }
     Ok(outcome)
+}
+
+/// Adds every file of the kit folder that no line names yet. The app refuses a kit with a file that the tool did not
+/// name, and an optional download leaves more than it reports: a checksum beside a file, or the first file of a pair
+/// whose second one failed.
+pub fn name_the_rest(dir: &Path, placed: &mut Vec<Placed>) -> Result<()> {
+    let mut folders = vec![dir.to_path_buf()];
+    let mut rest = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).with_context(|| format!("read {}", folder.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                let name = path.strip_prefix(dir)?.to_string_lossy().into_owned();
+                if !placed.iter().any(|p| p.path == name) {
+                    let (bytes, sha256) =
+                        oneios_common::sha256_file(&path).with_context(|| format!("hash {}", path.display()))?;
+                    rest.push(Placed { path: name, sha256, bytes });
+                }
+            }
+        }
+    }
+    rest.sort_by(|a, b| a.path.cmp(&b.path));
+    placed.extend(rest);
+    Ok(())
 }
 
 fn fetch_fairplay_pair(dir: &Path) -> Result<Vec<Placed>> {

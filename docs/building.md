@@ -2380,7 +2380,7 @@ $S/runtime/bin/oneios-tool image sapd-place --stage $S --out DIR --kit KITDIR  #
   `ruzstd`, so the phone needs no `zstd` program), then fetches Apple's four pinned SAP files from Apple's OS X 10.9
   update package into `DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/` and checks each one's size and
   SHA-256. `DIR` must be absent or empty, nothing outside it is written, and a failure leaves nothing in it. It
-  prints one `@@KIT file: PATH SHA256 BYTES` line per file written and then `@@KIT placed: N files`, which is what
+  prints one `@@KIT file: PATH SHA256 BYTES` line for every file in `DIR` (the app refuses a kit with one that is not named) and then `@@KIT placed: N files`, which is what
   proves it worked; `@@KIT none: WHY` (exit 0, nothing written) when no kit release is published; `@@KIT error: WHY`
   (exit 1); exit 3 for a wrong command line. The result is the `--kit KITDIR` of `image sapd-place`.
 - **`image sapd-place --stage STAGE --out DIR --kit KITDIR`**: the SAPD service add-on assembled on the phone from
