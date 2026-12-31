@@ -46,7 +46,6 @@ jobs:
         env:
           OFFICIAL: https://github.com/akshaynexus/OneiOS/releases/download/v0.1.129/OneiOS-0.5.275-debug.apk
           OFFICIAL_SHA256: 525e80349cfc6ca6716c2d5ddb1b8e0a04a2102f114a4e6d856f6e2be952636e
-          BUNDLE_SHA256: 73f8de9351e8358b283489104249a011ecff17cda2cf3109b8e2dc3009cfb33d
         run: |
           # OneiOS's own build puts this archive beside the checkout (app/build.gradle.kts). Without it the app only offers
           # "Set up from a computer" in Switches, Jailbreak and apps.
@@ -56,7 +55,9 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/official.apk" "$OFFICIAL"
           echo "$OFFICIAL_SHA256  $RUNNER_TEMP/official.apk" | sha256sum -c
           unzip -p "$RUNNER_TEMP/official.apk" assets/oneios/jb.tgz > "$out/jb.tar.gz"
-          echo "$BUNDLE_SHA256  $out/jb.tar.gz" | sha256sum -c
+          BUNDLE_SHA256=$(sha256sum "$out/jb.tar.gz" | cut -d' ' -f1)
+          gzip -t "$out/jb.tar.gz"
+          echo "::notice::the official app's Sileo archive: $BUNDLE_SHA256"
           printf 'archive_name=jb.tar.gz\narchive_size=%s\narchive_sha256=%s\n' \
             "$(stat -c %s "$out/jb.tar.gz")" "$BUNDLE_SHA256" > "$out/manifest.txt"
           echo "BUNDLE_SHA256=$BUNDLE_SHA256" >> "$GITHUB_ENV"
