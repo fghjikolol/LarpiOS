@@ -159,6 +159,8 @@ static CORES: OnceLock<Cores> = OnceLock::new();
 static PART: AtomicU8 = AtomicU8::new(Part::Usual as u8);
 /// The process that `waiter_main` runs in.
 static WAITER: AtomicI32 = AtomicI32::new(0);
+/// Whether it is launchd, whose waiter tells the log what the first minute did.
+static LAUNCHD: AtomicBool = AtomicBool::new(false);
 /// What this process is confined to. Set before `CONFINED`, under `ENDING`.
 static FEW: Global<libc::cpu_set_t> = Global::new(unsafe {
     // SAFETY: a cpu_set_t is plain bits.
@@ -282,18 +284,17 @@ fn confine(cores: &Cores, sys: &Affinity) -> Option<libc::cpu_set_t> {
     None
 }
 
-/// Gives a thread the cores `to` if it is still confined to `few`; whether it was.
+/// Gives a thread the cores `to` if it is still confined to some of `few`; whether it has others now. (Android may go on
+/// withholding what `to` adds.)
 fn move_thread(few: &libc::cpu_set_t, to: &libc::cpu_set_t, tid: libc::pid_t, sys: &Affinity) -> bool {
     let Some(now) = (sys.get)(tid) else { return false };
     // (one of the two may be off)
-    same(&set_of(both(&now, few)), &now) && (sys.set)(tid, to)
+    let confined = same(&set_of(both(&now, few)), &now) && !same(&now, to);
+    confined && (sys.set)(tid, to) && (sys.get)(tid).is_some_and(|got| !same(&got, &now))
 }
 
 /// Every thread of the process. A confined one may start another meanwhile: again until none is.
 fn move_all(few: &libc::cpu_set_t, to: &libc::cpu_set_t) {
-    if same(few, to) {
-        return;
-    }
     for _ in 0..16 {
         let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return };
         let moved = tasks
@@ -382,7 +383,7 @@ extern "C" fn waiter_main(_: *mut c_void) -> *mut c_void {
             left => wait_ms(left),
         }
     }
-    if let Some(s) = shared().filter(|_| crate::proc::self_pid() == 1) {
+    if let Some(s) = shared().filter(|_| LAUNCHD.load(Ordering::Acquire)) {
         logf!(
             "ikernel: start-order: the first minute is over: %u servers went first, %u daemons shared two cores",
             s.first.load(Ordering::Relaxed),
@@ -461,6 +462,7 @@ pub fn begin(path: &[u8]) {
     PART.store(part as u8, Ordering::Release);
     if part == Part::First {
         s.first.fetch_add(1, Ordering::Relaxed);
+        LAUNCHD.store(path.ends_with(b"/launchd"), Ordering::Release);
         threads::apply_nice_again();
     }
     // Without the thread that ends it, it must not begin. One that was about to end as this began has seen no part, or

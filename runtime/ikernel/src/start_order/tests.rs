@@ -110,6 +110,16 @@ fn a_daemon_gets_two_slower_cores_then_all_of_them_then_every_core() {
     allow(&[0, 1, 2, 3, 4, 5, 6, 7], &[1]);
     assert!(move_thread(&few, &phone.all, 0, &FAKE));
     assert_eq!(mask().len(), 8);
+    // Android withholds the faster ones: it gets what there is, and is not taken for a confined one again.
+    allow(&[0, 1, 2, 3], &[0, 1]);
+    assert!(move_thread(&phone.slower, &phone.all, 0, &FAKE));
+    assert_eq!(mask(), [0, 1, 2, 3]);
+    assert!(!move_thread(&phone.slower, &phone.all, 0, &FAKE));
+    // Every core counts as a slower one, as in the test below.
+    allow(&[0, 1, 2, 3], &[0, 1]);
+    let every = cpus(&[0, 1, 2, 3]);
+    assert!(move_thread(&every, &every, 0, &FAKE) && mask() == [0, 1, 2, 3]);
+    assert!(!move_thread(&every, &every, 0, &FAKE));
 }
 
 #[test]
@@ -153,7 +163,7 @@ fn a_server_goes_first_and_a_busy_daemon_last() {
     assert_eq!([with(Part::Last, -4), with(Part::Last, 15)], [kNiceLast, 15]);
 }
 
-/// On this machine's own cores, with the thread that ends it.
+/// On this machine's own cores (more than two, to show anything), with the thread that ends it.
 #[test]
 fn a_daemon_is_confined_until_its_time_is_up_and_an_exec_gives_the_cores_back() {
     if !crate::kevent::tests::isolated_kevent_test() {
@@ -166,8 +176,9 @@ fn a_daemon_is_confined_until_its_time_is_up_and_an_exec_gives_the_cores_back() 
     if mine.len() < 2 {
         return;
     }
-    // Every core is a slower one here: what matters is the way there and back.
-    assert!(CORES.set(Cores { slower: own, all: own }).is_ok());
+    // As on the phone, not every core is a slower one (where there are more than the two that it takes).
+    let slower = if mine.len() > 2 { cpus(&mine[..mine.len() - 1]) } else { own };
+    assert!(CORES.set(Cores { slower, all: own }).is_ok());
     let s = shm::make::<Shared>(1);
     let began = |ago: i64| unsafe { (*s).began.store(coarse_ms() - ago, Ordering::Relaxed) };
     let now = || listed(&home_cores::affinity(0).unwrap());
@@ -188,6 +199,30 @@ fn a_daemon_is_confined_until_its_time_is_up_and_an_exec_gives_the_cores_back() 
     assert!(is(Part::Usual) && !CONFINED.load(Ordering::Acquire));
     assert_eq!(now(), mine, "another program takes its place");
 
+    // The first minute is over: every slower core, for a thread that was there before too, and all of them at the end.
+    begin(b"/usr/libexec/searchd");
+    let (at, end_of) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let two = now();
+            at.wait();
+            end_of.wait();
+            let eased = now();
+            at.wait();
+            end_of.wait();
+            (two, eased, now())
+        });
+        at.wait();
+        ease();
+        assert!(is(Part::Last) && now() == listed(&slower));
+        end_of.wait();
+        at.wait();
+        end();
+        assert!(is(Part::Usual) && now() == mine);
+        end_of.wait();
+        assert_eq!(other.join().unwrap(), (mine[..2].to_vec(), listed(&slower), mine.clone()));
+    });
+
     // A fork's child of a confined process is not one of these, and does not wait for a thread of its parent.
     begin(b"/usr/libexec/searchd");
     assert_eq!(now(), mine[..2]);
@@ -204,5 +239,5 @@ fn a_daemon_is_confined_until_its_time_is_up_and_an_exec_gives_the_cores_back() 
     begin(b"/usr/libexec/searchd");
     assert!(is(Part::Usual) && now() == mine);
     // SAFETY: two words of the arena.
-    unsafe { assert_eq!(((*s).first.load(Ordering::Relaxed), (*s).later.load(Ordering::Relaxed)), (0, 2)) };
+    unsafe { assert_eq!(((*s).first.load(Ordering::Relaxed), (*s).later.load(Ordering::Relaxed)), (0, 3)) };
 }
