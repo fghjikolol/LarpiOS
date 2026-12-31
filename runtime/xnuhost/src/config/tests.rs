@@ -4,6 +4,7 @@
 // session-mode= and --host-info.
 
 use super::*;
+use crate::ikernel_host::aod_clock::AodClockMode;
 use std::path::PathBuf;
 
 const M: u64 = 1 << 20;
@@ -2079,6 +2080,7 @@ fn host_device() {
     // perf_mode.rs: only this phone has a mode by itself; a nap is never a default.
     assert_eq!((c.perf_mode, c.still_screen_fps, c.screen_off_saver), (PerfMode::Balanced, 60, true));
     assert!(c.charge_heat_limit && c.screen_off_nap == 0);
+    assert_eq!(c.aod_clock, AodClockMode::Auto);
     // Mobile data: by itself in the native engine, on request in a hosted session, and an explicit 0 always wins.
     assert_eq!((c.engine, c.native_cellular_request()), (Engine::Xnu, Some(false)));
     for (sets, on) in [
@@ -2091,8 +2093,10 @@ fn host_device() {
         assert_eq!(c.native_cellular_request(), Some(on), "{sets:?}");
         assert_eq!(c.switch_value("native-cellular").as_deref(), Some(if on { "1" } else { "0" }), "{sets:?}");
     }
-    let user = rig.finish_sets(Some(&props), None, &["perf-mode=fast", "still-screen-fps=0"]).unwrap();
+    let user =
+        rig.finish_sets(Some(&props), None, &["perf-mode=fast", "still-screen-fps=0", "aod-clock=always"]).unwrap();
     assert_eq!((user.perf_mode, user.still_screen_fps, user.screen_off_saver), (PerfMode::Fast, 0, true));
+    assert_eq!(user.aod_clock, AodClockMode::Always);
     assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
     assert!(c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard"));
     assert!(c.hw.choose(Bridge::Thermal, Backend::Unset).0 == Backend::Treble && c.hw.fallback_allowed());
@@ -2101,7 +2105,8 @@ fn host_device() {
             && c.host_line.contains(
                 "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
             )
-            && c.host_line.contains("screen-off-saver=1, charge-heat-limit=1, ONEIOS_THERMAL_SOC_TRIPS=1")
+            && c.host_line
+                .contains("screen-off-saver=1, charge-heat-limit=1, aod-clock=auto, ONEIOS_THERMAL_SOC_TRIPS=1")
             && c.host_line.contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
@@ -2150,6 +2155,7 @@ fn host_device() {
     c.decoder_av1_seq = false;
     (c.perf_mode, c.still_screen_fps) = (off.perf_mode, off.still_screen_fps);
     (c.screen_off_saver, c.charge_heat_limit) = (off.screen_off_saver, off.charge_heat_limit);
+    c.aod_clock = off.aod_clock;
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
@@ -3210,7 +3216,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 20] = [
+    const LOOSE: [&str; 21] = [
         "host-device",
         "panel-fallback",
         "ikernel-panel",
@@ -3233,6 +3239,7 @@ fn the_catalog() {
         "ikernel-program",
         "ikernel-gpu-driver",
         "ikernel-log",
+        "ikernel-log-only",
     ];
     for k in KEYS {
         let rule = k.rule();
@@ -4506,7 +4513,7 @@ fn cell_slot_is_automatic_or_one_of_two() {
 fn heat_and_battery_settings_default_to_nothing_and_the_users_choice_wins_over_the_phones() {
     let none = Config::new();
     assert_eq!((none.perf_mode, none.still_screen_fps, none.screen_off_saver), (PerfMode::Off, 0, false));
-    assert_eq!((none.screen_off_nap, none.charge_heat_limit), (0, false));
+    assert_eq!((none.screen_off_nap, none.charge_heat_limit, none.aod_clock), (0, false, AodClockMode::Off));
     let mut c = Config::new();
     args(&mut c, &["--set", "perf-mode=cool", "--set", "still-screen-fps=0", "--set", "screen-off-nap=10"]).unwrap();
     assert_eq!((c.perf_mode, c.still_screen_fps, c.screen_off_nap), (PerfMode::Cool, 0, 10));
@@ -4518,6 +4525,7 @@ fn heat_and_battery_settings_default_to_nothing_and_the_users_choice_wins_over_t
         ("still-screen-fps", "121"),
         ("screen-off-nap", "241"),
         ("screen-off-saver", "maybe"),
+        ("aod-clock", "1"),
         ("charge-heat-limit", "40"),
     ] {
         assert!(c.set(key, bad).is_err(), "{key}={bad}");

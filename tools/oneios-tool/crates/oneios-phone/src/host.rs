@@ -130,6 +130,7 @@ pub const TABLE: &[HostDevice] = &[
             "still-screen-fps=60",
             "screen-off-saver=1",
             "charge-heat-limit=1",
+            "aod-clock=auto",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -141,6 +142,9 @@ pub const TABLE: &[HostDevice] = &[
             "ONEIOS_GPU_BURST_HOLD_MS=1000",
             "IKERNEL_UI_UCLAMP=600,400",
             "ONEIOS_THERMAL_PACE_BG=1",
+            "ONEIOS_AOD_KEEP=1",
+            "ONEIOS_AOD_LIGHT=50,150,300",
+            "ONEIOS_AOD_TOUCH_SLEEP=1",
         ],
         takeover: true,
     },
@@ -977,8 +981,10 @@ mod tests {
         assert!(line(&f).contains(
             "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
         ));
-        assert!(line(&f).contains("screen-off-saver=1, charge-heat-limit=1, ONEIOS_THERMAL_SOC_TRIPS=1"));
-        assert!(line(&f).ends_with("ONEIOS_GPU_FLOOR_PCT=75, ONEIOS_GPU_BURST_HOLD_MS=1000, IKERNEL_UI_UCLAMP=600,400, ONEIOS_THERMAL_PACE_BG=1"));
+        assert!(
+            line(&f).contains("screen-off-saver=1, charge-heat-limit=1, aod-clock=auto, ONEIOS_THERMAL_SOC_TRIPS=1")
+        );
+        assert!(line(&f).ends_with("ONEIOS_GPU_FLOOR_PCT=75, ONEIOS_GPU_BURST_HOLD_MS=1000, IKERNEL_UI_UCLAMP=600,400, ONEIOS_THERMAL_PACE_BG=1, ONEIOS_AOD_KEEP=1, ONEIOS_AOD_LIGHT=50,150,300, ONEIOS_AOD_TOUCH_SLEEP=1"));
         assert!(line(&f).contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"));
         let f = parse("ro.product.model=SM-S936B\nro.product.device=pa2q\nro.soc.model=SM8750\n");
         assert!(line(&f).starts_with("host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));

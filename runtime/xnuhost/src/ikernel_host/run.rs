@@ -925,6 +925,12 @@ pub fn main(config: &Config) -> i32 {
             nap_min: if is_macos { 0 } else { config.screen_off_nap },
         },
         perf_session: if config.session_mode == SessionMode::Takeover { config.session.clone() } else { String::new() },
+        aod_clock: if is_macos || config.session_mode != SessionMode::Takeover {
+            super::aod_clock::AodClockMode::Off
+        } else {
+            config.aod_clock
+        },
+        ios_root: s.root.clone(),
     };
     let touch_wire_mode = match (guest_os, s.input) {
         (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },

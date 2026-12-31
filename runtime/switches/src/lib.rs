@@ -232,6 +232,17 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        auto: Some("auto on the Galaxy S25"),
+        line: false,
+        ..text(
+            conf("aod-clock", Kind::Choice(&["off", "auto", "always"]), "off", None),
+            "Display",
+            "Clock on the Always-On Display",
+            "auto: when iOS turns its Always-On Display off or shows nothing there, OneiOS shows the time, the date and the \
+             battery until you wake the phone. always: from the start, in place of iOS's picture. off: iOS's picture only.",
+        )
+    },
+    Switch {
         line: false,
         warning: Some(
             "Experimental. Alarms, messages and calls can come up to half a minute late while the phone is on battery \

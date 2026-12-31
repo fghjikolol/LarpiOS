@@ -34,6 +34,8 @@ const MSG_ALS: u8 = 4;
 const MSG_POWER: u8 = 6;
 
 const FLAG_LINEAR: u8 = 1 << 0;
+/// `MSG_POWER` flag: AOD is held after iOS turned its display off (`brightness_link::POWER_HELD`).
+const POWER_HELD: u8 = 1 << 0;
 const STATE_DISPLAY_ON: u8 = 1 << 0;
 const STATE_HAS_PANEL: u8 = 1 << 1;
 const STATE_HAS_ALS: u8 = 1 << 2;
@@ -191,6 +193,11 @@ struct Shared {
     aot: Option<AotSource>,
     /// iOS asked for the display off while AOD was showing. The panel stays in AOD until iOS wakes it.
     aod_hold: bool,
+    /// `ONEIOS_AOD_KEEP=1` (the base S25's row): only a wake ends a hold, and an Off right after iOS left AOD without a
+    /// wake starts one ([`resolve_power`]).
+    aod_keep: bool,
+    /// When iOS last left a showing AOD by `AOTEnable=false` alone ([`monotonic_ms`]); 0: not, or it woke since.
+    aot_left_ms: u64,
     /// The level when the panel entered AOD, sent again when a hold starts (iOS fades to its floor first).
     aod_entry_level: u16,
     aod_entry_linear: bool,
@@ -231,6 +238,8 @@ impl Shared {
             power_mode: PanelPower::new(),
             aot: None,
             aod_hold: false,
+            aod_keep: false,
+            aot_left_ms: 0,
             aod_entry_level: init_level,
             aod_entry_linear: false,
             level_u16: init_level,
@@ -306,8 +315,9 @@ pub fn init() {
     if p.is_null() {
         return;
     }
+    let aod_keep = std::env::var("ONEIOS_AOD_KEEP").is_ok_and(|v| v == "1");
     // SAFETY: freshly allocated shm block of size_of::<Shared>() bytes, initialized once before fork.
-    unsafe { p.write(Shared::default_new()) };
+    unsafe { p.write(Shared { aod_keep, ..Shared::default_new() }) };
     SHARED.store(p, Ordering::Release);
 }
 
@@ -1736,11 +1746,16 @@ pub fn on_iomfb_brightness_method(
     }
 }
 
-/// Send the same resolved mode as the IDPW panel link.
-fn send_power_wire(mode: u8) {
+/// How long after `AOTEnable=false` an Off belongs to it. A wake is longer on, and its next lock enters AOD again.
+const AOD_KEEP_MS: u64 = 3_000;
+
+/// Send the same resolved mode as the IDPW panel link. `held`: AOD goes on without iOS, which draws no more
+/// ([`POWER_HELD`]).
+fn send_power_wire(mode: u8, held: bool) {
     let mut frame = [0u8; WIRE_FRAME_LEN];
     frame[0..4].copy_from_slice(&WIRE_MAGIC);
     frame[4] = MSG_POWER;
+    frame[5] = if held { POWER_HELD } else { 0 };
     frame[8] = mode.min(DISPLAY_POWER_AOD);
     let _ = send_wire(&frame);
 }
@@ -1775,13 +1790,14 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
                 (*sh).aod_entry_level = (*sh).level_u16;
                 (*sh).aod_entry_linear = (*sh).linear;
             }
+            (*sh).aot_left_ms = if enabled { 0 } else { monotonic_ms() };
             (*sh).power_mode.set(next_mode);
             (*sh).sent_valid = false;
             Some(next_mode)
         }
     };
     if let Some(mode) = transition {
-        send_power_wire(mode);
+        send_power_wire(mode, false);
         let label = if mode == DISPLAY_POWER_AOD { c"AOD" } else { c"ON" };
         let source = match source {
             AotSource::Service => c"AOTEnable",
@@ -1800,14 +1816,21 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
 /// - On: the hold ends. AOT still armed keeps AOD, otherwise the panel wakes to 120 Hz.
 /// - AOD: the hold ends and the panel stays in AOD.
 ///
+/// With `aod_keep` an Off never ends a hold, and an Off within [`AOD_KEEP_MS`] of iOS leaving AOD without a wake is a
+/// hold too: iOS clears `AOTEnable` on its way to a suspended AOD as well as on a wake, and only a wake asks for On.
+///
 /// # Safety
 /// `sh` must point to valid `Shared`, and the caller must hold its lock.
 unsafe fn resolve_power(sh: *mut Shared, req_mode: u8) -> (u8, bool) {
     // SAFETY: the caller's contract.
     unsafe {
         let showing_aod = (*sh).display_on && (*sh).power_mode.get() == DISPLAY_POWER_AOD;
+        let left = std::mem::take(&mut (*sh).aot_left_ms);
+        let kept = (*sh).aod_keep
+            && ((showing_aod && (*sh).aod_hold)
+                || ((*sh).display_on && left != 0 && monotonic_ms().saturating_sub(left) < AOD_KEEP_MS));
         match req_mode {
-            DISPLAY_POWER_OFF if showing_aod && (*sh).aot.is_some() => {
+            DISPLAY_POWER_OFF if kept || (showing_aod && (*sh).aot.is_some()) => {
                 let started = !(*sh).aod_hold;
                 (*sh).aod_hold = true;
                 (DISPLAY_POWER_AOD, started)
@@ -1843,19 +1866,19 @@ pub fn on_display_power_mode(mode: u8) {
     let req_mode = mode.min(DISPLAY_POWER_AOD);
     let sh = shared_ptr();
     // SAFETY: sh points to valid Shared; guarded by shm::Lock.
-    let (effective_mode, restore) = unsafe {
+    let (effective_mode, held, restore) = unsafe {
         let _hold = shm::Hold::new(&(*sh).lock);
         let (eff, hold_started) = resolve_power(sh, req_mode);
-        if eff == DISPLAY_POWER_AOD && (*sh).power_mode.get() != DISPLAY_POWER_AOD {
+        if eff == DISPLAY_POWER_AOD && (*sh).power_mode.get() != DISPLAY_POWER_AOD && !hold_started {
             (*sh).aod_entry_level = (*sh).level_u16;
             (*sh).aod_entry_linear = (*sh).linear;
         }
         (*sh).power_mode.set(eff);
         (*sh).display_on = eff != DISPLAY_POWER_OFF;
         (*sh).sent_valid = false;
-        (eff, hold_started.then(|| ((*sh).aod_entry_level, (*sh).aod_entry_linear)))
+        (eff, (*sh).aod_hold, hold_started.then(|| ((*sh).aod_entry_level, (*sh).aod_entry_linear)))
     };
-    send_power_wire(effective_mode);
+    send_power_wire(effective_mode, held);
     if let Some((level, linear)) = restore {
         send_level_wire(level, 0, linear);
         logf!(
@@ -2507,7 +2530,8 @@ mod tests {
         let sock_path = dir.join("brightness.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
-        // Records (MSG_POWER, mode) and (MSG_SET, level) in order.
+        // Records (MSG_POWER, mode, with HELD while AOD goes on without iOS) and (MSG_SET, level) in order.
+        const HELD: u16 = 0x100;
         let server = std::thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
             let mut frames = Vec::new();
@@ -2525,7 +2549,7 @@ mod tests {
                         st[20..24].copy_from_slice(&500u32.to_le_bytes());
                         peer.write_all(&st).unwrap();
                     }
-                    MSG_POWER => frames.push((MSG_POWER, u16::from(req[8]))),
+                    MSG_POWER => frames.push((MSG_POWER, u16::from(req[8]) | u16::from(req[5] & POWER_HELD) * HELD)),
                     MSG_SET => frames.push((MSG_SET, u16::from_le_bytes([req[8], req[9]]))),
                     _ => {}
                 }
@@ -2573,6 +2597,7 @@ mod tests {
         close_conn();
         let frames = server.join().unwrap();
         let p = |m: u8| (MSG_POWER, u16::from(m));
+        let held = (MSG_POWER, u16::from(DISPLAY_POWER_AOD) | HELD);
         assert_eq!(
             frames,
             vec![
@@ -2580,15 +2605,62 @@ mod tests {
                 p(DISPLAY_POWER_AOD), // AOTEnable=true
                 (MSG_SET, 3_000),
                 (MSG_SET, 6),
-                p(DISPLAY_POWER_AOD), // off during AOD: the hold
-                (MSG_SET, 20_000),    // the AOD entry level again
-                p(DISPLAY_POWER_AOD), // a repeat off keeps the hold
-                p(DISPLAY_POWER_ON),  // wake
+                held,                // off during AOD: the hold
+                (MSG_SET, 20_000),   // the AOD entry level again
+                held,                // a repeat off keeps the hold
+                p(DISPLAY_POWER_ON), // wake
                 (MSG_SET, 21_000),
                 p(DISPLAY_POWER_OFF), // AOD disabled: a true off
             ]
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The base S25: whatever way iOS suspends its AOD, the panel stays lit until a wake.
+    #[test]
+    fn a_kept_aod_ends_with_a_wake_only() {
+        let _g = TEST_GUARD.lock().unwrap();
+        reset_test_state();
+        let aot = |on: bool| {
+            let props = encode_bin(&PropVal::Dict(vec![(b"AOTEnable".to_vec(), PropVal::Bool(on))]));
+            assert!(on_set_properties(&props));
+        };
+        let off = || on_display_power_mode(DISPLAY_POWER_OFF);
+        let state = || (display_power_mode(), current_snapshot().aod_hold);
+        let keep = |on: bool| unsafe { (*shared_ptr()).aod_keep = on };
+        for kept in [false, true] {
+            on_display_power(true);
+            keep(kept);
+            // The setting cleared during the hold, then a second Off.
+            aot(true);
+            off();
+            aot(false);
+            off();
+            assert_eq!(state(), if kept { (DISPLAY_POWER_AOD, true) } else { (DISPLAY_POWER_OFF, false) });
+            on_display_power(true);
+            assert_eq!(state(), (DISPLAY_POWER_ON, false));
+            // The setting cleared before the Off.
+            aot(true);
+            aot(false);
+            assert_eq!(state(), (DISPLAY_POWER_ON, false));
+            off();
+            assert_eq!(state(), if kept { (DISPLAY_POWER_AOD, true) } else { (DISPLAY_POWER_OFF, false) });
+            // A wake with the setting cleared, then an Off: iOS means it.
+            on_display_power(true);
+            aot(true);
+            aot(false);
+            on_display_power(true);
+            off();
+            assert_eq!(state(), (DISPLAY_POWER_OFF, false));
+            // An Off long after the setting was cleared.
+            on_display_power(true);
+            aot(true);
+            aot(false);
+            unsafe { (*shared_ptr()).aot_left_ms = monotonic_ms().saturating_sub(AOD_KEEP_MS).max(1) };
+            off();
+            assert_eq!(state(), (DISPLAY_POWER_OFF, false));
+        }
+        keep(false);
     }
 }

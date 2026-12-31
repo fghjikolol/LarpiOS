@@ -1290,6 +1290,14 @@ impl KgslBoost {
         self.inner.display_power_at(xh_core::time::monotonic_ns(), mode);
     }
 
+    /// The panel for xnuhost itself (true) while iOS's display state stays as it is, or for the GPU host again
+    /// (`aod_clock.rs`): the listener hears of it, nothing else changes.
+    pub fn take_panel(&self, take: bool) {
+        if let Some(hook) = self.inner.display_power_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            hook(!take);
+        }
+    }
+
     /// Registers a listener invoked on `IDPW` display power changes (`false` = lock/off, `true` = unlock/on).
     pub fn set_display_power_hook(&self, hook: DisplayPowerHook) {
         *self.inner.display_power_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);

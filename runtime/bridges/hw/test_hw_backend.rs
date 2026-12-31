@@ -112,6 +112,7 @@ fn host_device() {
                     | "still-screen-fps"
                     | "screen-off-saver"
                     | "charge-heat-limit"
+                    | "aod-clock"
                     | "cell-iradio"
                     | "native-cellular"
                     | "ipsw-profile"
@@ -139,6 +140,9 @@ fn host_device() {
                     || v.starts_with("ONEIOS_GPU_FLOOR_PCT=")
                     || v.starts_with("ONEIOS_GPU_BURST_HOLD_MS=")
                     || v.starts_with("ONEIOS_THERMAL_PACE_BG=")
+                    || v.starts_with("ONEIOS_AOD_KEEP=")
+                    || v.starts_with("ONEIOS_AOD_LIGHT=")
+                    || v.starts_with("ONEIOS_AOD_TOUCH_SLEEP=")
                     || v.starts_with("IKERNEL_UI_UCLAMP="),
                 "{v}"
             );

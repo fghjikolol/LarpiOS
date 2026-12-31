@@ -2186,7 +2186,8 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   the IC is woken by One UI's own input HAL when the return brings the framework back.
 - **Hardware double-tap to wake**: supported OLED Samsung Takeover profiles (S23, S24 Ultra, S25/S25+/S25 Ultra,
   and Snapdragon S26/S26 Ultra) forward the selected native `sec_touchscreen`'s `KEY_WAKEUP` press only when that
-  evdev node advertises it and the guest display is off. The physical model, board and SoC must match the profile;
+  evdev node advertises it and the guest display is off or in Always-On Display (there only the base S25's row puts the IC
+  in the mode that sends it, `ONEIOS_AOD_TOUCH_SLEEP=1`). The physical model, board and SoC must match the profile;
   the established SM-S928B path tolerates missing board/SoC details. The bridge does not look for taps in normal
   touch events or turn on firmware gestures. It sends one power-key press/release to wake, not unlock, the guest.
   None of the touch controller's existing sleep/wake operations change. Use `touch-wake-gesture=0` to disable the

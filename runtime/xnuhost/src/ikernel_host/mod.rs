@@ -6,6 +6,7 @@
 //! host's frames. No XNU,
 //! no vCPUs, no virtio, no guest RAM block. docs/booter.md "ikernel mode", docs/native-runtime.md.
 
+pub mod aod_clock;
 mod awdl_link;
 mod awdl_tap;
 pub mod baseband_link;

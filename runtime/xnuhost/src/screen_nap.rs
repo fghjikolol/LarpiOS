@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STAGE: &str = "/data/local/tmp/oneios";
 /// xnuhost's cgroup (oneios_switch.sh, inner_cgroup_setup). Only ever this one.
@@ -28,6 +28,7 @@ const KEY_POWER: usize = 116;
 const EVENT: usize = 24;
 
 struct Times {
+    /// The longest nap; it ends where a cycle does ([`Times::nap_from`]).
     nap: Duration,
     /// iOS runs for this long between two naps: timers, mail and messages that are due get their turn.
     awake: Duration,
@@ -37,6 +38,16 @@ struct Times {
 
 const TIMES: Times =
     Times { nap: Duration::from_secs(25), awake: Duration::from_secs(5), look: Duration::from_secs(1) };
+
+impl Times {
+    /// How long a nap from `now` (Unix time) lasts: to the end of the cycle that `now` is in, so that a new minute always
+    /// begins with iOS and xnuhost running. The host's clock in Always-On Display changes on time that way.
+    fn nap_from(&self, now: Duration) -> Duration {
+        let cycle = (self.nap + self.awake).as_nanos();
+        let left = cycle - now.as_nanos() % cycle;
+        self.nap.min(Duration::from_nanos(left as u64))
+    }
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -155,11 +166,13 @@ impl Nap<'_> {
             if self.inputs.is_empty() {
                 return Err("no input device is left to end a nap with".into());
             }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let nap = self.times.nap_from(now);
             self.pause()?;
             let from = Instant::now();
             // The order is read again after the freeze: xnuhost may have written another one just before it stopped.
             while self.allowed() {
-                let left = self.times.nap.saturating_sub(from.elapsed());
+                let left = nap.saturating_sub(from.elapsed());
                 if left.is_zero() {
                     break;
                 }
@@ -362,9 +375,18 @@ mod tests {
             rig.order(NO);
             let slept = helper.join().unwrap().unwrap();
             assert!(slept.naps >= 3 && slept.woken == 0, "{slept:?}");
-            assert!(slept.paused >= Duration::from_millis(60 * 3), "{slept:?}");
+            assert!(slept.paused >= Duration::from_millis(60 * 2), "{slept:?}");
         });
         assert!(!rig.frozen());
+    }
+
+    #[test]
+    fn a_new_minute_never_begins_in_a_nap() {
+        let s = Duration::from_secs;
+        for (now, nap) in [(5, 25), (10, 20), (29, 1), (30, 25), (35, 25), (59, 1), (1_798_680_905, 25)] {
+            assert_eq!(TIMES.nap_from(s(now)), s(nap), "{now}");
+        }
+        assert_eq!(TIMES.nap_from(Duration::from_millis(59_999)), Duration::from_millis(1));
     }
 
     #[test]

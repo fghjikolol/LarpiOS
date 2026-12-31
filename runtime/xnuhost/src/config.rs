@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use crate::ikernel_host::aod_clock::AodClockMode;
 pub use crate::ikernel_host::options::{detect_guest_os, GuestOs, GuestOsSetting, InputModeSetting};
 use crate::ikernel_host::perf_mode::{PerfMode, NAP_MAX_MIN};
 /// xh_parse_size, xh_meminfo_value, xh_proc_values: xh-core's (the same rules; a size that overflows is refused).
@@ -730,6 +731,7 @@ const GIVEN_KEYS: &[&str] = &[
     "perf-mode",
     "still-screen-fps",
     "screen-off-saver",
+    "aod-clock",
     "screen-off-nap",
     "charge-heat-limit",
     "map-defer",
@@ -1057,6 +1059,9 @@ pub struct Config {
     pub still_screen_fps: u32,
     /// screen-off-saver=0|1 (0; the base S25's row: 1): lower CPU ceiling and Wi-Fi power saving while the screen is off.
     pub screen_off_saver: bool,
+    /// aod-clock=off|auto|always (off; the base S25's row: auto): the host's own clock once iOS has turned its display
+    /// off during Always-On Display, or all the time (ikernel_host/aod_clock.rs).
+    pub aod_clock: AodClockMode,
     /// screen-off-nap=0..=240 minutes (0: never): after that long with the screen off, iOS is paused in short naps.
     pub screen_off_nap: u32,
     /// charge-heat-limit=0|1 (0; the base S25's row: 1): the switch slows charging while the case is warm. Only checked here.
@@ -1571,6 +1576,7 @@ impl Config {
             perf_mode: PerfMode::Off,
             still_screen_fps: 0,
             screen_off_saver: false,
+            aod_clock: AodClockMode::Off,
             screen_off_nap: 0,
             charge_heat_limit: false,
             map_defer: true,
@@ -1910,6 +1916,7 @@ impl Config {
                 }
             }
             "screen-off-saver" => self.screen_off_saver = flag(value)?,
+            "aod-clock" => self.aod_clock = named(AodClockMode::parse(value))?,
             "screen-off-nap" => self.screen_off_nap = number(value, 0, i64::from(NAP_MAX_MIN))?,
             "charge-heat-limit" => self.charge_heat_limit = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
@@ -2508,6 +2515,10 @@ impl Config {
         take!(self, image, "screen-off-saver", screen_off_saver);
         if !self.given("screen-off-saver") && !image.given("screen-off-saver") && device.given("screen-off-saver") {
             self.screen_off_saver = device.screen_off_saver;
+        }
+        take!(self, image, "aod-clock", aod_clock);
+        if !self.given("aod-clock") && !image.given("aod-clock") && device.given("aod-clock") {
+            self.aod_clock = device.aod_clock;
         }
         take!(self, image, "screen-off-nap", screen_off_nap);
         if !self.given("screen-off-nap") && !image.given("screen-off-nap") && device.given("screen-off-nap") {
@@ -3424,6 +3435,7 @@ impl Config {
             | "perf-mode"
             | "still-screen-fps"
             | "screen-off-saver"
+            | "aod-clock"
             | "screen-off-nap"
             | "charge-heat-limit" => self.given(key) || image.given(key),
             "boot-args-add" => false,
@@ -3602,6 +3614,7 @@ fn device_key(key: &str) -> bool {
             | "perf-mode"
             | "still-screen-fps"
             | "screen-off-saver"
+            | "aod-clock"
             | "screen-off-nap"
             | "charge-heat-limit"
             | "touch-rotate"
@@ -4342,6 +4355,7 @@ impl Config {
             "perf-mode" => self.perf_mode.as_str().to_string(),
             "still-screen-fps" => self.still_screen_fps.to_string(),
             "screen-off-saver" => on(self.screen_off_saver),
+            "aod-clock" => self.aod_clock.as_str().to_string(),
             "screen-off-nap" => self.screen_off_nap.to_string(),
             "charge-heat-limit" => on(self.charge_heat_limit),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),

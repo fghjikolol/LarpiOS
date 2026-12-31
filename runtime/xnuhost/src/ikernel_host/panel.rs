@@ -490,6 +490,11 @@ impl Panel {
         self.ended.1.notify_all();
     }
 
+    /// A picture of xnuhost's own (`aod_clock.rs`), RGBA. False while the GPU host has the panel.
+    pub fn host_picture(&self, src: &[u8], width: u32, height: u32) -> bool {
+        self.present(src, width as usize, height as usize)
+    }
+
     /// One RGBA frame onto the panel. False: no panel frame (headless), scanout owns KMS, or a format it cannot take.
     fn present(&self, src: &[u8], sw: usize, sh: usize) -> bool {
         if self.scanout_owns_kms() {

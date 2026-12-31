@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use onebridges::brightness::{self, Bright, FULL as BRIGHT_FULL};
+use onebridges::brightness::{self, Bright, DisplayPower, FULL as BRIGHT_FULL};
 use xh_core::{loge, logi};
 
 /// Fixed 4-byte wire frame magic (`"OBL1"`, little-endian).
@@ -38,6 +38,12 @@ pub const MSG_ALS: u8 = 4;
 pub const MSG_SUBSCRIBE_ALS: u8 = 5;
 /// Guest -> Host: optional display power sync (`payload[0] != 0` = on).
 pub const MSG_POWER: u8 = 6;
+/// [`MSG_POWER`] flag, with AOD: iOS turned its display off, the panel stays in AOD and no new picture comes from iOS
+/// until it wakes (ikernel's `resolve_power`). Any other power message ends that.
+pub const POWER_HELD: u8 = 1 << 0;
+
+/// Hears every power message before the panel does: the state the panel will be in, and [`POWER_HELD`].
+pub type PowerFn = Box<dyn Fn(DisplayPower, bool) + Send>;
 
 /// [`MSG_SET`] flag: level is a linear fraction of `max_nits` (matching hosted `OB_BRIGHT_LINEAR`).
 /// When clear, level is a perceived slider position (`0..=65535`) and `Bright` squares it on the panel curve.
@@ -375,7 +381,7 @@ pub struct BrightnessServer {
 
 impl BrightnessServer {
     /// Starts listening on `path` (`<scratch>/brightness.sock`) using the session's shared `Arc<Bright>`.
-    pub fn start(path: String, bright: Arc<Bright>) -> Option<Self> {
+    pub fn start(path: String, bright: Arc<Bright>, on_power: Option<PowerFn>) -> Option<Self> {
         let listener = match bind_stream(&path) {
             Ok(fd) => fd,
             Err(e) => {
@@ -417,7 +423,7 @@ impl BrightnessServer {
         let path_t = path.clone();
         let thread = match std::thread::Builder::new()
             .name("xh-ik-bright".into())
-            .spawn(move || serve_loop(listener, stop_rx, als_rx, stopped_t, als_t, bright_t, &path_t))
+            .spawn(move || serve_loop(listener, stop_rx, als_rx, stopped_t, als_t, bright_t, on_power, &path_t))
         {
             Ok(t) => t,
             Err(e) => {
@@ -499,6 +505,7 @@ fn handle_frame(
     frame: &[u8; FRAME_LEN],
     bright: &Bright,
     als: &SharedAls,
+    on_power: Option<&PowerFn>,
     log_gate: &mut LogGate,
 ) -> bool {
     if frame[0..4] != MAGIC {
@@ -543,17 +550,27 @@ fn handle_frame(
             true
         }
         MSG_POWER => {
-            bright.display_power(
-                onebridges::brightness::DisplayPower::from_wire(frame[8]),
-                Some("ikernel brightness.sock"),
-            );
+            let mode = DisplayPower::from_wire(frame[8]);
+            if let Some(hear) = on_power {
+                // The bridge takes AOD as off on a panel that cannot dim (an LCD, ONEIOS_AOD=0).
+                let shown =
+                    if mode == DisplayPower::Aod && !bright.info().aod_supported { DisplayPower::Off } else { mode };
+                hear(shown, shown == DisplayPower::Aod && frame[5] & POWER_HELD != 0);
+            }
+            bright.display_power(mode, Some("ikernel brightness.sock"));
             true
         }
         _ => true,
     }
 }
 
-fn drain_peer(peer: &mut Peer, bright: &Bright, als: &SharedAls, log_gate: &mut LogGate) -> bool {
+fn drain_peer(
+    peer: &mut Peer,
+    bright: &Bright,
+    als: &SharedAls,
+    on_power: Option<&PowerFn>,
+    log_gate: &mut LogGate,
+) -> bool {
     let mut tmp = [0u8; FRAME_LEN * 8];
     loop {
         // SAFETY: non-blocking read from peer socket into tmp.
@@ -581,7 +598,7 @@ fn drain_peer(peer: &mut Peer, bright: &Bright, als: &SharedAls, log_gate: &mut 
             if peer.rx_len == FRAME_LEN {
                 let frame = peer.rx_buf;
                 peer.rx_len = 0;
-                if !handle_frame(peer, &frame, bright, als, log_gate) {
+                if !handle_frame(peer, &frame, bright, als, on_power, log_gate) {
                     return false;
                 }
             }
@@ -619,6 +636,7 @@ fn accept_pending(listener: RawFd, peers: &mut Vec<Peer>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_loop(
     listener: OwnedFd,
     stop: OwnedFd,
@@ -626,6 +644,7 @@ fn serve_loop(
     stopped: Arc<AtomicBool>,
     als: Arc<SharedAls>,
     bright: Arc<Bright>,
+    on_power: Option<PowerFn>,
     path: &str,
 ) {
     let mut peers: Vec<Peer> = Vec::new();
@@ -670,7 +689,7 @@ fn serve_loop(
             if rev & (libc::POLLERR | libc::POLLNVAL) != 0 {
                 keep[idx] = false;
             } else if rev & (libc::POLLIN | libc::POLLHUP) != 0 {
-                keep[idx] = drain_peer(&mut peers[idx], &bright, &als, &mut log_gate);
+                keep[idx] = drain_peer(&mut peers[idx], &bright, &als, on_power.as_ref(), &mut log_gate);
             }
         }
         if push_als && als.seen.load(Ordering::Acquire) {
@@ -764,7 +783,10 @@ mod tests {
         };
         let bright = Arc::new(Bright::open(&bo).expect("fake panel opens"));
         let sock_path = dir.join("brightness.sock");
-        let mut srv = BrightnessServer::start(sock_path.display().to_string(), Arc::clone(&bright)).unwrap();
+        let (heard, powers) = mpsc::channel();
+        let on_power: PowerFn = Box::new(move |mode, held| heard.send((mode, held)).unwrap());
+        let mut srv =
+            BrightnessServer::start(sock_path.display().to_string(), Arc::clone(&bright), Some(on_power)).unwrap();
 
         // Client 1: GET initial state & subscribe to ALS pushes.
         let mut c1 = UnixStream::connect(&sock_path).unwrap();
@@ -813,6 +835,25 @@ mod tests {
         c2.write_all(&encode_get()).unwrap();
         let st2 = StateReply::decode(&read_frame(&mut c2)).unwrap();
         assert_eq!(st2.als_millilux, 350_000);
+
+        // Every power message is heard of before the panel changes; a hold only counts in AOD.
+        for (mode, flags) in [(2u8, 0u8), (2, POWER_HELD), (1, POWER_HELD), (0, 0)] {
+            let mut frame = [0u8; FRAME_LEN];
+            frame[..4].copy_from_slice(&MAGIC);
+            (frame[4], frame[5], frame[8]) = (MSG_POWER, flags, mode);
+            c2.write_all(&frame).unwrap();
+        }
+        let heard: Vec<_> = (0..4).map(|_| powers.recv_timeout(Duration::from_secs(2)).unwrap()).collect();
+        let aod = if bright.info().aod_supported { DisplayPower::Aod } else { DisplayPower::Off };
+        assert_eq!(
+            heard,
+            [(aod, false), (aod, aod == DisplayPower::Aod), (DisplayPower::On, false), (DisplayPower::Off, false)]
+        );
+        while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        c2.write_all(&encode_get()).unwrap();
+        read_frame(&mut c2);
+        bright.display_power(DisplayPower::On, None);
+        while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
 
         // Stopping BrightnessServer removes the socket and leaves Bright alive (does NOT trigger One UI restore).
         drop(c1);

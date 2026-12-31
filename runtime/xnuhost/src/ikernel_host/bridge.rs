@@ -24,8 +24,9 @@ use xh_core::{loge, logi};
 
 use crate::config::{GpuLevel, Haptics};
 
+use super::aod_clock::{self, AodClock, AodClockMode};
 use super::baseband_link::BasebandServer;
-use super::brightness_link::BrightnessServer;
+use super::brightness_link::{BrightnessServer, PowerFn};
 use super::bt_link::BtServer;
 use super::camera_link::{CameraServer, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
@@ -152,6 +153,9 @@ pub struct Paths {
     pub perf: perf_mode::Settings,
     /// The folder the switch script reads (`session/`; empty outside its takeover: no clock ceilings, no naps).
     pub perf_session: String,
+    /// `aod-clock` (`aod_clock.rs`), and iOS's files on the host, for its time zone.
+    pub aod_clock: AodClockMode,
+    pub ios_root: String,
 }
 
 impl Default for Paths {
@@ -211,6 +215,8 @@ impl Default for Paths {
             gpu_anim_hold_ms: 0,
             perf: perf_mode::Settings::default(),
             perf_session: String::new(),
+            aod_clock: AodClockMode::Off,
+            ios_root: String::new(),
         }
     }
 }
@@ -223,6 +229,7 @@ pub struct Bridge {
     bright: Arc<Mutex<Option<Arc<Bright>>>>,
     kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>>,
     perf: Arc<Mutex<Option<Arc<PerfControl>>>>,
+    aod_clock: Arc<Mutex<Option<Arc<AodClock>>>>,
     net_uplink: Mutex<Option<NetUplink>>,
     cell: Mutex<Option<CellLink>>,
     input: Mutex<Option<Reader>>,
@@ -281,6 +288,8 @@ impl Bridge {
         let kg = kgsl.clone();
         let perf: Arc<Mutex<Option<Arc<PerfControl>>>> = Arc::new(Mutex::new(None));
         let perf_power = perf.clone();
+        let aod_clock: Arc<Mutex<Option<Arc<AodClock>>>> = Arc::new(Mutex::new(None));
+        let clock_power = aod_clock.clone();
         let control_power = control.clone();
         let environment_rate: Arc<Mutex<Option<Arc<Environment>>>> = Arc::new(Mutex::new(None));
         let env_r = environment_rate.clone();
@@ -298,6 +307,14 @@ impl Bridge {
             Box::new(move |on, hz| {
                 use super::panel::PowerMode;
                 let mut mode = super::panel::classify_power(on, hz);
+                let can_dim =
+                    br.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|b| b.info().aod_supported);
+                if mode == PowerMode::Aod && !can_dim {
+                    mode = PowerMode::Off;
+                }
+                // First of all: the host's clock is off the panel before that gets brighter or goes to the GPU host.
+                let clock = clock_power.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let clock_has_panel = clock.is_some_and(|c| c.power(mode));
                 if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     match mode {
                         PowerMode::Off => {
@@ -328,6 +345,9 @@ impl Bridge {
                         }
                     });
                 }
+                if clock_has_panel {
+                    return; // iOS's AOD said again: the GPU host stays off the panel, and iOS's display counts as off
+                }
                 if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     k.on_display_power(mode);
                 }
@@ -347,6 +367,7 @@ impl Bridge {
             bright,
             kgsl,
             perf,
+            aod_clock,
             net_uplink: Mutex::new(None),
             cell: Mutex::new(None),
             input: Mutex::new(None),
@@ -453,6 +474,9 @@ impl Bridge {
                 Ok(rx) => *self.scanout.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
                 Err(e) => loge!("ikernel: scanout: cannot listen on {}: {}", self.paths.scanout_socket, e),
             }
+            if let Some(boost) = &boost {
+                self.start_aod_clock(boost.clone());
+            }
         }
         let mut bo = bright::Options::from_env();
         bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
@@ -473,9 +497,21 @@ impl Bridge {
         let bright_arc = Bright::open(&bo).map(Arc::new);
         *self.bright.lock().unwrap_or_else(|e| e.into_inner()) = bright_arc.clone();
         let bright_srv = if !self.paths.brightness_socket.is_empty() {
+            let clock = self.aod_clock.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let on_power = clock.map(|clock| -> PowerFn {
+                Box::new(move |mode, held| {
+                    use super::panel::PowerMode;
+                    let mode = match mode {
+                        bright::DisplayPower::Off => PowerMode::Off,
+                        bright::DisplayPower::Aod => PowerMode::Aod,
+                        bright::DisplayPower::On => PowerMode::On,
+                    };
+                    clock.power_held(mode, held);
+                })
+            });
             bright_arc
                 .as_ref()
-                .and_then(|b| BrightnessServer::start(self.paths.brightness_socket.clone(), b.clone()))
+                .and_then(|b| BrightnessServer::start(self.paths.brightness_socket.clone(), b.clone(), on_power))
                 .map(Arc::new)
         } else {
             None
@@ -659,6 +695,31 @@ impl Bridge {
     }
 
     /// The performance mode, when the phone's row or the user has one: it drives the parts started above it.
+    /// The host's own clock for Always-On Display (`aod-clock`), on the panel that `boost`'s listener gives back.
+    fn start_aod_clock(&self, boost: Arc<KgslBoost>) {
+        let (panel, perf) = (Arc::downgrade(&self.panel), self.perf.clone());
+        let sinks = aod_clock::Sinks {
+            lit: Box::new(aod_clock::lit_points),
+            take: Box::new(move |take| boost.take_panel(take)),
+            clear: Box::new(|| drop(crate::display::restore_dumb_fb())),
+            show: Box::new(move |p| panel.upgrade().is_some_and(|o| o.host_picture(&p.pixels, p.width, p.height))),
+            size: Box::new(|| crate::display::get().map(|f| (f.width, f.height))),
+            ios_off: Box::new(move || {
+                if let Some(p) = perf.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    p.display_power(super::panel::PowerMode::Off);
+                }
+            }),
+            battery: Box::new(aod_clock::battery_percent),
+            now: Box::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos() as i128)
+            }),
+        };
+        *self.aod_clock.lock().unwrap_or_else(|e| e.into_inner()) =
+            AodClock::start(self.paths.aod_clock, std::path::Path::new(&self.paths.ios_root), sinks);
+    }
+
     fn start_perf(&self, boost: Option<Arc<KgslBoost>>) {
         let panel = Arc::downgrade(&self.panel);
         let hz = self.paths.panel_hz;
@@ -785,6 +846,9 @@ impl Bridge {
         self.stopped.store(true, Ordering::Release);
         // Before the parts it drives: nothing of it may reach a radio or a GPU that is being given back.
         perf_mode::set_session(None);
+        if let Some(clock) = self.aod_clock.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            clock.stop();
+        }
         if let Some(p) = self.perf.lock().unwrap_or_else(|e| e.into_inner()).take() {
             p.stop();
         }

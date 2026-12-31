@@ -640,6 +640,8 @@ static TABLE: [HostDevice; 27] = [
             "still-screen-fps=60",
             "screen-off-saver=1",
             "charge-heat-limit=1",
+            // docs/s25.md, "Base S25: Always-On Display": [I], host-tested.
+            "aod-clock=auto",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -652,6 +654,11 @@ static TABLE: [HostDevice; 27] = [
             "ONEIOS_GPU_BURST_HOLD_MS=1000",
             "IKERNEL_UI_UCLAMP=600,400",
             "ONEIOS_THERMAL_PACE_BG=1",
+            // Always-On Display: lit until a wake, its light by the room (node values, 12750 the top), and the touch IC in
+            // its gesture mode, whose double tap wakes as with the display off.
+            "ONEIOS_AOD_KEEP=1",
+            "ONEIOS_AOD_LIGHT=50,150,300",
+            "ONEIOS_AOD_TOUCH_SLEEP=1",
         ],
         takeover: true,
     },
