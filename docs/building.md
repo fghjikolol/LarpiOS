@@ -599,7 +599,7 @@ oneios-tool build ikernel jailbreak
 oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
-oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
+oneios-tool build ikernel gpu [--gpu-parts sources,lib,tuned,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
 ```
@@ -3289,6 +3289,10 @@ the 26C5035r fixture used by the two iOS builds.
 The `build_ikernel` tests compare the Git index with `IDROID_COMMIT` even without an initialized
 submodule. They check that cached archives exclude working edits and validate the GPU manifests.
 To rebuild the native Metal library and compiler, run `oneios-tool build ikernel gpu --gpu-parts lib`.
+`--gpu-parts tuned` builds the [tuned library](gpu.md#the-tuned-library-base-galaxy-s25) from trees of its own
+(`out/ikernel-cache/gpu/src-tuned`) into `out/ikernel/gpu/lib/ikernel-gpu-tuned/`, without debug sections. It is among the
+default parts and in `build all` and `build package`; give `--gpu-parts` or an `IKERNEL_DIR` without it to leave it out. A
+package without it is complete: xnuhost then uses the stock library.
 The builder applies the [pinned iDroid Metal patches](references.md#native-runtime-reference-pin)
 in manifest order before the [Android](../runtime/ikernel-gpuhost/patches/metal2vulkan) and
 [userland overlays](../userland/metal/ikernel-patches/metal2vulkan). When updating the pin, resolve each conflict in the

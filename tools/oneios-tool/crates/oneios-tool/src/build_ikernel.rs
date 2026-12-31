@@ -56,6 +56,7 @@ const RUST_PORTS: [Target; 2] = [Target::Rust, Target::Gpuhost];
 pub enum GpuPart {
     Sources,
     Lib,
+    Tuned,
     Host,
     Record,
     Driver,
@@ -112,7 +113,7 @@ pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
 
 /// Both package entry points pass explicit part lists, so the standalone builders' SDK defaults do not run.
 pub(crate) fn runtime_parts(with_mac: bool) -> (Vec<GpuPart>, Vec<GuestPart>) {
-    let mut gpu = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let mut gpu = vec![GpuPart::Lib, GpuPart::Tuned, GpuPart::Driver, GpuPart::Bundle];
     let mut guest = runtime_guest_parts();
     if with_mac {
         gpu.push(GpuPart::BundleMac);
@@ -129,7 +130,7 @@ pub struct Args {
     /// Leave a target out (repeatable)
     #[arg(long, value_enum)]
     skip: Vec<Target>,
-    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
+    /// Subset of `gpu` steps to run (comma-separated: sources,lib,tuned,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
     /// Subset of guest steps to run (passcode, face-id and oneinstaller are opt-in).
@@ -907,6 +908,10 @@ const GPU_FILES: &[(&str, &str)] = &[
     ("gpu/driver/LICENSES.txt", "lib/LICENSES.ikernel-gpu.txt"),
 ];
 
+/// The graphics library with the patches of userland/metal/ikernel-patches/tuned (docs/gpu.md, "The tuned library").
+/// Optional in a runtime: xnuhost takes the stock one without it.
+pub(crate) const TUNED_LIB: &str = "lib/ikernel-gpu-tuned/libreims_vgpu.so";
+
 fn gpu_files() -> impl Iterator<Item = (PathBuf, PathBuf)> {
     GPU_FILES.iter().map(|(src, dst)| (PathBuf::from(src), PathBuf::from(dst))).chain(
         ADRENOTOOLS_HOOK_LIBS.into_iter().map(|hook| (Path::new("gpu/driver").join(hook), Path::new("bin").join(hook))),
@@ -1078,6 +1083,14 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             _ => stage(&source, &target)?,
         }
         println!("build ikernel: {}", target.display());
+    }
+    let (tuned, target) = (dir.join(if raw { "gpu" } else { "" }).join(TUNED_LIB), out.join(TUNED_LIB));
+    if tuned.is_file() {
+        stage_shared_lib(&tuned, &target, 0o755)?;
+        println!("build ikernel: {}", target.display());
+    } else if target.exists() {
+        // An earlier build's beside this stock library would be an older one.
+        fs::remove_file(&target).map_err(|e| format!("{}: {e}", target.display()))?;
     }
     validate_bundle(&bundle)?;
     copy_bundle_dir(&bundle, &dest_bundle)?;

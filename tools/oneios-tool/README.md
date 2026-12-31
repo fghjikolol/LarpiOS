@@ -172,6 +172,9 @@ from compile checks against the chosen iPhoneOS SDK.
 [Reims memory policy](../../docs/port-handoff/s26-compile.md) and
 [Turnip shader loop fix](../../docs/port-handoff/turnip-loop-expansion.md).
 A prebuilt `TURNIP` override must include the driver change itself.
+`oneios-tool build ikernel gpu --gpu-parts tuned` builds a second Reims library with
+[more patches](../../userland/metal/ikernel-patches/tuned/README.md) into `lib/ikernel-gpu-tuned/`. A package carries it
+when it is there and is complete without it ([gpu.md](../../docs/gpu.md#the-tuned-library-base-galaxy-s25)).
 
 Run the relevant build from the repository root. The output defaults to `out/ikernel`.
 An [existing takeover root](../../docs/building.md#update-a-stopped-native-v54-root)

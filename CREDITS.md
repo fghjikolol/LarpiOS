@@ -131,6 +131,12 @@ implementations. Separately, [suiyuan (FollowVocal)’s compressed texture fix i
 informed the Metal RT patch that accepts a harmless render-target hint for sampled compressed textures
 without allowing them to become actual color attachments.
 
+The [tuned graphics library](docs/gpu.md#the-tuned-library-base-galaxy-s25) of the base Galaxy S25 carries 16 patches of
+iDroid's by weishu, jackie099 and others, each with its author
+([list](userland/metal/ikernel-patches/tuned/README.md)). The
+[start order](docs/s25.md#base-s25-who-runs-first-while-ios-starts-2026-12-31) of the same phone is a Rust port of
+Arlia Étoile's ([#5682](https://github.com/tiann/iDroid/pull/5682)).
+
 ## The Galaxy S25 Gunyah runtime, by Cris
 
 [Cris (crisazas)](https://github.com/crisazas) booted iOS 27 in native EL1 on Qualcomm's Gunyah on a locked-bootloader

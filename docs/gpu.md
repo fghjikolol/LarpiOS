@@ -3931,3 +3931,43 @@ bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT
 framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
 modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
 a clean picture at 120 Hz.
+
+### The tuned library (base Galaxy S25)
+
+**Tested on a software driver only; no phone boot yet (2027-01-01).** A runtime may carry a second `libreims_vgpu.so`, in
+`lib/ikernel-gpu-tuned/`. It is the stock one with
+[19 more patches](../userland/metal/ikernel-patches/tuned/README.md), 16 of them from iDroid's work of late December. The
+stock library stays in the package as it is.
+
+What the patches are for. The numbers are iDroid's, measured on an Adreno 840 phone at 120 Hz unless said otherwise:
+
+- **Less memory traffic, so less heat.** Core Animation draws glass and blurs through scratch pictures that live for one
+  pass. Each was cleared in RAM once when it was made, 27 to 54 GB in ten seconds of dragging: that is gone (GPU 6 to 9 °C
+  cooler, a slow frame of a drag 22 to 12 ms). A pass leaves out scratch pictures that no draw of it uses (about 92 % of the
+  passes had one; GPU time about 10 % less). The others stay in the GPU's tile memory and take no RAM; iDroid counted 642 of
+  923 such pictures without RAM on an Adreno 830, with Qualcomm's driver. For Turnip, the driver here, that part has no
+  count.
+- **Fewer pauses.** Private memory comes in units of 64 MiB with two ready, so opening an app allocates none on the way
+  (pauses over 10 ms went from 22 to 2). The cache folder remembers more of what earlier runs needed and is read ahead.
+  Turnip no longer maps every allocation into the process for good.
+- **Two threads share the work of the compositor's command buffers** where one did it.
+
+It takes more memory while iOS runs: up to 128 MiB kept ready, given back after ten quiet seconds but for one unit.
+
+`ikernel-gpu-library` chooses (`xnuhost.conf`, or OneOS, Switches, iKernel, Graphics library):
+
+| Value | The GPU host loads |
+|---|---|
+| `stock` (default) | the stock library |
+| `auto` (the base S25's row) | the tuned one where the runtime has it. After a crash of the GPU host with it, or a start that failed, the stock one from the next start on, until another build of the tuned one is installed |
+| `tuned` | the tuned one whatever happened before |
+
+xnuhost puts the folder first in the GPU host's `LD_LIBRARY_PATH` (`runtime/xnuhost/src/ikernel_host/gpu_library.rs`). The
+note of a crash is `DATA/.cache/gpu-library.failed`; an end from outside, as the low memory killer's, leaves none. A wrong
+picture is not noticed by itself: set `stock`. Both libraries use one shader cache folder. The tuned one adds files of its
+own (`-topo`, `-trim`, `-ext`, `hot-renders-v1`, records under other names), which the stock one does not read, and what
+they share has the same form.
+
+Proof lines in `xnuhost.log`: `ikernel: gpu library: the tuned one (N bytes)` at the start; after a crash
+`ikernel: gpu library: the tuned one failed (...): the next start takes the stock one`, and then
+`ikernel: gpu library: the stock one (the tuned one failed before: ...)`.

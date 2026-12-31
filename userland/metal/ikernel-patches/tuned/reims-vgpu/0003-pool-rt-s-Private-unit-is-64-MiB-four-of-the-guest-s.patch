@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 00:11:12 +0700
+Subject: [PATCH] pool: rt's Private unit is 64 MiB, four of the guest's blocks
+
+Metal2Vulkan's Private allocation unit is 64 MiB (iDroid #5381). The guest's
+Metal bundle still takes blocks of 16 MiB, so `UNIT_LEN`, which only tells an
+object's own span from a block in the counts, is four of them. The two tests
+that named 16 MiB say so. iDroid raised the guest's block with it
+(356c5014); the bundle here is the stock one, and iKernel's contexts have an
+address range each and are offered no Private takes.
+---
+ crates/reims-vgpu/src/pool/private_blocks.rs | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/pool/private_blocks.rs b/crates/reims-vgpu/src/pool/private_blocks.rs
+index 72364ef..4a81ae4 100644
+--- a/crates/reims-vgpu/src/pool/private_blocks.rs
++++ b/crates/reims-vgpu/src/pool/private_blocks.rs
+@@ -89,10 +89,10 @@ pub const SOURCED_CODE: &str = "private-take-sourced";
+ /// microseconds, summed.
+ pub const SOURCED_US_CODE: &str = "private-take-sourced-us";
+ 
+-/// The length of the guest's Private blocks, `kPrivateBlockBytes` in its Metal bundle: 16 MiB,
+-/// metal2vulkan-runtime's allocation unit ([`metal2vulkan_runtime::MemoryClass::block_len`]), which
+-/// rt's block maker makes ahead of need while the class's free bytes are fewer than half of one. A
+-/// longer take is an object's own span, which rt makes an allocation for in the take.
++/// metal2vulkan-runtime's allocation unit for Private memory, 64 MiB
++/// ([`metal2vulkan_runtime::MemoryClass::block_len`]), which rt's block maker makes ahead of need. The
++/// guest's Private blocks, `kPrivateBlockBytes` in its Metal bundle, are 16 MiB: four to a unit. A take
++/// longer than the unit is an object's own span, which rt makes an allocation for in the take.
+ pub const UNIT_LEN: u64 = metal2vulkan_runtime::MemoryClass::Private.block_len();
+ 
+ /// The code of a take longer than [`UNIT_LEN`] its worker took from the source, counted once
+@@ -1418,7 +1418,7 @@ mod tests {
+     /// takes; a take of the unit is not.
+     #[test]
+     fn a_take_longer_than_the_unit_is_counted_as_a_span() {
+-        assert_eq!(UNIT_LEN, 16 << 20, "the guest's kPrivateBlockBytes");
++        assert_eq!(UNIT_LEN, 64 << 20, "four of the guest's kPrivateBlockBytes");
+         let blocks = ledger(Some(Arc::new(Source::default())));
+         answered(&take(&blocks, 3, UNIT_LEN)).unwrap();
+         assert_eq!(counted(SPAN_CODE), 0);
+@@ -1642,8 +1642,8 @@ mod tests {
+             a_len >= 0x2_0000 && a_len.is_multiple_of(TAKE_ALIGN),
+             "{a_len:#x}"
+         );
+-        let (b, b_len) = answered(&take(&blocks, 3, 64 << 20)).unwrap();
+-        assert!(b_len >= 64 << 20, "{b_len:#x}");
++        let (b, b_len) = answered(&take(&blocks, 3, UNIT_LEN + TAKE_ALIGN)).unwrap();
++        assert!(b_len >= UNIT_LEN + TAKE_ALIGN, "{b_len:#x}");
+         assert!(
+             a + a_len <= b || b + b_len <= a,
+             "{a:#x}+{a_len:#x} and {b:#x}+{b_len:#x}"
+@@ -1659,7 +1659,7 @@ mod tests {
+         blocks.close();
+         assert_eq!(blocks.workers(), 0);
+         assert_eq!(counted(SOURCED_CODE), 3);
+-        assert_eq!(counted(SPAN_CODE), 1, "the 64 MiB take");
++        assert_eq!(counted(SPAN_CODE), 1, "the take longer than the unit");
+         println!(
+             "the source's time for the takes: {} us, {} us of it the span's",
+             counted(SOURCED_US_CODE),

@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 23:54:15 +0700
+Subject: [PATCH] Runtime: trimmed contents keep their parent's constants and
+ words rule
+
+The content that serves a pass without its trailing unused colours (iDroid
+#5504) shares its parent's shader modules and draws. OneiOS's draws also name
+device addresses of the content's own constant tables, and its words twin says
+which slots choose it and whether it is made at once. So the tables are held
+by an `Arc` that the trimmed content takes along, and the twin's rule is
+copied. Without it the tables went with the parent while a trimmed content's
+draw could still read them.
+
+The device test of the content map says so too: such a pass lowers nothing and
+looks nothing up.
+---
+ crates/metal2vulkan-runtime/src/render.rs       | 17 +++++++++++------
+ .../src/tests/content_memo.rs                   |  6 ++++--
+ 2 files changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 111f3b320..8adeb21e8 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -809,7 +809,7 @@ impl RenderConstants {
+         core: &Arc<Core>,
+         pipeline: &RenderPipeline,
+         bare: Option<&RenderPipeline>,
+-    ) -> Result<(Option<Box<Self>>, ConstantAddresses), Error> {
++    ) -> Result<(Option<Arc<Self>>, ConstantAddresses), Error> {
+         let tables = Self::tables(pipeline)?;
+         // The no-inputs translation shares the original's draw parameters. Matching lengths
+         // alone would let a different table silently reuse the original's address.
+@@ -822,17 +822,17 @@ impl RenderConstants {
+         if tables.iter().all(Option::is_none) {
+             return Ok((None, addresses));
+         }
+-        let mut owner = Box::new(Self {
++        let mut owner = Self {
+             core: Arc::clone(core),
+             writes: crate::ring::Writes::default(),
+-        });
++        };
+         for (slot, table) in addresses.iter_mut().zip(tables) {
+             if let Some(bytes) = table {
+                 let placed = owner.writes.write_render_constants(core, bytes)?;
+                 *slot = Some((bytes.len() as u32, placed.address));
+             }
+         }
+-        Ok((Some(owner), addresses))
++        Ok((Some(Arc::new(owner)), addresses))
+     }
+ }
+ 
+@@ -840,8 +840,9 @@ impl RenderConstants {
+ /// device's map of contents until the map forgets it.
+ pub(crate) struct RenderCompiled {
+     core: Arc<Core>,
+-    /// Storage behind the immutable addresses in `draws.fields`, shared with both twins.
+-    _constants: Option<Box<RenderConstants>>,
++    /// Storage behind the immutable addresses in `draws.fields`, shared with both twins and with
++    /// every trimmed variant ([`trimmed_for`](Self::trimmed_for)), whose draws name them too.
++    _constants: Option<Arc<RenderConstants>>,
+     /// On a device without the attachment feedback loop, the render pass object of the own inputs
+     /// form of the content's attachment formats and samples that its `VkPipeline`s of
+     /// [`cells`](Self::cells) are made against (`crate::render_pass`), held while they live; `None`
+@@ -3909,6 +3910,8 @@ impl RenderCompiled {
+                 stages: Arc::clone(&w.stages),
+                 cells: Cells::default(),
+                 handles: w.handles,
++                ordinary: w.ordinary.clone(),
++                eager: w.eager,
+             })
+         });
+         let colors = trimmed_colors.map(|c| c.map(|c| c.pixel_format));
+@@ -3916,6 +3919,8 @@ impl RenderCompiled {
+         core.counters.rise(Gauge::RenderContents);
+         let made = Arc::new(RenderCompiled {
+             core: Arc::clone(core),
++            _constants: self._constants.clone(),
++            large_compile: self.large_compile,
+             pass,
+             stages: Arc::clone(&self.stages),
+             fixed,
+diff --git a/crates/metal2vulkan-runtime/src/tests/content_memo.rs b/crates/metal2vulkan-runtime/src/tests/content_memo.rs
+index 274358250..4795b4545 100644
+--- a/crates/metal2vulkan-runtime/src/tests/content_memo.rs
++++ b/crates/metal2vulkan-runtime/src/tests/content_memo.rs
+@@ -302,8 +302,10 @@ mod on_device {
+             println!(
+                 "{name}: passes: {lookups} lookups of the map, {made} contents made at encode"
+             );
+-            assert_eq!(made, 2, "{name}: passes: the contents made");
+-            assert_eq!(lookups, 2, "{name}: passes: the map looked up once a state");
++            // The colour the pass lacks is one that neither state writes, a trailing one: each state's own
++            // content serves, trimmed in place, and nothing is lowered or looked up.
++            assert_eq!(made, 0, "{name}: passes: the contents made");
++            assert_eq!(lookups, 0, "{name}: passes: the map looked up");
+ 
+             // Dispatches of two compute states that may reach a texture through a handle.
+             let states: Vec<ComputePipelineState> = (kernels.iter())

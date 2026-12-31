@@ -7,6 +7,8 @@
 //!   working copies under `out/ikernel-cache/gpu/src` (override with `IDROID_GPU_SRC`), runs the mechanical
 //!   `reims-vgpu` Linux->Android rewrite in Rust (no Python glue), and applies each upstream manifest before OneiOS's numbered patches.
 //! - `lib`: cross-builds `libreims_vgpu.so` and `reims-vgpu-compile` for `aarch64-linux-android`.
+//! - `tuned`: cross-builds a second `libreims_vgpu.so` with `userland/metal/ikernel-patches/tuned` after every other
+//!   series, in trees of its own (`gpu/src-tuned`), into `gpu/lib/ikernel-gpu-tuned` (docs/gpu.md, "The tuned library").
 //! - `host`: cross-builds iDroid's C++ `gpu-host` against `libreims_vgpu.so` (`gpu/bin/gpu-host`).
 //! - `record`: cross-builds `record-device` (`gpu/bin/record-device`).
 //! - `driver`: cross-builds `libadrenotools` hooks, `libidroid_vulkan.so` shim, and Mesa Turnip
@@ -19,7 +21,7 @@
 
 use crate::build_ikernel::{
     cargo_progress, copy_into_place, ensure_macos_iogpu_tbd, ios_allocator, logged, ndk_bin, ninja_progress,
-    resolve_macos_sdk, run_parallel, stage, Ctx, GpuPart, MacCrossToolchain, Result,
+    resolve_macos_sdk, run_parallel, stage, Ctx, GpuPart, MacCrossToolchain, Result, TUNED_LIB,
 };
 use oneios_common::job;
 use sha2::{Digest, Sha256};
@@ -67,8 +69,17 @@ const BUNDLE_CORE_CPP: [&str; 28] = [
     "RgfxMpsCaller",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
-const DEFAULT_PARTS: [GpuPart; 6] =
-    [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle, GpuPart::NativeMetal];
+const DEFAULT_PARTS: [GpuPart; 7] = [
+    GpuPart::Lib,
+    GpuPart::Tuned,
+    GpuPart::Host,
+    GpuPart::Record,
+    GpuPart::Driver,
+    GpuPart::Bundle,
+    GpuPart::NativeMetal,
+];
+/// The tuned library's own patches, by source.
+const TUNED_PATCHES: &str = "userland/metal/ikernel-patches/tuned";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SourcePin {
@@ -222,6 +233,19 @@ fn source_stamp(commit: &str, patch_dir: &Path, overlay_dir: &Path, metal_patch_
     Ok(oneios_common::hex(&hasher.finalize()))
 }
 
+/// The stamp of a tuned tree: the stock tree's inputs and the patches after them.
+fn tuned_stamp(stock: &str, tuned: &[PathBuf]) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(stock.as_bytes());
+    for path in tuned {
+        hasher.update(b"\0");
+        hasher.update(path.file_name().unwrap_or_default().to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    Ok(oneios_common::hex(&hasher.finalize()))
+}
+
 fn prepare_note(name: &str, patch_dir: &Path) -> Result<String> {
     let mut non_patches = Vec::new();
     for entry in fs::read_dir(patch_dir).map_err(|e| format!("{}: {e}", patch_dir.display()))? {
@@ -302,17 +326,23 @@ fn prepare_source(
     gpu_src_root: &Path,
     pin: &SourcePin,
     mut patches: Vec<PathBuf>,
+    tuned: bool,
 ) -> Result<PathBuf> {
     let patch_dir = idroid_src.join("gpu/patches").join(&pin.name);
     let dir = gpu_src_root.join(&pin.name);
     let overlay_dir = ctx.root.join("runtime/ikernel-gpuhost/patches").join(&pin.name);
     let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
-    let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
+    let mut want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
     // OneiOS overlays run after the iDroid series, followed by ported Metal/render-correctness
     // patches under userland/metal/ikernel-patches/<name>. Every layer invalidates the stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);
     patches.extend(sorted_patch_files(&metal_patch_dir)?);
+    if tuned {
+        let last = sorted_patch_files(&ctx.root.join(TUNED_PATCHES).join(&pin.name))?;
+        want_stamp = tuned_stamp(&want_stamp, &last)?;
+        patches.extend(last);
+    }
     let has_patches = patch_dir.join("prepare.sh").is_file() || !patches.is_empty();
 
     // Fast path: already prepared at this exact commit + patch series with a clean tree.
@@ -328,8 +358,9 @@ fn prepare_source(
         }
     }
 
-    let log = ctx.cache.join(format!("logs/gpu-source-{}.log", pin.name));
-    job::step(&format!("prepare GPU source {} ({})", pin.name, &pin.commit[..10]));
+    let of = if tuned { "-tuned" } else { "" };
+    let log = ctx.cache.join(format!("logs/gpu-source{of}-{}.log", pin.name));
+    job::step(&format!("prepare GPU source {}{of} ({})", pin.name, &pin.commit[..10]));
 
     if !dir.join(".git").is_dir() {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -494,7 +525,8 @@ fn android_gpu_cargo_env(cmd: &mut Command, tools: &Path) {
         .env("RVG_COMMITTED_METALLIBS", "1");
 }
 
-fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
+/// Cross-builds `libreims_vgpu.so` of the trees `rvg` and its sibling `m2v`: where Cargo left it.
+fn compile_reims(ctx: &Ctx, rvg: &Path, m2v: &Path, target_dir: &Path, of: &str) -> Result<PathBuf> {
     if !m2v.is_dir() {
         return Err(format!(
             "missing sibling metal2vulkan checkout at {} (required by reims-vgpu's Cargo path patch)",
@@ -502,17 +534,9 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         ));
     }
     let (_, tools) = ndk_bin()?;
-    // Keep host-ranlib archives from older Mac builds out of Cargo's cache: those archives have no
-    // Android ELF members even though Cargo marks the crate as fresh.
-    let target_dir = ctx.cache.join("gpu/cargo-reims-ndk-archive-v3");
-    let dist = ctx.cache.join("gpu/dist");
-    fs::create_dir_all(dist.join("lib")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dist.join("bin")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dist.join("include")).map_err(|e| e.to_string())?;
-
-    job::step("compile libreims_vgpu.so (reims-vgpu + metal2vulkan)");
+    job::step(&format!("compile {of}libreims_vgpu.so (reims-vgpu + metal2vulkan)"));
     let mut lib_cmd = Command::new("cargo");
-    lib_cmd.current_dir(rvg).env("CARGO_TARGET_DIR", &target_dir).args([
+    lib_cmd.current_dir(rvg).env("CARGO_TARGET_DIR", target_dir).args([
         "rustc",
         "--release",
         "--target",
@@ -533,10 +557,36 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
     android_gpu_cargo_env(&mut lib_cmd, &tools);
     logged(
         &mut lib_cmd,
-        &ctx.cache.join("logs/gpu-reims-lib.log"),
-        "cargo rustc (libreims_vgpu.so)",
-        cargo_progress("compile libreims_vgpu.so"),
+        &ctx.cache.join(format!("logs/gpu-reims-{}lib.log", of.trim().replace(' ', "-"))),
+        &format!("cargo rustc ({of}libreims_vgpu.so)"),
+        cargo_progress(&format!("compile {of}libreims_vgpu.so")),
     )?;
+    Ok(target_dir.join(ANDROID_TARGET).join("release/libreims_vgpu_c.so"))
+}
+
+/// The tuned library (`TUNED_LIB`), without its debug sections: a runtime carries it beside the stock one.
+fn build_tuned(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
+    let built = compile_reims(ctx, rvg, m2v, &ctx.cache.join("gpu/cargo-reims-tuned"), "tuned ")?;
+    let (_, tools) = ndk_bin()?;
+    let stripped = built.with_file_name("libreims_vgpu_tuned.so");
+    let mut strip = Command::new(tools.join("llvm-strip"));
+    strip.arg("--strip-debug").arg("-o").arg(&stripped).arg(&built);
+    logged(&mut strip, &ctx.cache.join("logs/gpu-reims-tuned-strip.log"), "llvm-strip (tuned library)", |_| {})?;
+    let dest = ctx.out.join("gpu").join(TUNED_LIB);
+    copy_into_place(&stripped, &dest, 0o755)?;
+    Ok(vec![dest])
+}
+
+fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
+    // Keep host-ranlib archives from older Mac builds out of Cargo's cache: those archives have no
+    // Android ELF members even though Cargo marks the crate as fresh.
+    let target_dir = ctx.cache.join("gpu/cargo-reims-ndk-archive-v3");
+    let dist = ctx.cache.join("gpu/dist");
+    fs::create_dir_all(dist.join("lib")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dist.join("bin")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dist.join("include")).map_err(|e| e.to_string())?;
+    let built_so = compile_reims(ctx, rvg, m2v, &target_dir, "")?;
+    let (_, tools) = ndk_bin()?;
 
     job::step("compile reims-vgpu-compile");
     let mut bin_cmd = Command::new("cargo");
@@ -564,7 +614,6 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         cargo_progress("compile reims-vgpu-compile"),
     )?;
 
-    let built_so = target_dir.join(ANDROID_TARGET).join("release/libreims_vgpu_c.so");
     let built_compile = target_dir.join(ANDROID_TARGET).join("release/reims-vgpu-compile");
     let header = rvg.join("crates/reims-vgpu-c/include/reims_vgpu.h");
 
@@ -1686,7 +1735,7 @@ fn gpu_source_pins(idroid_src: &Path) -> Result<BTreeMap<String, (SourcePin, Vec
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
     let mut outputs = Vec::new();
-    if needed_sources.is_empty() {
+    if needed_sources.is_empty() && !parts.contains(&GpuPart::Tuned) {
         if parts.contains(&GpuPart::NativeMetal) {
             outputs.extend(build_nativemetal(ctx)?);
         }
@@ -1696,12 +1745,25 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let mut pins = gpu_source_pins(&idroid_src)?;
     let src_root = gpu_src_dir(ctx);
     fs::create_dir_all(&src_root).map_err(|e| format!("{}: {e}", src_root.display()))?;
+    if parts.contains(&GpuPart::Tuned) {
+        // Trees of their own, since the stock ones are what `lib`, `host` and `bundle` build.
+        let mut name = src_root.file_name().unwrap_or_default().to_owned();
+        name.push("-tuned");
+        let root = src_root.with_file_name(name);
+        fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let tree = |name: &str| {
+            let (pin, patches) = pins.get(name).ok_or_else(|| format!("gpu/sources.lock does not list '{name}'"))?;
+            prepare_source(ctx, &idroid_src, &root, pin, patches.clone(), true)
+        };
+        let (rvg, m2v) = (tree("reims-vgpu")?, tree("metal2vulkan")?);
+        outputs.extend(build_tuned(ctx, &rvg, &m2v)?);
+    }
 
     let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     for wanted in &needed_sources {
         let (pin, patches) =
             pins.remove(*wanted).ok_or_else(|| format!("gpu/sources.lock does not list '{wanted}'"))?;
-        let dir = prepare_source(ctx, &idroid_src, &src_root, &pin, patches)?;
+        let dir = prepare_source(ctx, &idroid_src, &src_root, &pin, patches, false)?;
         dirs.insert(pin.name.clone(), dir);
     }
 
@@ -2050,6 +2112,46 @@ int main() {}
         let (parts, sources) = resolve_parts(&[GpuPart::Bundle]);
         assert_eq!(parts, [GpuPart::Bundle]);
         assert_eq!(sources, ["reims-vgpu"]);
+
+        // The tuned library's trees are not the stock ones.
+        let (parts, sources) = resolve_parts(&[GpuPart::Tuned]);
+        assert_eq!(parts, [GpuPart::Tuned]);
+        assert!(sources.is_empty());
+    }
+
+    /// The tuned library's patches: numbered mail patches, each with where it comes from.
+    #[test]
+    fn tuned_patches_are_numbered_mail_patches() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        for name in ["metal2vulkan", "reims-vgpu"] {
+            let patches = sorted_patch_files(&repo.join(TUNED_PATCHES).join(name)).unwrap();
+            assert!(!patches.is_empty(), "{name}");
+            for (i, patch) in patches.iter().enumerate() {
+                let file = patch.file_name().unwrap().to_string_lossy();
+                assert!(file.starts_with(&format!("{:04}-", i + 1)), "{file}");
+                let body = fs::read_to_string(patch).unwrap();
+                assert!(body.contains("\nSubject: [PATCH"), "{file}");
+                let checked =
+                    Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(patch).output();
+                let checked = checked.unwrap();
+                assert!(checked.status.success() && !checked.stdout.is_empty(), "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tuned_tree_is_prepared_again_for_a_changed_patch_alone() {
+        let dir = std::env::temp_dir().join(format!("oneios-gpu-tuned-stamp-{}", std::process::id()));
+        let _cleanup = job::temp(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        let patch = dir.join("0001-a.patch");
+        fs::write(&patch, b"a").unwrap();
+        let one = tuned_stamp("stock", std::slice::from_ref(&patch)).unwrap();
+        assert_ne!(one, "stock");
+        assert_ne!(one, tuned_stamp("other", std::slice::from_ref(&patch)).unwrap());
+        fs::write(&patch, b"b").unwrap();
+        assert_ne!(one, tuned_stamp("stock", std::slice::from_ref(&patch)).unwrap());
+        assert_ne!(tuned_stamp("stock", &[]).unwrap(), "stock");
     }
 
     #[test]
