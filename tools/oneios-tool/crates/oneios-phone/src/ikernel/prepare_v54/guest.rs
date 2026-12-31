@@ -1519,6 +1519,7 @@ mod tests {
             native_cellular: true,
             modem: modem.map(str::to_owned),
             jailbreak: false,
+            manifest_hash: String::new(),
             nativemetal: false,
             synthesized_sums: false,
         };
@@ -1548,6 +1549,7 @@ mod tests {
             native_cellular: false,
             modem: None,
             jailbreak,
+            manifest_hash: String::new(),
             nativemetal: false,
             synthesized_sums: false,
         };
