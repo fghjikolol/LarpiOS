@@ -120,6 +120,8 @@ const DARWIN_SYSPROTO_CONTROL: c_int = 2;
 const SK_INTERNAL_FD_MIN: c_int = 900;
 const SK_RX_QUEUE_MAX: usize = 512;
 const SK_TX_QUEUE_MAX: usize = 512;
+/// The advertisements kept for a slow reader. An older one is worth nothing, and iOS asks for them again and again.
+const SK_RX_ADV_MAX: usize = 96;
 // Include the host buffer, flow-control and erroneous-data commands after the LE list-size query.
 const SK_INIT_TRACE_MAX: usize = 32;
 
@@ -1026,6 +1028,45 @@ pub fn is_bluetoothd(gpath: &CStr) -> bool {
     b == b"/usr/sbin/bluetoothd" || b.rsplit(|&c| c == b'/').next() == Some(b"bluetoothd")
 }
 
+/// How many calls of a function that is not there one bluetoothd gets away with. More of them is a loop, and a crash
+/// ends that.
+const ABSENT_CALLBACKS_MAX: u32 = 64;
+
+/// Whether an instruction calls a function through a register: BLR, BLRAAZ, BLRABZ, BLRAA, BLRAB.
+fn is_register_call(insn: u32) -> bool {
+    matches!(insn & 0xffff_fc1f, 0xd63f_0000 | 0xd63f_081f | 0xd63f_0c1f) || insn & 0xffff_f800 == 0xd73f_0800
+}
+
+/// A jump to address 0 in this process: whether it is bluetoothd calling a callback its transport does not have, which
+/// then goes on at `lr` as if the function had done nothing and returned 0. bluetoothd's transports are tables of
+/// functions, the serial one (H4) leaves some out, and 24C69 calls one of those without a look when it closes the
+/// controller (#645, #646). A crash there takes the user's "off" with it: launchd starts bluetoothd again, Bluetooth is
+/// on, and whoever waited for the answer stood still. The loader skips the one entry that is known
+/// (`loader::guard_h4_callback`); this is for the others. Runs in the fault's signal handler.
+pub(crate) fn absent_callback(lr: u64) -> bool {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: written before the guest runs.
+    if !is_bluetoothd(cbuf(unsafe { &*crate::g_exe_path.get() })) || !vm::range_in_guest(lr.wrapping_sub(4), 4) {
+        return false;
+    }
+    let mut insn = 0u32;
+    let local = libc::iovec { iov_base: (&raw mut insn).cast(), iov_len: 4 };
+    let remote = libc::iovec { iov_base: (lr - 4) as usize as *mut c_void, iov_len: 4 };
+    // SAFETY: one word of this process into a local one. A page that is not there is an error, not a second fault.
+    if unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) } != 4 || !is_register_call(insn) {
+        return false;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n < 8 || n >= ABSENT_CALLBACKS_MAX {
+        logf!(
+            "ikernel: bt: bluetoothd called a callback that is not there (from %#llx): %s",
+            (lr - 4) as core::ffi::c_ulonglong,
+            if n < ABSENT_CALLBACKS_MAX { c"taken as done".as_ptr() } else { c"too often".as_ptr() }
+        );
+    }
+    n < ABSENT_CALLBACKS_MAX
+}
+
 /// Populates a character-device `stat` for `/dev/cu.bluetooth`, `/dev/uart.bluetooth`, `/dev/btwake`, `/dev/bt-hci`.
 pub fn stat_device(host_path: &CStr, st: &mut libc::stat) -> bool {
     let minor: u64 = match host_path.to_bytes() {
@@ -1169,11 +1210,20 @@ fn is_le_adv_report(frame: &[u8]) -> bool {
     frame.len() >= 4 && frame[0] == H4_EVENT && frame[1] == 0x3e && matches!(frame[3], 0x02 | 0x0b | 0x0d)
 }
 
+/// Whether `frame` is the Command Complete of LE Set [Extended] Scan Enable.
+fn scan_enable_complete(frame: &[u8]) -> bool {
+    matches!(frame, [H4_EVENT, 0x0e, _, _, 0x0c | 0x42, 0x20, ..])
+}
+
 struct SkShared {
     shim: HciShim,
     tx_framer: H4Framer,
     tx_queue: VecDeque<Vec<u8>>,
     rx_queue: VecDeque<(Vec<u8>, bool)>, // frame bytes and whether this is the first fragment
+    /// Advertising reports, apart: whatever else the controller says goes first.
+    rx_adv: VecDeque<Vec<u8>>,
+    /// iOS asked for the end of the scan. The reports still here are not wanted once that is confirmed.
+    scan_stopping: bool,
     active_handles: Vec<u16>,
     defunct: bool,
     wake_wr: c_int, // write end of socketpair (high fd); -1 once closed
@@ -1198,6 +1248,8 @@ impl SkShared {
             tx_framer: H4Framer::new(),
             tx_queue: VecDeque::new(),
             rx_queue: VecDeque::new(),
+            rx_adv: VecDeque::new(),
+            scan_stopping: false,
             active_handles: Vec::new(),
             defunct: false,
             wake_wr,
@@ -1220,6 +1272,9 @@ impl SkShared {
         if frame.first().copied() == Some(H4_COMMAND) && frame.len() >= 3 {
             let op = u16::from_le_bytes([frame[1], frame[2]]);
             self.tx_cmds += 1;
+            if matches!(op, 0x200c | 0x2042) {
+                self.scan_stopping = frame.get(4) == Some(&0);
+            }
             if local {
                 self.local_answers += 1;
             }
@@ -1243,21 +1298,38 @@ impl SkShared {
         if frame.first().copied() == Some(H4_EVENT) {
             track_active_handles(&mut self.active_handles, &frame);
         }
-        if self.rx_queue.len() >= SK_RX_QUEUE_MAX {
-            if is_le_adv_report(&frame) {
+        // With the duplicate filter off, every beacon around arrives as often as it is sent: hundreds a second.
+        // bluetoothd waits for the answer to each of its commands, and gives up and starts anew when one takes too
+        // long, so an answer never stands behind them.
+        if is_le_adv_report(&frame) {
+            if self.rx_adv.len() >= SK_RX_ADV_MAX {
+                self.rx_adv.pop_front();
                 self.rx_adv_dropped += 1;
-                return;
             }
-            if let Some(pos) = self.rx_queue.iter().position(|(f, first)| *first && is_le_adv_report(f)) {
-                self.rx_queue.remove(pos);
-                self.rx_adv_dropped += 1;
-            } else if let Some(pos) = self.rx_queue.iter().position(|(_, first)| *first) {
-                self.rx_queue.remove(pos);
-            } else {
-                self.rx_queue.pop_front();
+            self.rx_adv.push_back(frame);
+            return;
+        }
+        if reset_complete(&frame) || (self.scan_stopping && scan_enable_complete(&frame)) {
+            self.scan_stopping = false;
+            self.rx_adv.clear();
+        }
+        if self.rx_queue.len() >= SK_RX_QUEUE_MAX {
+            // Never the rest of a frame iOS has the start of.
+            match self.rx_queue.iter().position(|(_, first)| *first) {
+                Some(pos) => drop(self.rx_queue.remove(pos)),
+                None => drop(self.rx_queue.pop_front()),
             }
         }
         self.rx_queue.push_back((frame, true));
+    }
+
+    fn rx_waiting(&self) -> usize {
+        self.rx_queue.len() + self.rx_adv.len()
+    }
+
+    /// The next frame (or the rest of one) for iOS.
+    fn next_rx(&mut self) -> Option<(Vec<u8>, bool)> {
+        self.rx_queue.pop_front().or_else(|| self.rx_adv.pop_front().map(|frame| (frame, true)))
     }
 
     fn signal_rx_locked(&mut self) {
@@ -1291,7 +1363,7 @@ impl SkShared {
             self.local_answers,
             self.rx_frames,
             self.rx_slots_published,
-            self.rx_queue.len(),
+            self.rx_waiting(),
             self.sync_tx_calls,
             self.sync_rx_calls,
             self.diag_acl_dropped,
@@ -1704,7 +1776,7 @@ impl SkChannel {
                     }
                     khead = (khead + 1) % nslots;
                 }
-                rx_pending = !st.rx_queue.is_empty();
+                rx_pending = st.rx_waiting() != 0;
             }
 
             // The H4 framer, controller queue and local replies already consumed
@@ -1787,7 +1859,7 @@ impl SkChannel {
             let mut delivered = false;
             let mut version_published = false;
             while (tail + 1) % nslots != khead {
-                let Some((mut frame, first_fragment)) = st.rx_queue.pop_front() else {
+                let Some((mut frame, first_fragment)) = st.next_rx() else {
                     break;
                 };
                 let midx = if self.upp {
@@ -1845,9 +1917,9 @@ impl SkChannel {
 
             // A frame that finds the ring full is signalled too: the sync that filled it took the last notification
             // away, and the reader would wait with the frame still queued.
-            if !st.defunct && (delivered || explicit_sync || !st.rx_queue.is_empty()) {
+            if !st.defunct && (delivered || explicit_sync || st.rx_waiting() != 0) {
                 st.clear_rx_locked(self.chan_fd);
-                if (!explicit_sync && delivered) || !st.rx_queue.is_empty() {
+                if (!explicit_sync && delivered) || st.rx_waiting() != 0 {
                     st.signal_rx_locked();
                 }
             }
@@ -2019,7 +2091,7 @@ pub(crate) fn consumed_rx_notification(fd: c_int) -> bool {
             return false;
         }
         let st = ch.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if st.defunct || !st.rx_queue.is_empty() {
+        if st.defunct || st.rx_waiting() != 0 {
             return false;
         }
         st.clear_rx_locked(fd);
@@ -3387,38 +3459,91 @@ mod tests {
     }
 
     #[test]
-    fn skywalk_rx_queue_drops_adv_reports_before_control_and_acl_frames() {
-        let mut st = SkShared::new(-1);
-        let cc = vec![H4_EVENT, 0x0e, 4, 1, 0x01, 0x10, 0];
-        let ext_adv = |tag: u8| vec![H4_EVENT, 0x3e, 3, 0x0d, 1, tag];
-        let legacy_adv = vec![H4_EVENT, 0x3e, 3, 0x02, 1, 0xaa];
+    fn a_callback_that_is_not_there_does_nothing_and_only_for_bluetoothd() {
+        assert!(is_register_call(0xd63f_0100)); // blr x8
+        assert!(is_register_call(0xd63f_091f)); // blraaz x8
+        assert!(is_register_call(0xd63f_0d1f)); // blrabz x8
+        assert!(is_register_call(0xd73f_0911)); // blraa x8, x17
+        assert!(is_register_call(0xd73f_0d11)); // blrab x8, x17
+        for other in [0x9400_0004u32, 0xd61f_0100, 0xd65f_03c0, 0xd503_201f, 0] {
+            assert!(!is_register_call(other), "{other:#x}"); // bl, br, ret, nop
+        }
+        const CHILD: &str = "IKERNEL_TEST_ABSENT_CALLBACK";
+        if std::env::var_os(CHILD).is_none() {
+            // The program's path is the process's.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && err.contains("absent callback checked"), "{err}");
+            return;
+        }
+        let page = vm::test_guest_page();
+        // SAFETY: the test's own guest page.
+        unsafe {
+            (page as *mut u32).write(0xd63f_0100);
+            (page as *mut u32).add(1).write(0x9400_0004);
+        }
+        assert!(!absent_callback(page + 4), "another program");
+        // SAFETY: this child has one test, and nothing else reads the path meanwhile.
+        unsafe { copy_cstr(&mut *crate::g_exe_path.get(), b"/usr/sbin/bluetoothd") };
+        assert!(!absent_callback(page + 8), "a direct call does not end at 0");
+        assert!(!absent_callback(0) && !absent_callback(3) && !absent_callback(u64::MAX));
+        for _ in 0..ABSENT_CALLBACKS_MAX {
+            assert!(absent_callback(page + 4));
+        }
+        assert!(!absent_callback(page + 4), "a loop ends");
+        eprintln!("absent callback checked");
+    }
 
-        // Put a mid-frame continuation fragment and a Command Complete at the front,
-        // then fill the rest of the queue with LE Extended Advertising Reports.
+    #[test]
+    fn an_answer_passes_the_waiting_advertisements() {
+        let mut st = SkShared::new(-1);
+        let answer = |op: u16| vec![H4_EVENT, 0x0e, 4, 1, op as u8, (op >> 8) as u8, 0];
+        let adv = |tag: usize| vec![H4_EVENT, 0x3e, 4, 0x0d, 1, tag as u8, (tag >> 8) as u8];
+        let acl = vec![H4_ACL, 0x40, 0x20, 1, 0, 0x55];
+        st.active_handles.push(0x040);
+
+        // The start of a long frame is with iOS already: its rest comes before anything else.
         st.rx_queue.push_back((vec![0xde, 0xad], false));
-        st.push_rx(cc.clone());
-        for i in 0..(SK_RX_QUEUE_MAX - 2) {
-            st.push_rx(ext_adv((i & 0xff) as u8));
+        for i in 0..1_000 {
+            st.push_rx(adv(i));
+        }
+        st.push_rx(answer(0x1001));
+        st.push_rx(acl.clone());
+        st.push_rx(answer(0x1002));
+        // Only the newest reports are kept.
+        assert_eq!((st.rx_waiting(), st.rx_adv_dropped), (4 + SK_RX_ADV_MAX, 1_000 - SK_RX_ADV_MAX as u64));
+        assert_eq!(st.next_rx(), Some((vec![0xde, 0xad], false)));
+        assert_eq!(st.next_rx(), Some((answer(0x1001), true)));
+        assert_eq!(st.next_rx(), Some((acl, true)));
+        assert_eq!(st.next_rx(), Some((answer(0x1002), true)));
+        assert_eq!(st.next_rx(), Some((adv(1_000 - SK_RX_ADV_MAX), true)));
+
+        // A scan that goes on keeps its reports, one that ends does not: neither do they outlive a Reset.
+        st.record_tx_locked(&[H4_COMMAND, 0x42, 0x20, 6, 1, 0, 0, 0, 0, 0], false);
+        st.push_rx(answer(0x2042));
+        assert_eq!(st.rx_adv.len(), SK_RX_ADV_MAX - 1);
+        st.record_tx_locked(&[H4_COMMAND, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0], false);
+        assert_eq!(st.rx_adv.len(), SK_RX_ADV_MAX - 1, "not before the controller confirms it");
+        st.push_rx(answer(0x2042));
+        assert!(st.rx_adv.is_empty());
+        st.push_rx(adv(1));
+        st.push_rx(answer(0x0c03));
+        assert!(st.rx_adv.is_empty());
+        assert_eq!(st.rx_queue.len(), 3);
+
+        // Without a single report to let go, the oldest whole frame goes, never the rest of one.
+        let mut st = SkShared::new(-1);
+        st.rx_queue.push_back((vec![0xde, 0xad], false));
+        for i in 0..SK_RX_QUEUE_MAX as u16 {
+            st.push_rx(answer(i));
         }
         assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
-
-        // Additional LE advertising reports must be dropped without evicting the front fragment or CC.
-        st.push_rx(legacy_adv);
-        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
-        assert_eq!(st.rx_adv_dropped, 1);
-        assert_eq!(st.rx_queue[0], (vec![0xde, 0xad], false));
-        assert_eq!(st.rx_queue[1], (cc.clone(), true));
-
-        // An incoming HCI Command Complete must evict the oldest LE adv report, keeping both the
-        // continuation fragment and the earlier Command Complete intact.
-        let cc2 = vec![H4_EVENT, 0x0e, 4, 1, 0x02, 0x10, 0];
-        st.push_rx(cc2.clone());
-        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
-        assert_eq!(st.rx_adv_dropped, 2);
-        assert_eq!(st.rx_queue[0], (vec![0xde, 0xad], false));
-        assert_eq!(st.rx_queue[1], (cc, true));
-        assert_eq!(st.rx_queue[2], (ext_adv(1), true));
-        assert_eq!(st.rx_queue.back().unwrap(), &(cc2, true));
+        assert_eq!(st.next_rx(), Some((vec![0xde, 0xad], false)));
+        assert_eq!(st.next_rx(), Some((answer(1), true)));
     }
 
     #[test]

@@ -87,7 +87,8 @@ fn is_le_adv_report_h4(frame: &[u8]) -> bool {
 /// Enqueues a controller->guest H4 frame while keeping `rx_queue` bounded at [`RX_QUEUE_MAX`].
 /// Under BLE advertising bursts (e.g. with hardware duplicate filtering disabled for AirDrop /
 /// Find My), drops LE advertising reports before ever evicting HCI command completions,
-/// connection events, or ACL/SCO/ISO frames.
+/// connection events, or ACL/SCO/ISO frames. Those also go before the reports that wait: bluetoothd starts anew when
+/// the answer to a command takes too long.
 fn push_rx_bounded(rx_queue: &mut VecDeque<Vec<u8>>, rx_dropped: &mut u64, kind: u8, packet: &[u8]) {
     let incoming_adv =
         kind == H4_EVENT && packet.len() >= 3 && packet[0] == 0x3e && matches!(packet[2], 0x02 | 0x0b | 0x0d);
@@ -102,7 +103,8 @@ fn push_rx_bounded(rx_queue: &mut VecDeque<Vec<u8>>, rx_dropped: &mut u64, kind:
             rx_queue.pop_front();
         }
     }
-    rx_queue.push_back(encode_h4(kind, packet));
+    let at = if incoming_adv { None } else { rx_queue.iter().position(|f| is_le_adv_report_h4(f)) };
+    rx_queue.insert(at.unwrap_or(rx_queue.len()), encode_h4(kind, packet));
 }
 
 /// Encodes one `(kind, payload)` pair into a wire H4 frame.
@@ -1401,7 +1403,9 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(q[0], encode_h4(H4_EVENT, &cc));
         assert_eq!(q[1], encode_h4(H4_ACL, &acl));
-        assert_eq!(q[2], encode_h4(H4_EVENT, &ext_adv(1)));
-        assert_eq!(q.back().unwrap(), &encode_h4(H4_EVENT, &disconn));
+        // It passes the reports still waiting, behind what came before it.
+        assert_eq!(q[2], encode_h4(H4_EVENT, &disconn));
+        assert_eq!(q[3], encode_h4(H4_EVENT, &ext_adv(1)));
+        assert_eq!(q.back().unwrap(), &encode_h4(H4_EVENT, &ext_adv(((RX_QUEUE_MAX - 3) & 0xff) as u8)));
     }
 }

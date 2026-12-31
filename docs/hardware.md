@@ -1511,6 +1511,28 @@ look for `bt: guarded absent H4 callback (24C69)` and `bt: sk init ok`, toggle
 Bluetooth in Control Center and reopen Settings. Confirm discovery works and the
 null call and repeated HAL restarts are gone. Settings responsiveness is unverified.
 
+### Bluetooth that turns itself on again after it was switched off
+
+Reported on the base Galaxy S25 on 2026-12-31 (test runtime on 0.1.128, no log): switching Bluetooth off in iOS makes
+iOS stand still for a moment, then Bluetooth is on again. Both follow from a `bluetoothd` that gives up while it closes
+the controller: whoever asked waits for it, launchd starts it again, and it starts with Bluetooth on. The cause on this
+phone is not proven. Two ways into it were open:
+
+- **A late answer.** `bluetoothd` starts anew when a command's answer takes too long (`Bluetooth error - restarting`).
+  Answers stood in one queue with the advertisements, up to 512 of them in iKernel and as many in xnuhost. 0.1.129 keeps
+  the answers when that queue is full, but it also turns the controller's duplicate filter off, so far more arrives.
+  Advertisements now wait apart (the newest 96) and everything else goes first. When a scan ends or the controller is
+  reset, the ones still waiting are dropped.
+- **An empty callback.** The loader's guard above covers one entry of the H4 table. Any other call through a register to
+  address 0 in `bluetoothd` now counts as a function that did nothing and returned 0 (`bt::absent_callback`), up to 64
+  times in one process. Other programs, and jumps to 0 that are no call, crash as before.
+
+Host-tested (`cd runtime/ikernel && cargo test --bin ikernel -- bt:: signals::`, `cd runtime && cargo test -p xnuhost
+--lib -- ikernel_host::bt_link`), not booted. Switch Bluetooth off in Settings and in Control Center: it stays off, iOS
+does not stand still, and it can be switched on again. `ikernel: bt: bluetoothd called a callback that is not there (from
+0x...)` names the caller if an empty callback was the reason. A new `bt: guest client connected` right after a
+disconnect means that `bluetoothd` still starts anew.
+
 ### Native Bluetooth startup without host flow control
 
 On [the S25 FE report](https://github.com/akshaynexus/OneiOS/issues/621), twelve controller sessions

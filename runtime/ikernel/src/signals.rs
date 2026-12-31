@@ -3087,6 +3087,16 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         unsafe { (*uc).uc_mcontext.pc = (&raw const idroid_guest_cas32_recover) as u64 };
         return;
     }
+    if sig == libc::SIGSEGV && pc == 0 && addr == 0 {
+        // SAFETY: uc is the live signal frame.
+        let regs = unsafe { &mut (*uc).uc_mcontext };
+        if crate::bt::absent_callback(regs.regs[30]) {
+            regs.pc = regs.regs[30];
+            regs.pstate &= !0xc00; // no branch is under way any more (BTYPE)
+            regs.regs[0] = 0;
+            return;
+        }
+    }
     if !vm::in_guest(pc) {
         // A fault in the kernel itself: report and die with the default action.
         // SAFETY: uc is the live signal frame.
