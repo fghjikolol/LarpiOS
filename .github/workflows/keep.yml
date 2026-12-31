@@ -1,0 +1,121 @@
+# OneiOS Keep: tests, the library for iOS, a try with the official app in a simulator, and the module as an artifact.
+name: keep
+on:
+  push:
+    branches: ['keep']
+permissions:
+  contents: read
+env:
+  # The official app the page is tried in.
+  OFFICIAL: v0.1.129
+defaults:
+  run:
+    shell: bash
+jobs:
+  script:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q mksh dash clang lld-18 llvm-18
+          ./test.sh mksh dash
+  module:
+    needs: script
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: akshaynexus/OneiOS
+          ref: ${{ env.OFFICIAL }}
+          path: official
+          sparse-checkout: userland/OneiOSApp
+      - name: Build the library as the official app is built
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          mkdir -p out
+          flags=(-O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -install_name @executable_path/OneiOSKeep.dylib
+                 -framework Foundation -framework UIKit)
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 "${flags[@]}" OneiOSKeep.m -o out/OneiOSKeep.dylib
+          codesign --force --sign - --identifier org.oneios.keep out/OneiOSKeep.dylib
+          lipo -archs out/OneiOSKeep.dylib | grep -Fx arm64e
+          otool -L out/OneiOSKeep.dylib
+          xcrun --sdk iphonesimulator clang -target x86_64-apple-ios26.0-simulator "${flags[@]}" OneiOSKeep.m -o out/sim.dylib
+          xcrun --sdk iphonesimulator clang -target x86_64-apple-ios26.0-simulator -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -dynamiclib -framework Foundation -framework UIKit simulator/TryKeep.m -o out/try.dylib
+      - name: Lay it into the official app with the script's own function
+        run: |
+          s=official/userland/OneiOSApp/LinuxUIKit
+          common=(-O2 -fobjc-arc -framework Foundation -framework UIKit -framework CoreFoundation -framework CoreGraphics
+                  -framework QuartzCore -framework NetworkExtension -framework UniformTypeIdentifiers -lz)
+          sources=("$s/main.m" "$s/OneiOSAppsTab.m" "$s/OneiOSImport.m")
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 "${common[@]}" "${sources[@]}" -o out/device
+          sh module/keep.sh library out/device @executable_path/OneiOSKeep.dylib
+          otool -l out/device | grep -A2 LC_LOAD_WEAK_DYLIB | grep OneiOSKeep
+          app=out/OneiOS.app
+          mkdir -p "$app"
+          xcrun --sdk iphonesimulator clang -target x86_64-apple-ios26.0-simulator "${common[@]}" "${sources[@]}" -o "$app/OneiOS"
+          cp "$s/Info.plist" "$app/"
+          cp out/sim.dylib "$app/OneiOSKeep.dylib"
+          sh module/keep.sh library "$app/OneiOS" @executable_path/OneiOSKeep.dylib
+          codesign --force --sign - "$app/OneiOSKeep.dylib"
+          codesign --force --sign - "$app"
+      - name: Try it in a simulator
+        run: |
+          run=/private/var/oneios/run
+          sudo mkdir -p "$run"
+          sudo chown "$(id -u)" "$run"
+          answer() {
+            printf '{"version":1,"mode":"%s","nap_minutes":0,"nap_available":true,"cpu_percent":%s,"answered":%s,"note":""}\n' "$@" > "$run/keep.json"
+          }
+          answer balanced 65 0
+          device=$(xcrun simctl list devices available -j |
+            jq -r '[.devices | to_entries[] | select(.key | test("iOS-26")) | .value[] | select(.name | test("iPhone"))][0].udid')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device"
+          xcrun simctl install "$device" out/OneiOS.app
+          (
+            for _ in $(seq 1 240); do
+              if [ -f "$run/keep.request" ]; then
+                mv "$run/keep.request" out/request
+                xcrun simctl io "$device" screenshot --type=jpeg out/page.jpg
+                answer cool 55 "$(sed -n 's/^id=//p' out/request)"
+                break
+              fi
+              sleep 0.5
+            done
+          ) &
+          SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$PWD/out/try.dylib" \
+            xcrun simctl launch --console-pty "$device" org.oneios.ControlCenter > out/console.txt 2>&1 &
+          for _ in $(seq 1 120); do
+            ! grep -q "TRY done\|TRY no button" out/console.txt || break
+            sleep 1
+          done
+          xcrun simctl terminate "$device" org.oneios.ControlCenter || true
+          grep "TRY\|Keep" out/console.txt | cut -c1-240 || head -c 3000 out/console.txt
+          cat out/request
+          grep -q "TRY page OneiOSKeepController Performance" out/console.txt
+          grep -Eq '^mode=cool$' out/request
+          grep -q "TRY row Balanced \[chosen\]" out/console.txt
+          grep -q "TRY row Cool \[waits\]" out/console.txt
+          grep -q "TRY row Cool \[chosen\]" out/console.txt
+          # The page as a small picture, in the log.
+          sips -Z 700 out/page.jpg --out out/small.jpg >/dev/null
+          echo "PICTURE $(base64 -i out/small.jpg | tr -d '\n')"
+      - name: Pack the module
+        run: |
+          cp out/OneiOSKeep.dylib LICENSE module/
+          cd module
+          zip -X -r ../out/OneiOS-Keep.zip .
+          cd ..
+          unzip -l out/OneiOS-Keep.zip
+          shasum -a 256 out/OneiOS-Keep.zip
+          echo "ZIP $(base64 -i out/OneiOS-Keep.zip | tr -d '\n')"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: OneiOS-Keep
+          path: out/OneiOS-Keep.zip
+          retention-days: 14

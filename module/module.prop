@@ -1,0 +1,6 @@
+id=oneios-keep
+name=OneiOS Keep
+version=v1.0
+versionCode=1
+author=fghjikolol
+description=Performance and Naps with Screen Off inside the OneiOS app in iOS, for official OneiOS runtimes. Updates of OneiOS leave it alone. Not running? Press Action.
