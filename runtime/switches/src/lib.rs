@@ -166,6 +166,11 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-tsd-reads",
     "frame-hint",
     "-frame-hint",
+    // Only where the phone's row asks for them (the base Galaxy S25).
+    "ntstat",
+    "-ntstat",
+    "aod-keep",
+    "-aod-keep",
     // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
     "guest-oom-first",
     "-guest-oom-first",
@@ -716,8 +721,8 @@ pub const SWITCHES: &[Switch] = &[
             "iKernel",
             "iDroid features",
             "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
-             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint. \
-             Empty leaves every feature on by default.",
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint; \
+             on the Galaxy S25 also ntstat, aod-keep. Empty leaves every feature on by default.",
         )
     },
     Switch {
@@ -1701,6 +1706,22 @@ mod tests {
             assert_eq!(check(&rule, &longest), Ok(()), "{name}");
             assert!(check(&rule, &format!("{longest}0")).is_err(), "{name}: one byte more");
         }
+    }
+
+    /// xnuhost refuses a word that is not here, so a feature of ikernel's that is missing could not be switched off.
+    #[test]
+    fn every_ikernel_feature_can_be_switched_off() {
+        let table = include_str!("../../ikernel/src/features.rs");
+        let table = table.split("const NAMES").nth(1).and_then(|t| t.split("];").next()).expect("features.rs: NAMES");
+        let names: Vec<&str> =
+            table.lines().filter_map(|l| l.trim().strip_prefix("(Feature::")?.split('"').nth(1)).collect();
+        assert!(names.len() >= 12 && names.contains(&"aod-keep"), "{names:?}");
+        let rule = switch("ikernel-features").unwrap().rule();
+        for name in names {
+            assert_eq!(check(&rule, name), Ok(()), "{name}");
+            assert_eq!(check(&rule, &format!("-{name}")), Ok(()), "-{name}");
+        }
+        assert!(check(&rule, "-no-such-feature").is_err());
     }
 
     #[test]
