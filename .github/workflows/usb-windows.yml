@@ -1,0 +1,128 @@
+# Apple's own driver and service on a real Windows find the phone's USB side, which a Linux program serves over USB/IP
+# (docs/usb.md, "Tests"). It builds nothing that ships.
+name: usb windows
+on:
+  push:
+    branches: ['look-usb*']
+permissions:
+  contents: read
+concurrency:
+  group: usb-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  phone:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      SETUP_QEMU: '0'
+      SKIP_TOOL_BUILD: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        run: .github/scripts/setup-build.sh
+      - name: Build the phone's side
+        run: |
+          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          program=$(jq -r 'select(.executable) | .executable' "$RUNNER_TEMP/build.json" | tail -n 1)
+          install -D -m 755 "$program" "$RUNNER_TEMP/phone/phone"
+          "$program" usb_mux
+      - name: Get a Linux for it
+        run: |
+          cd "$RUNNER_TEMP/phone"
+          base=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
+          curl -fsSL "$base/SHA256SUMS" | grep -- '-base-amd64\.tar\.gz$' | tail -n 1 > sums
+          name=$(sed 's/.*[* ]//' sums)
+          curl -fsSLO "$base/$name"
+          sha256sum -c sums
+          mv "$name" linux.tar.gz
+          ls -la
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phone
+          path: ${{ runner.temp }}/phone/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: phone
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v7
+        with:
+          name: phone
+          path: ${{ runner.temp }}/phone
+      - name: Install Apple's driver and service
+        run: |
+          cd $env:RUNNER_TEMP
+          curl.exe -fsSL -o iTunes64Setup.exe https://www.apple.com/itunes/download/win64
+          $signature = Get-AuthenticodeSignature iTunes64Setup.exe
+          "$($signature.Status): $($signature.SignerCertificate.Subject)"
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Apple Inc') { throw 'not from Apple' }
+          7z x -y -oapple iTunes64Setup.exe | Out-Null
+          Get-ChildItem apple | Format-Table Name, Length
+          foreach ($msi in Get-ChildItem apple -Filter *.msi | Where-Object Name -Match 'MobileDevice|ApplicationSupport') {
+            $run = Start-Process msiexec -PassThru -Wait -ArgumentList '/i', "`"$($msi.FullName)`"", '/qn', '/norestart', '/l*v', "`"$($msi.BaseName).log`""
+            "$($msi.Name): $($run.ExitCode)"
+          }
+          Get-Service 'Apple Mobile Device Service' | Format-List Name, Status, StartType
+          Get-ChildItem 'C:\Program Files\Common Files\Apple\Mobile Device Support' -Filter *.exe | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
+          pnputil /enum-drivers | Select-String -Context 2, 6 'apple'
+      - name: Install a USB/IP client
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd $env:RUNNER_TEMP
+          gh release view -R vadimgrn/usbip-win2 --json tagName,isPrerelease,assets --jq '.tagName, (.assets[] | .name)'
+          gh release download -R vadimgrn/usbip-win2 -p '*x64*.exe' -D client
+          $setup = (Get-ChildItem client -Filter *.exe | Select-Object -First 1).FullName
+          Get-AuthenticodeSignature $setup | Format-List Status, SignerCertificate
+          $run = Start-Process $setup -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$env:RUNNER_TEMP\client.log"
+          if (-not $run.WaitForExit(300000)) { Get-Content client.log -Tail 40; throw 'the setup waits for something' }
+          "setup: $($run.ExitCode)"
+          Get-ChildItem 'C:\Program Files\USBip' | Format-Table Name, Length
+          Get-ChildItem C:\Windows\System32\drivers\usbip* | ForEach-Object { "$($_.Name) $((Get-AuthenticodeSignature $_.FullName).SignerCertificate.Subject)" }
+      - name: Start the phone's side
+        run: |
+          cd $env:RUNNER_TEMP
+          wsl --import phone C:\phone phone\linux.tar.gz --version 1
+          if ($LASTEXITCODE) { throw "wsl: $LASTEXITCODE" }
+          $here = '/mnt/' + $env:RUNNER_TEMP.Substring(0, 1).ToLower() + $env:RUNNER_TEMP.Substring(2).Replace('\', '/')
+          wsl -d phone -- uname -a
+          wsl -d phone -- cp "$here/phone/phone" /usr/local/bin/phone
+          wsl -d phone -- /usr/local/bin/phone usb_mux::protocol
+          $test = 'ikernel_host::usb_mux::windows_tests::a_real_windows_pc_finds_the_iphone_over_usbip'
+          Start-Process wsl -RedirectStandardOutput phone.log -RedirectStandardError phone.err -ArgumentList '-d', 'phone', '--', 'env', 'STAY=120', '/usr/local/bin/phone', '--ignored', '--nocapture', '--exact', $test
+          Start-Sleep 5
+          Get-Content phone.log, phone.err
+      - name: Plug it in
+        run: |
+          cd $env:RUNNER_TEMP
+          & 'C:\Program Files\USBip\usbip.exe' attach -r 127.0.0.1 -b 1-1
+          Start-Sleep 45
+          Get-Content phone.log, phone.err
+          Get-PnpDevice -PresentOnly | Where-Object InstanceId -Match 'VID_05AC' | Format-List FriendlyName, InstanceId, Status, Problem, Service, Class
+      - name: The check for the user's PC
+        if: always()
+        run: |
+          cmd /c "look\check.bat < NUL"
+      - name: How it went
+        if: always()
+        run: |
+          cd $env:RUNNER_TEMP
+          Wait-Process -Name wsl -Timeout 400 -ErrorAction SilentlyContinue
+          Get-Content phone.log, phone.err
+          Get-PnpDevice -PresentOnly | Where-Object Status -NE OK | Format-Table Status, Problem, Class, FriendlyName, InstanceId
+          if (-not (Select-String -Quiet '== passed' phone.log)) {
+            Get-Content C:\Windows\INF\setupapi.dev.log -Tail 150
+            throw 'it did not pass'
+          }
