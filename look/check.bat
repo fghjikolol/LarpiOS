@@ -230,7 +230,9 @@ function Test-Link {
         $version = ''
         try {
             $about = (Get-Item -LiteralPath $service.PathName.Trim('"')).VersionInfo
-            $version = $about.FileMajorPart, $about.FileMinorPart, $about.FileBuildPart, $about.FilePrivatePart -join '.'
+            if ($about.FileMajorPart) {
+                $version = $about.FileMajorPart, $about.FileMinorPart, $about.FileBuildPart, $about.FilePrivatePart -join '.'
+            }
         } catch { }
         Note "$("$($service.Name) $version".Trim()): $($service.State)"
     }
