@@ -132,9 +132,10 @@ size and RAW capability and has usable Bayer calibration. It checks buffer
 allocation and CPU access before accepting the stream. An unsupported
 combination takes the existing YUV ladder. `ONEIOS_CAMERA_RAW=0` in the
 xnuhost environment selects the previous processed still path. The S26 Ultra,
-the Galaxy Z Fold5 and the Galaxy S24 Exynos use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
+the Galaxy Z Fold5, the Galaxy S24 Exynos and the base Galaxy S25 use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
 Fold5 the rear camera never finished opening when RAW16 was asked for (#416); on the S24 Exynos the front
-camera's RAW16 stills were very noisy indoors, where the provider's own YUV stills were clean.
+camera's RAW16 stills were very noisy indoors, where the provider's own YUV stills were clean. The owner of a base S25
+reports grainy photos (2027-01-01); its YUV stills are host-tested only.
 On any model, when an open that asked for RAW16 times out, later opens in the
 session do not ask for it (`YUV stills from now on in this session`).
 
