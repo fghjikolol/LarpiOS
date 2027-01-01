@@ -6,6 +6,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// What `gadget.rs` and the kernel show a PC at USB 2 speed, as Linux reads it on the virtual cable.
@@ -45,8 +46,18 @@ struct Device {
 }
 
 impl Device {
-    /// Answers the client's attach. Then it is a cable until the client hangs up.
-    fn serve(mut self) -> io::Result<()> {
+    /// Answers the client's attach. Then it is a cable until the client hangs up, which is the phone unplugged.
+    fn serve(&mut self) {
+        let end = self.attached();
+        println!("== the USB/IP client has gone: {end:?}");
+        self.tell(3);
+        self.configuration = 0;
+        self.asked.clear();
+        // What was still on its way to the PC is lost.
+        while self.pipe.receive(Duration::from_millis(200)).is_some() {}
+    }
+
+    fn attached(&mut self) -> io::Result<()> {
         let mut request = [0; 40];
         self.pc.read_exact(&mut request)?;
         assert_eq!(request[..4], [1, 0x11, 0x80, 3], "USB/IP 1.1.1, an import");
@@ -165,13 +176,6 @@ impl Device {
     }
 }
 
-impl Drop for Device {
-    fn drop(&mut self) {
-        println!("== the USB/IP client has gone");
-        self.tell(3);
-    }
-}
-
 /// The connections that a program on the PC makes through Apple's service.
 fn program(port: u16) -> TcpStream {
     let connect = || usbmuxd_connect(TcpStream::connect(("127.0.0.1", 27015)).ok()?, port);
@@ -213,20 +217,28 @@ fn a_real_windows_pc_finds_the_iphone_over_usbip() {
     let server = TcpListener::bind("127.0.0.1:3240").unwrap();
     println!("== waiting for a USB/IP client");
     let (pc, _) = server.accept().unwrap();
-    let device = Device {
+    let mut device = Device {
         pc,
         pipe: PcSockets(to_phone, from_phone),
         functions: functions.try_into().unwrap(),
         configuration: 0,
         asked: VecDeque::new(),
     };
-    thread::spawn(move || device.serve());
-    let began = Instant::now();
-    // The service lists the phone, and a program gets through to lockdownd.
-    until("Apple's service lists the phone", 300, || {
-        usbmuxd_connect(TcpStream::connect(("127.0.0.1", 27015)).ok()?, LOCKDOWN)
+    let (again, plugged) = mpsc::channel();
+    thread::spawn(move || loop {
+        device.serve();
+        device.pc = server.accept().unwrap().0;
+        let _ = again.send(());
     });
-    println!("== Apple's service lists the phone and connects to it, {:.1} s after", began.elapsed().as_secs_f64());
+    // The service lists the phone, and a program gets through to lockdownd.
+    let listed = || {
+        let began = Instant::now();
+        until("Apple's service lists the phone", 300, || {
+            usbmuxd_connect(TcpStream::connect(("127.0.0.1", 27015)).ok()?, LOCKDOWN)
+        });
+        println!("== Apple's service lists the phone and connects to it, {:.1} s after", began.elapsed().as_secs_f64());
+    };
+    listed();
 
     // An app goes to the phone and comes back.
     let size = 48_000_000u32;
@@ -255,7 +267,12 @@ fn a_real_windows_pc_finds_the_iphone_over_usbip() {
     drop(service);
     until("iOS has all that the PC sent", 120, || (HEARD.load(Ordering::Relaxed) == size).then_some(()));
     println!("== iOS has all that a program sent before it closed");
+    // The same after the cable was out.
+    println!("== detach the phone and attach it again");
+    plugged.recv_timeout(Duration::from_secs(300)).expect("a second plug-in");
+    listed();
     // Time for other programs on the PC to look at it.
+    println!("== here for other programs");
     thread::sleep(Duration::from_secs(std::env::var("STAY").map_or(0, |s| s.parse().unwrap())));
     stop.shutdown(std::net::Shutdown::Both).unwrap();
     session.join().unwrap().unwrap();

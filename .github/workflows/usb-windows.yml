@@ -141,9 +141,16 @@ jobs:
           $phone = Start-Process wsl -PassThru -RedirectStandardOutput phone.log -RedirectStandardError phone.err -ArgumentList '-d', 'phone', '--', 'env', 'STAY=60', '/usr/local/bin/phone', '--ignored', '--nocapture', '--exact', $test
           Start-Sleep 5
           Get-NetTCPConnection -LocalPort 3240, 27015 -ErrorAction SilentlyContinue | Format-Table LocalAddress, LocalPort, State, OwningProcess
-          & 'C:\Program Files\USBip\usbip.exe' attach -r 127.0.0.1 -b 1-1
+          $usbip = 'C:\Program Files\USBip\usbip.exe'
+          & $usbip attach -r 127.0.0.1 -b 1-1
           "attach: $LASTEXITCODE"
-          Start-Sleep 40
+          Get-Content phone.log -Wait | Select-String -Pattern '== detach|== here|^test result' | Select-Object -First 1
+          & $usbip detach -p 1
+          "detach: $LASTEXITCODE"
+          Start-Sleep 5
+          & $usbip attach -r 127.0.0.1 -b 1-1
+          "attach: $LASTEXITCODE"
+          Get-Content phone.log -Wait | Select-String -Pattern '== here|^test result' | Select-Object -First 1
           '--- the devices'
           Get-PnpDevice -PresentOnly | Where-Object InstanceId -Match 'VID_05AC' | Format-List FriendlyName, InstanceId, Status, Problem, Service, Class
           pnputil /enum-devices /instanceid 'USB\VID_05AC&PID_12A8\00008150000123456789ABCD' /drivers

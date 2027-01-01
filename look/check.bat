@@ -209,8 +209,10 @@ function Test-Link {
     Say ''
     Say "2. Is Apple's driver on it?" 'White'
     $mux = $iphone | Where-Object { $_.PNPDeviceID -like '*&MI_01*' } | Select-Object -First 1
-    $install = "Install iTunes from apple.com/itunes (or the Apple Devices app from the Microsoft Store), restart the PC, " +
-        'plug the phone in again and run this check again.'
+    $install = "Install iTunes from apple.com/itunes (or the Apple Devices app from the Microsoft Store). Apple's USB driver comes " +
+        'through Windows Update: with the phone plugged in, open Settings > Windows Update and check for updates, then look at ' +
+        'Advanced options > Optional updates > Driver updates and install what is from Apple. Restart the PC, plug the phone in ' +
+        'again and run this check again.'
     if (-not $mux) {
         Bad "No. Windows uses a driver of its own ('$($phone.Service)'), which does not know iPhones."
         return $install
@@ -223,31 +225,48 @@ function Test-Link {
 
     Say ''
     Say "3. Does Apple's connection service run?" 'White'
-    $service = Get-Service -Name 'Apple Mobile Device Service' -ErrorAction SilentlyContinue
-    if ($service) { Note "Apple Mobile Device Service: $($service.Status)" }
+    $service = Get-CimInstance Win32_Service | Where-Object { $_.Name -eq 'Apple Mobile Device Service' }
+    if ($service) {
+        $version = ''
+        try {
+            $about = (Get-Item -LiteralPath $service.PathName.Trim('"')).VersionInfo
+            $version = $about.FileMajorPart, $about.FileMinorPart, $about.FileBuildPart, $about.FilePrivatePart -join '.'
+        } catch { }
+        Note "$("$($service.Name) $version".Trim()): $($service.State)"
+    }
     $client = Open-Service
     if (-not $client) {
         Bad 'No.'
         return 'Open iTunes or Apple Devices once, leave it open and run this check again. Still no: restart the PC.'
     }
     Good 'Yes.'
+    $client.Close()
 
     Say ''
     Say '4. Does it list the iPhone?' 'White'
     $listed = $null
-    try {
-        $answer = Ask-Service $client.GetStream() @{ MessageType = 'ListDevices' }
-        foreach ($device in $answer['DeviceList']) {
-            $about = $device['Properties']
-            Note "$(Hide $about['SerialNumber']) by $($about['ConnectionType'])"
-            if ($about['ConnectionType'] -eq 'USB' -and -not $listed) { $listed = $about }
-        }
-    } finally { $client.Close() }
-    if (-not $listed) {
-        Bad 'No.'
-        return 'Unplug the phone, wait ten seconds and plug it in again. Still no: restart the PC with the phone unplugged.'
+    $began = Get-Date
+    while ($true) {
+        $client = Open-Service
+        if (-not $client) { throw "Apple's connection service has stopped" }
+        try { $answer = Ask-Service $client.GetStream() @{ MessageType = 'ListDevices' } } finally { $client.Close() }
+        $listed = $answer['DeviceList'] | ForEach-Object { $_['Properties'] } | Where-Object { $_['ConnectionType'] -eq 'USB' } |
+            Select-Object -First 1
+        $waited = [int]((Get-Date) - $began).TotalSeconds
+        if ($listed -or $waited -ge 20) { break }
+        Start-Sleep -Seconds 2
     }
-    Good 'Yes.'
+    foreach ($device in $answer['DeviceList']) {
+        $about = $device['Properties']
+        Note "$(Hide $about['SerialNumber']) by $($about['ConnectionType'])"
+    }
+    if (-not $listed) {
+        Bad "No, not in $waited seconds."
+        return 'The phone needs the OneiOS runtime 0.1.129.1-s25.5 or a newer one of that build. Older ones did not answer ' +
+            "Apple's service on Windows. If it has one: unplug the phone, wait ten seconds, plug it in again and run this check " +
+            'again. Still no: restart the PC with the phone unplugged, then once more. Still no: send the report.'
+    }
+    Good "Yes, after $waited seconds."
 
     Say ''
     Say '5. Does iOS answer?' 'White'
