@@ -202,6 +202,37 @@ struct Table {
 struct Clients {
     high: [usize; ipc::kMaxTasks as usize],
     refs: [[i32; kMaxSurfaces]; ipc::kMaxTasks as usize],
+    // The uses (kStUseCount) that each task added and did not take back. The framework counts for the program, and
+    // the kernel once for it: what an ended program leaves is given back, or the pool of the surface would not
+    // give it out again and make another one (iDroid #5321, Xingjian Zhang, GPL-3.0-or-later).
+    uses: [[AtomicU64; kMaxSurfaces]; ipc::kMaxTasks as usize],
+    // The task has such a row (one that never used a surface gets no page of it).
+    using: [bool; ipc::kMaxTasks as usize],
+    // Uses of ended tasks, by surface, until the next release gives them back: that needs the surface's state page.
+    left: [AtomicU64; kMaxSurfaces],
+}
+
+// A use count is two of 32 bits in one word, one a category (the framework has two).
+fn uses_of(uses: u64, category: u32) -> u32 {
+    (uses >> (32 * category)) as u32
+}
+
+/// `by` uses of a category more or fewer, from 0 to the most it can count; how many there were.
+fn change_uses(uses: &AtomicU64, category: u32, more: bool, by: u32) -> u32 {
+    let change = |was: u64| {
+        let had = uses_of(was, category);
+        let by = u64::from(by.min(if more { u32::MAX - had } else { had })) << (32 * category);
+        Some(if more { was + by } else { was - by })
+    };
+    let was = uses.fetch_update(Ordering::AcqRel, Ordering::Acquire, change);
+    uses_of(was.unwrap_or_default(), category)
+}
+
+/// Every use in `of` more (`more`) or fewer.
+fn change_all_uses(uses: &AtomicU64, of: u64, more: bool) {
+    for category in 0..2 {
+        change_uses(uses, category, more, uses_of(of, category));
+    }
 }
 
 impl Clients {
@@ -209,6 +240,26 @@ impl Clients {
         let t = task as usize;
         self.high[t] = self.high[t].max(slot + 1);
         self.refs[t][slot] += count;
+    }
+
+    /// The task's uses of a surface, taken out of its row.
+    fn take_uses(&self, task: c_int, slot: usize) -> u64 {
+        let t = task as usize;
+        if self.using[t] {
+            self.uses[t][slot].swap(0, Ordering::AcqRel)
+        } else {
+            0
+        }
+    }
+
+    /// The uses that a release must give back first: an ended task's, and the releasing one's with its last reference.
+    fn uses_due(&self, client: Option<c_int>, slot: usize) -> u64 {
+        let left = self.left[slot].swap(0, Ordering::AcqRel);
+        let own =
+            client.filter(|&task| self.refs[task as usize][slot] == 1).map_or(0, |task| self.take_uses(task, slot));
+        let sum = AtomicU64::new(left);
+        change_all_uses(&sum, own, true);
+        sum.into_inner()
     }
 
     fn remove(&mut self, task: c_int, slot: usize) -> bool {
@@ -223,21 +274,24 @@ impl Clients {
     fn drain(&mut self, task: c_int, data: &mut TableData, mut defer: impl FnMut(u32)) {
         let t = task as usize;
         let end = core::mem::take(&mut self.high[t]);
-        for (slot, n) in self.refs[t][..end].iter_mut().enumerate() {
-            let count = core::mem::take(n);
+        for slot in 0..end {
+            let count = core::mem::take(&mut self.refs[t][slot]);
             if count == 0 {
                 continue;
             }
+            let uses = self.take_uses(task, slot);
+            change_all_uses(&self.left[slot], uses, true);
             let s = &mut data.s[slot];
-            // Leave the last drop to the ordinary GPU-safe release path
+            // Leave the last drop, and one that gives uses back, to the ordinary GPU-safe release path
             // after both the IOSurface and IPC locks have been released.
-            if s.refs == count {
-                s.refs = 1;
+            if s.refs == count || uses != 0 {
+                s.refs -= count - 1;
                 defer(s.id);
             } else {
                 s.refs -= count;
             }
         }
+        self.using[t] = false;
     }
 }
 
@@ -1350,15 +1404,61 @@ fn drop_global(id: u32) {
     release_ref(id, Some(ipc::current_task()));
 }
 
+/// Takes uses back from a surface's own count, for a program that let go of it or is gone. The caller has a reference,
+/// which keeps the surface and its part of the surface RAM.
+fn return_uses(id: u32, in_ram: bool, ram_at: u64, uses: u64) {
+    let mut fd = -1;
+    if in_ram {
+        if !gpu::surface_ram(&mut fd, &mut 0) {
+            return;
+        }
+    } else {
+        let mut f = [0u8; path::kMax + 64];
+        file_of(id, &mut f);
+        // SAFETY: a NUL-terminated path.
+        fd = unsafe { libc::open(f.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return;
+        }
+    }
+    // SAFETY: a mapping of our own, of the state page that starts the surface's file or its part of the RAM, and gone
+    // again before the descriptor that is ours.
+    unsafe {
+        let at = if in_ram { ram_at } else { 0 };
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let page = libc::mmap(core::ptr::null_mut(), kStatePage as usize, rw, libc::MAP_SHARED, fd, at as libc::off_t);
+        if page != libc::MAP_FAILED {
+            change_all_uses(&*page.cast::<u8>().add(kStUseCount as usize).cast::<AtomicU64>(), uses, false);
+            libc::munmap(page, kStatePage as usize);
+        }
+        if !in_ram {
+            libc::close(fd);
+        }
+    }
+}
+
 fn release_ref(id: u32, client: Option<c_int>) {
     let mut gone = false;
     let mut in_ram = false;
     let mut on_gpu = false;
 
-    {
+    loop {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
         if let Some(slot) = find_slot(&t.data, id) {
+            if client.is_some_and(|task| t.clients.refs[task as usize][slot] == 0) {
+                return;
+            }
+            // Uses go first, while the reference that is being given back still holds the surface. With the last one of
+            // all, the count goes with the surface.
+            let uses = t.clients.uses_due(client, slot);
+            if uses != 0 && t.data.s[slot].refs > 1 {
+                let (in_ram, ram_at) = (t.data.s[slot].in_ram, t.data.s[slot].ram_at);
+                let _deferred = shm::defer_exit();
+                drop(_h);
+                return_uses(id, in_ram, ram_at, uses);
+                continue;
+            }
             if client.is_some_and(|task| !t.clients.remove(task, slot)) {
                 return;
             }
@@ -1380,6 +1480,7 @@ fn release_ref(id: u32, client: Option<c_int>) {
                 }
             }
         }
+        break;
     }
     if !gone {
         return;
@@ -1923,25 +2024,36 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
     let not_found = kIOReturnNotFound as u32 as u64;
     match index {
         0 | 1 => {
-            // increment / decrement the global use count (id, category)
-            let mut l = Local::default();
-            if !local(id, &mut l) {
-                return not_found;
+            // One use more / fewer (id, category), which IOSurfaceIsInUse reads. A program takes back its own uses only,
+            // so nothing takes another's or goes below 0 (which makes IOSurfaceIsInUse stuck true).
+            let category = p[1] as u32;
+            // Held to the end: another thread's last release would unmap the surface, and the next one could get its
+            // address.
+            let _local = local_hold();
+            let Some(l) = locals().get(&id).filter(|l| l.refs > 0) else { return not_found };
+            if category > 1 {
+                return 0;
             }
-            // SAFETY: the state page of this process's mapping.
-            let n = unsafe { &*((l.addr + kStUseCount) as *const AtomicU64) };
+            // SAFETY: the state page of this process's mapping, which the lock keeps.
+            let all = unsafe { &*((l.addr + kStUseCount) as *const AtomicU64) };
+            let t = table();
+            let _h = shm::Hold::new(&t.lock);
+            let task = ipc::current_task();
+            let Some(slot) = find_slot(&t.data, id) else { return not_found };
+            if t.clients.refs[task as usize][slot] == 0 {
+                return not_found; // it let go: only a request to the GPU's host has it mapped
+            }
+            // Killed between the two, it leaves a use behind, and takes no other's.
             if index == 0 {
-                n.fetch_add(1, Ordering::SeqCst);
-            } else {
-                // Saturating atomic decrement: concurrent decrements across SpringBoard/backboardd
-                // must never underflow kStUseCount to u64::MAX (which makes IOSurfaceIsInUse stuck true).
-                let mut cur = n.load(Ordering::SeqCst);
-                while cur != 0 {
-                    match n.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
-                        Ok(_) => break,
-                        Err(next) => cur = next,
-                    }
-                }
+                change_uses(all, category, true, 1);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                t.clients.using[task as usize] = true;
+                change_uses(&t.clients.uses[task as usize][slot], category, true, 1);
+            } else if t.clients.using[task as usize]
+                && change_uses(&t.clients.uses[task as usize][slot], category, false, 1) != 0
+            {
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                change_uses(all, category, false, 1);
             }
             0
         }
@@ -2726,6 +2838,81 @@ mod tests {
         ipc::task_destroy(next, 3);
         assert!(find_slot(&table().data, id).is_none());
         assert_eq!(table().data.ram_holes[0], RamHole { start: 0, len: total });
+    }
+
+    /// A player that is killed with a frame on the screen: the pool that the frame is of would never give it out again.
+    #[test]
+    fn a_program_takes_its_uses_along() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
+        const SECOND: u64 = 1 << 32;
+        let parent = ipc::current_task();
+        let id = 0x7fff_ff05;
+        // A surface with a file of its own, as without the GPU's host.
+        let mut f = [0u8; path::kMax + 64];
+        file_of(id, &mut f);
+        let name = core::ffi::CStr::from_bytes_until_nul(&f).unwrap().to_str().unwrap();
+        std::fs::create_dir_all(std::path::Path::new(name).parent().unwrap()).unwrap();
+        std::fs::write(name, vec![0u8; kStatePage as usize]).unwrap();
+        let file = std::fs::File::options().read(true).write(true).open(name).unwrap();
+        // SAFETY: a shared mapping of the file's only page, for the test's life.
+        let base = unsafe {
+            let rw = libc::PROT_READ | libc::PROT_WRITE;
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+            libc::mmap(core::ptr::null_mut(), kStatePage as usize, rw, libc::MAP_SHARED, fd, 0)
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let slot = fixture(id, 2, base as u64);
+        table().data.s[slot].in_ram = false;
+        // SAFETY: the mapping just made.
+        let count = || unsafe { &*((base as u64 + kStUseCount) as *const AtomicU64) }.load(Ordering::SeqCst);
+        let call = |index, category| trap(index, &[u64::from(id), category, 0]);
+
+        // A category in each half, and no more taken back than added.
+        assert_eq!((call(0, 1), count()), (0, SECOND));
+        assert_eq!((call(1, 0), count()), (0, SECOND), "not a use of the other category");
+        assert_eq!((call(1, 1), count()), (0, 0));
+        assert_eq!((call(0, 2), count()), (0, 0), "there are two");
+        assert_eq!((call(0, 0), count()), (0, 1));
+
+        // Another program with three uses and two references, which ends.
+        let child = ipc::task_create_for_spawn(2, parent);
+        let uses = |task: c_int, n: u64| {
+            let c = &mut table().clients;
+            c.add(task, slot, 2);
+            c.using[task as usize] = true;
+            c.uses[task as usize][slot].store(n, Ordering::SeqCst);
+            table().data.s[slot].refs += 2;
+            // SAFETY: as above.
+            unsafe { &*((base as u64 + kStUseCount) as *const AtomicU64) }.fetch_add(n, Ordering::SeqCst);
+        };
+        uses(child, 2 + SECOND);
+        assert_eq!(count(), 3 + SECOND);
+        ipc::task_destroy(child, 2);
+        assert_eq!((count(), table().data.s[slot].refs), (1, 2), "the living program still uses it");
+        assert!(!table().clients.using[child as usize]);
+
+        // One that lets go by itself: with its last reference, not before.
+        let other = ipc::task_create_for_spawn(3, parent);
+        uses(other, 1);
+        release_ref(id, Some(other));
+        assert_eq!((count(), table().data.s[slot].refs), (2, 3));
+        release_ref(id, Some(other));
+        assert_eq!((count(), table().data.s[slot].refs), (1, 2));
+        release_ref(id, Some(other)); // none left: no one else's
+        assert_eq!((count(), table().data.s[slot].refs), (1, 2));
+        ipc::task_destroy(other, 3);
+
+        drop_global(id);
+        assert_eq!(count(), 1);
+        drop_global(id);
+        assert!(find_slot(&table().data, id).is_none() && !std::path::Path::new(name).exists());
+        assert_eq!(table().clients.uses[parent as usize][slot].load(Ordering::SeqCst), 0);
+        locals().remove(&id);
+        // SAFETY: the test's own mapping.
+        unsafe { libc::munmap(base, kStatePage as usize) };
     }
 
     fn fixture(id: u32, refs: i32, addr: u64) -> usize {
