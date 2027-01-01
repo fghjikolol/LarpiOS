@@ -3346,6 +3346,8 @@ fn session_flag_opt(conf: &str, key: &str) -> Result<Option<bool>> {
 }
 
 const ISLAND_LIB: &str = "/usr/local/lib/liboneios-ultra-island.dylib";
+/// In SpringBoard's job: the library came with the preparation of a phone of [`island_by_default`].
+const ISLAND_AUTO: &str = "ONEIOS_ISLAND_AUTO";
 const ONEIOS_APP_BUNDLE_ID: &str = "org.oneios.ControlCenter";
 const ONEIOS_APP_ROOT_REL: &str = "Applications/OneiOS.app";
 const CACHE_UUID_READ: &str = r#"C=/data/local/tmp/oneios/ikernel-root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
@@ -3611,6 +3613,27 @@ fn home_grid_model(model: &str) -> bool {
     model.starts_with("SM-S928") || model == "Mi A3"
 }
 
+/// A phone on which the Island page of the OneiOS app works without a manual installation of the library, and whose
+/// idle Dynamic Island is always there ([`island_always`]).
+fn island_by_default(model: &str) -> bool {
+    model.starts_with("SM-S931")
+}
+
+/// `ikernel-island=auto|activities|always`: whether the idle Dynamic Island is drawn. Its black is a gain map of Apple's
+/// display, which this panel does not get, so that nothing was there without an activity. None: as the root has it.
+fn island_always(conf: &str, model: &str) -> Result<Option<bool>> {
+    let mut choice = None;
+    for value in conf.lines().filter_map(|line| line.trim_ascii().strip_prefix("ikernel-island=")) {
+        choice = match value {
+            "auto" => None,
+            "always" => Some(true),
+            "activities" => Some(false),
+            _ => bail!("xnuhost.conf: invalid ikernel-island value {value:?}"),
+        };
+    }
+    Ok(choice.or(island_by_default(model).then_some(true)))
+}
+
 // A runtime may supply the same signed helper for the Home grid alone.
 // Never take ownership of a user's separately installed Island or preferences.
 fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<Vec<u8>>> {
@@ -3639,11 +3662,13 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
         .map(|v| v.as_string().context("SpringBoard DYLD_INSERT_LIBRARIES must be a string"))
         .transpose()?
         .unwrap_or_default();
-    let managed = env.get("ONEIOS_HOME_GRID_ONLY").and_then(|v| v.as_string()) == Some("1");
+    let managed = ["ONEIOS_HOME_GRID_ONLY", ISLAND_AUTO]
+        .iter()
+        .any(|name| env.get(name).and_then(|v| v.as_string()) == Some("1"));
     let model = match install {
         IslandInstall::Manual(model) => Some(model),
         IslandInstall::Home { model, installed } => {
-            let eligible = model.filter(|m| home_grid_model(m));
+            let eligible = model.filter(|m| home_grid_model(m) || island_by_default(m));
             if !managed
                 && (eligible.is_none()
                     || installed
@@ -3672,10 +3697,17 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
     } else {
         env.remove("ONEIOS_ULTRA_MODEL");
     }
-    if matches!(install, IslandInstall::Home { .. }) {
+    if matches!(install, IslandInstall::Home { .. }) && model.is_some_and(island_by_default) {
+        // The whole library, with its settings. This marks it as ours, to take away again.
+        env.insert(ISLAND_AUTO.into(), s("1"));
+        env.remove("ONEIOS_HOME_GRID_ONLY");
+        env.remove("ONEIOS_HOME_GRID");
+    } else if matches!(install, IslandInstall::Home { .. }) {
+        env.remove(ISLAND_AUTO);
         env.insert("ONEIOS_HOME_GRID_ONLY".into(), s("1"));
         env.insert("ONEIOS_HOME_GRID".into(), s(if model.is_some() { "1" } else { "0" }));
     } else if managed {
+        env.remove(ISLAND_AUTO);
         env.remove("ONEIOS_HOME_GRID_ONLY");
     }
     marshal_binary(&plist).map(Some).map_err(|e| anyhow!("encoding launchd.plist: {e}"))
@@ -5282,6 +5314,32 @@ esac
         let stock = home(&active, None, true).unwrap();
         check(&stock, "/other", "0");
         assert_eq!(home(&stock, model, true).unwrap(), active);
+        // The base S25 gets the whole library with its settings, and gives it back as well.
+        let env_of = |bytes: &[u8]| {
+            let plist = unmarshal(bytes).unwrap();
+            let jobs = plist.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+            jobs["sb"].as_dictionary().unwrap()["EnvironmentVariables"].as_dictionary().unwrap().clone()
+        };
+        let small = home(&original, Some("SM-S931B"), false).unwrap();
+        let env = env_of(&small);
+        assert_eq!(env[key], s(&format!("/other:{ISLAND_LIB}")));
+        assert_eq!((&env["ONEIOS_ULTRA_MODEL"], &env[ISLAND_AUTO]), (&s("SM-S931B"), &s("1")));
+        assert!(!env.contains_key("ONEIOS_HOME_GRID_ONLY") && !env.contains_key("ONEIOS_HOME_GRID"));
+        assert_eq!(home(&small, Some("SM-S931B"), true).unwrap(), small);
+        let gone = env_of(&home(&small, None, true).unwrap());
+        assert!(
+            gone[key] == s("/other") && !gone.contains_key(ISLAND_AUTO) && !gone.contains_key("ONEIOS_ULTRA_MODEL")
+        );
+        for (conf, model, want) in [
+            ("", "SM-S931B", Some(true)),
+            ("ikernel-island=auto", "SM-S931U1", Some(true)),
+            ("ikernel-island=activities", "SM-S931B", Some(false)),
+            ("", "SM-S928B", None),
+            ("ikernel-island=activities\nikernel-island=always", "SM-S928B", Some(true)),
+        ] {
+            assert_eq!(island_always(conf, model).unwrap(), want, "{conf} {model}");
+        }
+        assert!(island_always("ikernel-island=1", "SM-S931B").is_err());
         assert!(session_flag("", "ikernel-home-grid", true).unwrap());
         assert!(session_flag("ikernel-home-grid=2", "ikernel-home-grid", true).is_err());
         assert!(!session_flag("ikernel-home-grid=1\nikernel-home-grid=0", "ikernel-home-grid", true).unwrap());

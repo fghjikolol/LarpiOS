@@ -9,10 +9,15 @@ static double clamp(double value, double lo, double hi)
     return fmax(lo, fmin(value, hi));
 }
 
+bool ultra_island_small_phone(const char *model)
+{
+    return model && strncmp(model, "SM-S931", 7) == 0;
+}
+
 bool ultra_island_supported_model(const char *model)
 {
-    return model && (strncmp(model, "SM-S928", 7) == 0 ||
-        strncmp(model, "SM-S938", 7) == 0 || strncmp(model, "SM-S948", 7) == 0);
+    return model && (strncmp(model, "SM-S928", 7) == 0 || strncmp(model, "SM-S938", 7) == 0 ||
+        strncmp(model, "SM-S948", 7) == 0 || ultra_island_small_phone(model));
 }
 
 bool ultra_home_grid_enabled(const char *model, const char *enabled)
@@ -40,8 +45,11 @@ double ultra_home_grid_expansion(double width, double height, unsigned long colu
     return fmin(left, right) > expansion ? expansion : 0;
 }
 
-ultra_island_rect ultra_island_cutout(double width, double height)
+ultra_island_rect ultra_island_cutout(double width, double height, bool small_phone)
 {
+    /* An estimate for the base S25: the Ultra's lens in millimeters, at 65 mm for 360 points, and 1 point of room. */
+    if (small_phone && fabs(width - 360.0) <= 2.0 && fabs(height - 780.0) <= 2.0)
+        return (ultra_island_rect){(width - 20.0) * 0.5, 5.0, 20.0, 20.0};
     /* SM-S938U survey in s25u-ui, with the same QHD+ geometry on SM-S928.
      * Smaller tiers scale the physical lens. SM-S948 uses this family profile. */
     double ratio;
@@ -63,7 +71,7 @@ ultra_island_layout ultra_island_compute(double width, double height, ultra_isla
     double alpha, bool active, ultra_island_preferences preferences)
 {
     ultra_island_layout result = {stock, alpha};
-    ultra_island_rect lens = ultra_island_cutout(width, height);
+    ultra_island_rect lens = ultra_island_cutout(width, height, preferences.small_phone);
     if (lens.width == 0.0 || preferences.mode == ULTRA_ISLAND_STANDARD)
         return result;
 

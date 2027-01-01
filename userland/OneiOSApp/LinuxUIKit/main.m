@@ -2395,6 +2395,23 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 /* Ultra Island Geometry Math + Live Bezel Preview View (Island Tab)          */
 /* -------------------------------------------------------------------------- */
 
+/* The phone that the preview draws: its width in points and its front camera, as in ultra_island_geometry.c. */
+typedef struct {
+    double screenW;
+    double lensY;
+    double lensD;
+    double lowestOffset;
+    BOOL small;
+} OneiOSIslandPhone;
+
+/* The base Galaxy S25. Its Island starts out as on an iPhone. */
+static OneiOSIslandPhone oneios_island_phone(void) {
+    NSString *device = as_string([OneiOSTelemetryStore sharedStore].snapshot[@"device"]);
+    if ([device containsString:@"SM-S931"])
+        return (OneiOSIslandPhone){ 360.0, 5.0, 20.0, -6.0, YES };
+    return (OneiOSIslandPhone){ 480.0, 6.7, 23.0, -4.3, NO };
+}
+
 typedef struct {
     double width;
     double height;
@@ -2407,14 +2424,15 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                                                 double compactScale,
                                                                 BOOL hideActive,
                                                                 BOOL previewActive) {
-    /* Exact S24 Ultra 480x1040 pt geometry matching userland/ultra-island/ultra_island_geometry.c */
+    /* The geometry of userland/ultra-island/ultra_island_geometry.c */
+    const OneiOSIslandPhone phone = oneios_island_phone();
     const double stockW = 126.0;
     const double stockH = 37.0;
     const double stockY = 11.0;
     const double activeW = 248.0;
     const double activeH = 52.0;
-    const double lensY = 6.7;
-    const double lensD = 23.0;
+    const double lensY = phone.lensY;
+    const double lensD = phone.lensD;
 
     if ([mode isEqualToString:@"standard"]) {
         return (OneiOSIslandPreviewMetrics){
@@ -2440,7 +2458,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     double scale = fmin(fmax(compactScale, 0.30), 1.0);
     double top = fmin(fmax(stockY + topOffsetPt, 0.0), lensY);
     double h = fmax((previewActive ? activeH : stockH) * scale, fmax(24.0, lensY + lensD - top));
-    double w = fmin(fmax((previewActive ? activeW : stockW) * scale, h), 480.0);
+    double w = fmin(fmax((previewActive ? activeW : stockW) * scale, h), phone.screenW);
     return (OneiOSIslandPreviewMetrics){ w, h, top, YES };
 }
 
@@ -2499,8 +2517,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     CGGradientRelease(grad);
     CGColorSpaceRelease(cs);
 
-    /* Scale S24 Ultra 480 pt width cleanly into bezel width */
-    CGFloat screenScale = bezel.size.width / 480.0;
+    /* Scale the phone's width cleanly into bezel width */
+    const OneiOSIslandPhone phone = oneios_island_phone();
+    CGFloat screenScale = bezel.size.width / phone.screenW;
     CGFloat cx = CGRectGetMidX(bezel);
     CGFloat topOrigin = CGRectGetMinY(bezel);
 
@@ -2546,9 +2565,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         }
     }
 
-    /* Reference S24 Ultra physical camera punch-hole lens ring (23 pt @ y = 6.7 pt) */
-    CGFloat holeDia = (CGFloat)(23.0 * screenScale);
-    CGFloat holeTop = topOrigin + (CGFloat)(6.7 * screenScale);
+    /* Reference physical camera punch-hole lens ring */
+    CGFloat holeDia = (CGFloat)(phone.lensD * screenScale);
+    CGFloat holeTop = topOrigin + (CGFloat)(phone.lensY * screenScale);
     CGRect holeRect = CGRectMake(cx - holeDia * 0.5, holeTop, holeDia, holeDia);
 
     /* Subtle dark optical lens center */
@@ -2748,7 +2767,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _offsetCell = [[OneiOSSliderCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _offsetCell.titleLabel.text = @"Top Offset";
     _offsetCell.slider.minimumValue = -11.0f;
-    _offsetCell.slider.maximumValue = -4.3f;
+    _offsetCell.slider.maximumValue = (float)oneios_island_phone().lowestOffset;
     _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
     [_offsetCell.slider addTarget:self action:@selector(onOffsetChanged:) forControlEvents:UIControlEventValueChanged];
     [_offsetCell.slider addTarget:self
@@ -2850,7 +2869,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 - (void)loadPreferences {
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:kOneiOSIslandPlistPath];
     _loadedPreferences = plist ?: @{};
-    NSString *mode = as_string(plist[@"mode"]) ?: @"punch_dot";
+    BOOL small = oneios_island_phone().small;
+    NSString *mode = as_string(plist[@"mode"]) ?: (small ? @"standard" : @"punch_dot");
     if ([mode isEqualToString:@"off"]) {
         _modeControl.selectedSegmentIndex = 1;
     } else if ([mode isEqualToString:@"standard"]) {
@@ -2877,7 +2897,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
     _statusText = plist
         ? @"Loaded your saved Island settings."
-        : @"Using Galaxy S24 Ultra defaults (plist created on first change).";
+        : (small ? @"As on an iPhone. Nothing is saved yet."
+                 : @"Using Galaxy S24 Ultra defaults (plist created on first change).");
 }
 
 - (void)onPreviewToggleChanged {
@@ -2929,12 +2950,14 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [self savePreferencesForPreview:NO];
 }
 
-- (void)resetS24UltraPreset {
+/* On the base S25 the pill in full size, moved up until the front camera is inside it. */
+- (void)applyPhonePreset {
+    OneiOSIslandPhone phone = oneios_island_phone();
     _modeControl.selectedSegmentIndex = 0;
-    _topOffset = kUltraDefaultTopOffset;
-    _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
-    _compactScale = kUltraDefaultCompactScale;
-    _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
+    _topOffset = phone.small ? phone.lowestOffset : kUltraDefaultTopOffset;
+    _offsetCell.slider.value = (float)_topOffset;
+    _compactScale = phone.small ? 1.0 : kUltraDefaultCompactScale;
+    _scaleCell.slider.value = (float)_compactScale;
     _expandSwitch.on = YES;
     _previewActiveSwitch.on = NO;
     [self onPrefsChangedImmediate];
@@ -3045,7 +3068,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == 1) {
-        return @"Vertical offset stays bounded so the compact pill always covers the S24 Ultra front camera lens.";
+        return oneios_island_phone().small
+            ? @"For Punch Dot. The pill always covers the front camera."
+            : @"Vertical offset stays bounded so the compact pill always covers the S24 Ultra front camera lens.";
     }
     if (section == 2) {
         return _statusText;
@@ -3105,7 +3130,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
     }
     if (indexPath.row == 0) {
-        cell.textLabel.text = @"Reset to S24 Ultra Default";
+        cell.textLabel.text = oneios_island_phone().small ? @"Full Size Around the Camera" : @"Reset to S24 Ultra Default";
         cell.textLabel.textColor = UIColor.systemBlueColor;
         cell.imageView.image = oneios_symbol(@"arrow.counterclockwise", UIImageSymbolScaleMedium);
         cell.imageView.tintColor = UIColor.systemBlueColor;
@@ -3124,7 +3149,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != 2) return;
     if (indexPath.row == 0) {
-        [self resetS24UltraPreset];
+        [self applyPhonePreset];
     } else if (indexPath.row == 1) {
         [self applyStockPreset];
     }

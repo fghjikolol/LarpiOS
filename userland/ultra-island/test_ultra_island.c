@@ -6,7 +6,7 @@
 #include <stdio.h>
 
 static const ultra_island_preferences compact = {
-    ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false,
+    ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false, false,
 };
 
 static void same(double a, double b)
@@ -36,6 +36,9 @@ static void test_models(void)
     assert(ultra_island_supported_model("SM-S928B"));
     assert(ultra_island_supported_model("SM-S938U"));
     assert(ultra_island_supported_model("SM-S948B"));
+    assert(ultra_island_supported_model("SM-S931B") && ultra_island_small_phone("SM-S931U1"));
+    assert(!ultra_island_small_phone("SM-S938B") && !ultra_island_small_phone(NULL));
+    assert(!ultra_home_grid_enabled("SM-S931B", "1"));
     assert(!ultra_island_supported_model("SM-S942U1"));
     assert(!ultra_island_supported_model("iPhone18,2"));
     assert(!ultra_island_supported_model(NULL));
@@ -82,7 +85,7 @@ static void test_home_grid(void)
 static void test_default_layout(void)
 {
     ultra_island_rect stock = {180, 12, 120, 36};
-    ultra_island_rect lens = ultra_island_cutout(480, 1040);
+    ultra_island_rect lens = ultra_island_cutout(480, 1040, false);
     same(lens.y, 6.7);
     same(lens.width, 23);
     ultra_island_layout result = ultra_island_compute(480, 1040, stock, 0.7, false, compact);
@@ -100,9 +103,9 @@ static void test_tiers_and_clamps(void)
         double width = widths[i];
         double height = heights[i];
         ultra_island_rect stock = {(width - 120) / 2, 13, 120, 38};
-        ultra_island_rect lens = ultra_island_cutout(width, height);
-        ultra_island_preferences low = {ULTRA_ISLAND_PUNCH_DOT, -1000, -2, false};
-        ultra_island_preferences high = {ULTRA_ISLAND_PUNCH_DOT, 1000, 2, false};
+        ultra_island_rect lens = ultra_island_cutout(width, height, false);
+        ultra_island_preferences low = {ULTRA_ISLAND_PUNCH_DOT, -1000, -2, false, false};
+        ultra_island_preferences high = {ULTRA_ISLAND_PUNCH_DOT, 1000, 2, false, false};
         ultra_island_rect small = ultra_island_compute(width, height, stock, 1, false, low).frame;
         ultra_island_rect big = ultra_island_compute(width, height, stock, 1, false, high).frame;
         same(small.width, 36);
@@ -113,11 +116,35 @@ static void test_tiers_and_clamps(void)
     }
 }
 
+/* The base S25: untouched until asked, and then the pill covers its lens in every position, also in full size. */
+static void test_small_phone(void)
+{
+    ultra_island_rect stock = {117.3, 11, 125.4, 36.7};
+    ultra_island_rect lens = ultra_island_cutout(360, 780, true);
+    ultra_island_preferences prefs = {ULTRA_ISLAND_STANDARD, -6, 1, false, true};
+    assert(lens.width > ultra_island_cutout(360, 780, false).width);
+    stock_frame(ultra_island_compute(360, 780, stock, 1, false, prefs), stock, 1);
+    prefs.mode = ULTRA_ISLAND_PUNCH_DOT;
+    ultra_island_rect full = ultra_island_compute(360, 780, stock, 1, false, prefs).frame;
+    same(full.width, stock.width);
+    same(full.y, 5);
+    covers(full, lens, 360);
+    for (double offset = -11; offset <= 0; offset += 0.5)
+        for (double scale = 0.3; scale <= 1; scale += 0.1) {
+            prefs.top_offset_pt = offset;
+            prefs.compact_scale = scale;
+            covers(ultra_island_compute(360, 780, stock, 1, false, prefs).frame, lens, 360);
+        }
+    /* An Ultra with the same number of points keeps its own numbers. */
+    prefs.small_phone = false;
+    assert(ultra_island_compute(360, 780, stock, 1, false, prefs).frame.y > 5);
+}
+
 static void test_modes_and_activity(void)
 {
     ultra_island_rect stock = {180, 12, 120, 36};
-    ultra_island_preferences off = {ULTRA_ISLAND_OFF, -5.5, 0.5, false};
-    ultra_island_preferences standard = {ULTRA_ISLAND_STANDARD, -5.5, 0.5, true};
+    ultra_island_preferences off = {ULTRA_ISLAND_OFF, -5.5, 0.5, false, false};
+    ultra_island_preferences standard = {ULTRA_ISLAND_STANDARD, -5.5, 0.5, true, false};
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, false, standard), stock, 0.8);
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, false, off), stock, 0);
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, true, off), stock, 0.8);
@@ -126,7 +153,7 @@ static void test_modes_and_activity(void)
     keep_compact.hide_active = true;
     ultra_island_layout compact_active = ultra_island_compute(480, 1040, stock, 0.8, true, keep_compact);
     same(compact_active.frame.width, 60);
-    covers(compact_active.frame, ultra_island_cutout(480, 1040), 480);
+    covers(compact_active.frame, ultra_island_cutout(480, 1040, false), 480);
     same(compact_active.alpha, 0.8);
     off.hide_active = true;
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, true, off), stock, 0);
@@ -137,7 +164,7 @@ static void test_modes_and_activity(void)
 static void test_nonfinite_preferences(void)
 {
     ultra_island_rect stock = {180, 12, 120, 36};
-    ultra_island_preferences invalid = {ULTRA_ISLAND_PUNCH_DOT, NAN, INFINITY, false};
+    ultra_island_preferences invalid = {ULTRA_ISLAND_PUNCH_DOT, NAN, INFINITY, false, false};
     ultra_island_layout expected = ultra_island_compute(480, 1040, stock, 1, false, compact);
     stock_frame(ultra_island_compute(480, 1040, stock, 1, false, invalid), expected.frame, 1);
 }
@@ -146,7 +173,7 @@ static void test_slider_travel_and_curtains(void)
 {
     const ultra_island_rect stock = {177, 11, 126, 37};
     const ultra_island_rect other = {177, 13, 126, 37};
-    ultra_island_rect lens = ultra_island_cutout(480, 1040);
+    ultra_island_rect lens = ultra_island_cutout(480, 1040, false);
     ultra_island_preferences prefs = compact;
     for (int tenth = -110; tenth <= -43; ++tenth) {
         prefs.top_offset_pt = tenth / 10.0;
@@ -172,9 +199,10 @@ int main(void)
     test_home_grid();
     test_default_layout();
     test_tiers_and_clamps();
+    test_small_phone();
     test_modes_and_activity();
     test_nonfinite_preferences();
     test_slider_travel_and_curtains();
-    puts("ultra-island geometry: 7 tests passed");
+    puts("ultra-island geometry: 8 tests passed");
     return 0;
 }

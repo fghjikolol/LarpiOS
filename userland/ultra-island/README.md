@@ -1,9 +1,26 @@
 # Ultra Dynamic Island for iKernel
 
 The SpringBoard dylib aligns the idle Island with the Samsung Ultra front camera. The constructor requires
-the SpringBoard bundle identifier and a supported `ONEIOS_ULTRA_MODEL` (`SM-S928*`, `SM-S938*` or
-`SM-S948*`). The 480 × 1040 pt portrait profile models a 23 pt lens at y=6.7 pt. The 440 pt and
+the SpringBoard bundle identifier and a supported `ONEIOS_ULTRA_MODEL` (`SM-S928*`, `SM-S938*`,
+`SM-S948*` or `SM-S931*`). The 480 × 1040 pt portrait profile models a 23 pt lens at y=6.7 pt. The 440 pt and
 360 pt tiers scale the lens. S26 Ultra uses the same family profile pending a phone measurement.
+
+## Base Galaxy S25
+
+`SM-S931*` gets the whole library with the preparation of the next switch, without a manual installation
+(`ONEIOS_ISLAND_AUTO=1` in SpringBoard's job marks it as the preparation's own). Without a saved choice it stays in
+Standard, so the Island looks as on an iPhone. A mode that was saved while the page had no effect is set to Standard
+once, when the library comes; the other values stay.
+
+An iPhone's idle Island is black because of its display's gain map, which this panel does not get: without an activity
+nothing was there. SpringBoard can draw that black itself (`SBAlwaysRenderSystemApertureFillOnGPU` in its managed
+preferences, as in [iDroid #3501](https://github.com/tiann/iDroid/pull/3501)), and the preparation asks for it.
+`ikernel-island=activities` in `xnuhost.conf`, or **Dynamic Island** in the Android app's switches, takes both away at the
+next switch; `always` gives the black pill to another phone as well, without the library.
+
+The lens at 360 × 780 pt is 20 pt wide at y=5 pt. That is an estimate: the Ultra's lens in millimeters on a panel 65 mm
+wide, with a point of room. On the page **Full Size Around the Camera** moves the full pill up until the lens is inside it.
+Host-tested, not booted.
 
 ## SpringBoard layout
 
@@ -71,7 +88,7 @@ preserves the user's compact settings. Reset to S24 Ultra Default restores the c
 
 | Key | Default | Effect |
 |---|---|---|
-| `mode` | `punch_dot` | Compact when idle. `off` hides the idle pill. `standard` restores stock geometry and opacity. |
+| `mode` | `punch_dot`; `standard` on `SM-S931*` | Compact when idle. `off` hides the idle pill. `standard` restores stock geometry and opacity. |
 | `topOffsetPt` | `-5.5` | Offset from the 11 pt reference top. The slider spans −11.0 to −4.3 pt, giving 0 to 6.7 pt of travel on the 480 pt tier. |
 | `compactScale` | `0.50` | Scale stock dimensions by 0.30–1.0. Height is at least 24 pt and grows as needed to cover the lens. |
 | `hideActive` | `false` | Inverse of Expand for Live Activities. When set, `punch_dot` keeps activities compact and `off` hides them. Privacy indicators keep stock layout. |

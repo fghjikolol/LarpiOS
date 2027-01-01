@@ -3044,7 +3044,8 @@ corrects the compact Home grid without changing Island preferences.
 Use `oneios-tool phone conf set ikernel-home-grid=0` to opt out or
 `oneios-tool phone conf unset ikernel-home-grid` to restore automatic selection.
 The change takes effect at the next V54 switch. A separately installed Island
-library remains owner-managed.
+library remains owner-managed. On SM-S931 the preparation installs the whole helper and has
+SpringBoard draw the idle Dynamic Island; `ikernel-island=activities` turns both off.
 An older prebuilt with none of them requires the guest build tools. Manual
 `sync-v54` remains available for development and optional Island controls.
 For S26 Ultra native cellular, run `prepare-v54` after a full sync: the sync

@@ -759,6 +759,19 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         part: "ikernel",
         line: false,
+        auto: Some("always on the base Galaxy S25."),
+        ..text(
+            conf("ikernel-island", Kind::Choice(&["auto", "activities", "always"]), "auto", None),
+            "Display",
+            "Dynamic Island",
+            "always: the black pill stays on the screen, as on an iPhone. activities: it is there only while something \
+             runs in it. From the next start of iOS. Its place and size are in the OneiOS app in iOS, under Island.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
         ..text(
             conf("ikernel-hdr", BOOL, "0", None),
             "iKernel",

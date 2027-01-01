@@ -3785,6 +3785,9 @@ before takeover. It defaults to enabled for the [S24 Ultra Home grid](../userlan
 Setting it to `0` keeps the stock layout. It does not change panel resolution,
 refresh rate, display scale or the artwork subtype.
 
+`ikernel-island=auto|activities|always` (`auto`: `always` on the base S25, elsewhere as the root has it) is read there
+too. `always` has SpringBoard draw the [idle Dynamic Island](../userland/ultra-island/README.md#base-galaxy-s25).
+
 For the custom GPU driver, xnuhost supplies `IKERNEL_SCANOUT_UBWC=1`
 when the environment has no override and `ikernel-scanout-ubwc` is on.
 Setting `ikernel-scanout-ubwc=0` forces linear allocation. Other models

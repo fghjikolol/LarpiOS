@@ -299,6 +299,9 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// ikernel-island=auto|activities|always (auto: always on the base S25): whether the idle Dynamic Island is drawn.
+    /// Consumed by V54 guest preparation before takeover.
+    pub island: String,
     /// Preserve native island traits unless the profile selects a conventional notch.
     pub dynamic_island: bool,
     /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
@@ -347,6 +350,7 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-island",
     "ikernel-dynamic-island",
     "ikernel-turnip-uncompressed",
     "ikernel-refresh-source",
@@ -385,6 +389,7 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            island: "auto".to_owned(),
             dynamic_island: true,
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
@@ -500,6 +505,12 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-island" => {
+                if !matches!(value, "auto" | "activities" | "always") {
+                    return Err(KeyError::Bad);
+                }
+                self.island = value.to_owned();
+            }
             "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
             "ikernel-turnip-uncompressed" => self.turnip_uncompressed = parse_bool(value)?,
             "ikernel-refresh-source" => {
@@ -575,6 +586,7 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-island" => self.island.clone_from(&lower.island),
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
@@ -1354,6 +1366,10 @@ mod tests {
         assert_eq!(s.set("ikernel-swap-release", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-swap-pacing", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-home-grid", "2"), Err(KeyError::Bad));
+        assert!(s.island == "auto" && s.set("ikernel-island", "1") == Err(KeyError::Bad));
+        let mut pill = Settings::default();
+        pill.set("ikernel-island", "always").unwrap();
+        assert_eq!(pill.island, "always");
         assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-deadline-submit", ""), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-scanout-ubwc", "auto"), Err(KeyError::Bad));

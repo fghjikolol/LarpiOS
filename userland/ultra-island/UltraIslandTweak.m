@@ -62,6 +62,7 @@ static NSHashTable<UIViewController *> *controllers;
 static UIViewController *layoutController;
 static OneiOSIslandTargets targets;
 static BOOL reportedCompact;
+static BOOL smallPhone;
 static ultra_island_preferences preferences;
 static char stateKey, apertureKey;
 static int notifyToken = NOTIFY_TOKEN_INVALID;
@@ -414,13 +415,16 @@ static void reloadPreferences(NSString *source)
     NSError *readErr = nil;
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:url error:&readErr];
     preferences = (ultra_island_preferences){
-        ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false,
+        smallPhone ? ULTRA_ISLAND_STANDARD : ULTRA_ISLAND_PUNCH_DOT,
+        ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false, smallPhone,
     };
     id mode = plist[@"mode"];
     if ([mode isEqual:@"off"])
         preferences.mode = ULTRA_ISLAND_OFF;
     else if ([mode isEqual:@"standard"])
         preferences.mode = ULTRA_ISLAND_STANDARD;
+    else if ([mode isEqual:@"punch_dot"])
+        preferences.mode = ULTRA_ISLAND_PUNCH_DOT;
     NSNumber *offset = plist[@"topOffsetPt"];
     NSNumber *scale = plist[@"compactScale"];
     NSNumber *hideActive = plist[@"hideActive"];
@@ -682,6 +686,7 @@ static void initialize(void)
                 bundleId, model ? model : "(unset)");
             return;
         }
+        smallPhone = ultra_island_small_phone(model);
         if (ultra_home_grid_enabled(model, getenv("ONEIOS_HOME_GRID")))
             installHomeGrid();
         const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");

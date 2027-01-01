@@ -3,9 +3,9 @@
 //! known V54 default root or a verified upgrade candidate.
 
 use super::super::{
-    airplay_clock_default, camera_lens_map, current_cellular_host, load_sync_identity_profile,
-    pin_bundle_in_icon_state, sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, AUTH_HELPERS,
-    CAMERA_PREFS, ONEIOS_APP_BUNDLE_ID,
+    airplay_clock_default, camera_lens_map, current_cellular_host, home_grid_model, island_always, island_by_default,
+    load_sync_identity_profile, pin_bundle_in_icon_state, sync_native_cellular_for_host, CameraLenses, CellularHost,
+    AIRPLAY_PREFS, AUTH_HELPERS, CAMERA_PREFS, ISLAND_PREFS, ONEIOS_APP_BUNDLE_ID,
 };
 use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
@@ -76,6 +76,10 @@ pub(super) struct Payload {
     modem: Option<String>,
     jailbreak: bool,
     nativemetal: bool,
+    /// Whether SpringBoard is to draw the idle Dynamic Island. None: as the root has it.
+    island: Option<bool>,
+    /// The Island library comes with this preparation, settings and all.
+    island_library: bool,
     synthesized_sums: bool,
 }
 
@@ -404,6 +408,13 @@ impl Payload {
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
+        let island = island_always(config, model)?;
+        if let Some(always) = island {
+            stamp.push_str(if always { ":island" } else { ":island-activities" });
+        }
+        let island_library = island_by_default(model)
+            && island == Some(true)
+            && files.iter().any(|(_, rel, _)| rel == pack::IKERNEL_ISLAND);
         if cellular_host.on_by_default() {
             // Migrate old roots once and refresh when the effective setting changes.
             stamp.push_str(if native_cellular { ":s25-cell-on" } else { ":s25-cell-off" });
@@ -424,6 +435,8 @@ impl Payload {
             modem,
             jailbreak,
             nativemetal,
+            island,
+            island_library,
             synthesized_sums,
         })
     }
@@ -556,6 +569,7 @@ impl Payload {
                 || rel == pack::IKERNEL_FACE_UNLOCK
                 || rel == pack::IKERNEL_INSTALLER
                 || rel == pack::IKERNEL_STATUS_BAR
+                || (self.island_library && rel == pack::IKERNEL_ISLAND)
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -569,6 +583,9 @@ impl Payload {
             }
         }
         if self.nativemetal && optional(&root.join(NATIVEMETAL_PUBLISH))?.is_none() {
+            return Ok(false);
+        }
+        if self.island.is_some_and(|always| oneios_fwprep::data::springboard_island_fill(root) != always) {
             return Ok(false);
         }
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
@@ -662,20 +679,32 @@ impl Payload {
         }
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         configure_bootstrap_jobs(&tmp.join(LAUNCHD), self.jailbreak, uicache_enabled(root, self.jailbreak)?)?;
-        let grid = tmp.join(pack::IKERNEL_ISLAND);
-        let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
-            Some(android_model()?)
+        let model = if tmp.join(pack::IKERNEL_ISLAND).is_file() {
+            let model = android_model()?;
+            let wanted = if island_by_default(&model) {
+                self.island_library
+            } else {
+                super::super::session_flag(config, "ikernel-home-grid", true)?
+            };
+            wanted.then_some(model)
         } else {
             None
         };
         let job = tmp.join(LAUNCHD);
-        let change = super::super::IslandInstall::Home {
-            model: model.as_deref(),
-            installed: optional(&root.join(pack::IKERNEL_ISLAND))?.is_some(),
-        };
+        let installed = optional(&root.join(pack::IKERNEL_ISLAND))?.is_some();
+        let change = super::super::IslandInstall::Home { model: model.as_deref(), installed };
         let layout = super::super::configure_island(&fs::read(&job)?, change)?;
-        if layout.is_none() || !model.as_deref().is_some_and(super::super::home_grid_model) {
+        if layout.is_none() || !model.as_deref().is_some_and(|m| home_grid_model(m) || island_by_default(m)) {
             updates.retain(|(path, _)| *path != pack::IKERNEL_ISLAND);
+        }
+        if self.island_library && !installed && optional(&root.join(ISLAND_PREFS))?.is_some() {
+            regular(&root.join(ISLAND_PREFS))?;
+            if let Some(prefs) = first_island_prefs(&fs::read(root.join(ISLAND_PREFS))?) {
+                let target = tmp.join(ISLAND_PREFS);
+                fs::create_dir_all(target.parent().unwrap())?;
+                fs::write(target, prefs)?;
+                updates.push((ISLAND_PREFS, 0o644));
+            }
         }
         if let Some(bytes) = layout {
             fs::write(job, bytes)?;
@@ -735,6 +764,11 @@ impl Payload {
             removals.push(SILEO_PLACED); // turned on again, it gets its place back
         }
         publish(cleanup, root, &updates, &removals)?;
+        if let Some(always) = self.island {
+            if let Err(e) = oneios_fwprep::data::sync_springboard_managed_prefs(root, true, true, always) {
+                eprintln!("iKernel: the Dynamic Island stays as it was ({e})");
+            }
+        }
         if self.cellular_host == CellularHost::S26Ultra {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
@@ -745,6 +779,19 @@ impl Payload {
         oneios_fwprep::data::seed_screen_recording(root);
         Ok(())
     }
+}
+
+/// What the Island page saved before its library was there had no effect. The first time it is, the island looks as on
+/// an iPhone, and the other values stay. None: nothing to change.
+fn first_island_prefs(saved: &[u8]) -> Option<Vec<u8>> {
+    use oneios_fwprep::plistx::{marshal_binary, s, unmarshal};
+    let mut prefs = unmarshal(saved).ok()?;
+    let values = prefs.as_dictionary_mut()?;
+    if values.get("mode").and_then(|v| v.as_string()) == Some("standard") {
+        return None;
+    }
+    values.insert("mode".into(), s("standard"));
+    marshal_binary(&prefs).ok()
 }
 
 // The system and Data directories are different during a firmware migration.
@@ -990,8 +1037,8 @@ fn publish_files(
         let old = if optional(&dst)?.is_some() {
             regular(&dst)?;
             let bytes = fs::read(&src)?;
-            let preserve_mobile =
-                matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS | SMS_RECORD_STORE) || ICON_STATES.contains(&rel);
+            let preserve_mobile = matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS | ISLAND_PREFS | SMS_RECORD_STORE)
+                || ICON_STATES.contains(&rel);
             if fs::read(&dst)? == bytes && (preserve_mobile || fs::metadata(&dst)?.permissions().mode() & 0o777 == mode)
             {
                 continue;
@@ -1090,6 +1137,8 @@ mod tests {
             jailbreak: false,
             nativemetal: false,
             manifest_hash: String::new(),
+            island: None,
+            island_library: false,
             synthesized_sums: false,
         };
         member(&root, STAMP, disabled.as_bytes());
@@ -1257,6 +1306,45 @@ mod tests {
                 assert!(!legacy.current(&root).unwrap(), "a restored {name} must be removed from a stock kit");
             }
         }
+    }
+
+    #[test]
+    fn the_base_s25_gets_the_island_and_its_black_pill_back_when_either_is_missing() {
+        use oneios_fwprep::plistx::{dict, int, marshal_binary, s, unmarshal};
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let bare = Payload::load(&stage, "", "SM-S931B", "24B156").unwrap();
+        assert!(bare.island == Some(true) && !bare.island_library, "an old kit has the pill, without settings");
+        member(&guest, pack::IKERNEL_ISLAND, b"island");
+        let load = |conf: &str, model: &str| Payload::load(&stage, conf, model, "24B156").unwrap();
+        let payload = load("", "SM-S931B");
+        assert!(payload.island_library && payload.stamp.contains(":island"));
+        let root = stage.join("restored");
+        fs::create_dir(&root).unwrap();
+        member(&root, STAMP, payload.stamp.as_bytes());
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        for (src, rel, mode) in &payload.files {
+            member(&root, rel, &fs::read(src).unwrap());
+            fs::set_permissions(root.join(rel), Permissions::from_mode(*mode)).unwrap();
+        }
+        assert!(!payload.current(&root).unwrap(), "SpringBoard does not draw the pill yet");
+        oneios_fwprep::data::sync_springboard_managed_prefs(&root, true, true, true).unwrap();
+        assert!(payload.current(&root).unwrap());
+        fs::remove_file(root.join(pack::IKERNEL_ISLAND)).unwrap();
+        assert!(!payload.current(&root).unwrap());
+        // Turned off, or on a phone that nobody asked for, everything is as before.
+        let off = load("ikernel-island=activities", "SM-S931B");
+        assert!(off.island == Some(false) && !off.island_library && off.stamp != payload.stamp);
+        let ultra = load("", "SM-S928B");
+        assert!(ultra.island.is_none() && !ultra.island_library && !ultra.stamp.contains(":island"));
+        assert!(Payload::load(&stage, "ikernel-island=yes", "SM-S931B", "24B156").is_err());
+
+        // A mode that was chosen while the page had no effect gives way once, and the sliders stay.
+        let saved = marshal_binary(&dict([("mode", s("off")), ("compactScale", int(1))])).unwrap();
+        let first = first_island_prefs(&saved).unwrap();
+        let values = unmarshal(&first).unwrap().into_dictionary().unwrap();
+        assert_eq!((&values["mode"], &values["compactScale"]), (&s("standard"), &int(1)));
+        assert!(first_island_prefs(&first).is_none() && first_island_prefs(b"broken").is_none());
     }
 
     #[test]
@@ -1522,6 +1610,8 @@ mod tests {
             jailbreak: false,
             manifest_hash: String::new(),
             nativemetal: false,
+            island: None,
+            island_library: false,
             synthesized_sums: false,
         };
         member(&root, STAMP, b"runtime");
@@ -1552,6 +1642,8 @@ mod tests {
             jailbreak,
             manifest_hash: String::new(),
             nativemetal: false,
+            island: None,
+            island_library: false,
             synthesized_sums: false,
         };
         member(&root, STAMP, b"runtime");
@@ -1629,6 +1721,8 @@ mod tests {
             jailbreak: false,
             nativemetal: false,
             manifest_hash: String::new(),
+            island: None,
+            island_library: false,
             synthesized_sums: false,
         };
         member(&root, STAMP, payload.stamp.as_bytes());
@@ -1693,6 +1787,8 @@ mod tests {
             jailbreak: false,
             nativemetal: false,
             manifest_hash: String::new(),
+            island: None,
+            island_library: false,
             synthesized_sums: false,
         };
         assert!(!payload.current(&root).unwrap());

@@ -449,6 +449,15 @@ fn seed_managed_global_prefs_var(v: &Path, watch: bool) -> Result<()> {
     crate::locale::merge_plist(&path, &missing)
 }
 
+/// Whether SpringBoard's managed preferences ask it to draw the idle Dynamic Island's black itself.
+pub fn springboard_island_fill(root: &Path) -> bool {
+    fs::read(root.join(SPRINGBOARD_MANAGED_REL_PATH))
+        .ok()
+        .and_then(|raw| unmarshal(&raw).ok())
+        .and_then(|doc| doc.as_dictionary()?.get(ISLAND_FILL_KEY)?.as_boolean())
+        .unwrap_or(false)
+}
+
 /// Updates `SBAlwaysRenderSystemApertureFillOnGPU` in SpringBoard's managed preferences for `fwprep job`.
 pub fn sync_springboard_island_fill(root: &Path, fill: bool) -> Result<()> {
     sync_springboard_managed_prefs(root, false, false, fill)

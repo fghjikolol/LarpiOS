@@ -186,7 +186,7 @@ static void checkLayout(OneiOSIslandContent content, BOOL hasElement, BOOL hideA
     ultra_island_mode mode, double expectedAlpha, double expectedTop)
 {
     // Boot 39's last saved offset and scale, with the stock alpha supplied by the view.
-    ultra_island_preferences prefs = {mode, -10.9, 1.0, hideActive};
+    ultra_island_preferences prefs = {mode, -10.9, 1.0, hideActive, NO};
     if (islandNeedsStock(content, hasElement, hideActive))
         prefs.mode = ULTRA_ISLAND_STANDARD;
     ultra_island_rect stock = {177, 11, 126, 37};
