@@ -12,30 +12,6 @@ defaults:
 env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 jobs:
-  cache:
-    runs-on: macos-26-intel
-    timeout-minutes: 60
-    steps:
-      - name: Get the tool
-        run: |
-          sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
-          brew install blacktop/tap/ipsw 2>&1 | tail -3
-          df -h / | tail -1
-      - name: Get iOS 27.2.1's shared cache
-        run: |
-          cd "$RUNNER_TEMP"
-          ipsw download ipsw --device iPhone18,2 --build 24B156 --dyld --dyld-arch arm64e --confirm --flat 2>&1 | tail -5
-          df -h / | tail -1
-      - name: Read
-        run: |
-          cd "$RUNNER_TEMP"
-          dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
-          echo "===== the function"
-          ipsw dyld symaddr "$dsc" _RCSpatialAudioCaptureIsAvailable 2>&1 | head -5
-          echo "===== its code"
-          ipsw dyld disass "$dsc" --symbol _RCSpatialAudioCaptureIsAvailable --quiet --no-color 2>&1 | cut -c1-170 | head -60
-          echo "===== the key"
-          ipsw dyld str "$dsc" 'DeviceSupportsSpatialAudioCapture' 2>&1 | head -20
   app:
     runs-on: macos-26-intel
     timeout-minutes: 90
@@ -62,7 +38,10 @@ jobs:
           mkdir -p vol
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" "$f" 2>&1 | tail -3
           ls vol | head -20
-          cp vol/Applications/VoiceMemos.app/VoiceMemos VoiceMemos
+          ls vol/private/var vol/private/var/staged_system_apps | head -80
+          app=$(find vol/private/var vol/Applications -maxdepth 4 -name 'VoiceMemos.app' 2>/dev/null | head -1)
+          echo "app $app"
+          cp "$app/VoiceMemos" VoiceMemos
           ls -l VoiceMemos
       - name: Read
         run: |
