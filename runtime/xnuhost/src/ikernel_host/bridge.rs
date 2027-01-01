@@ -19,6 +19,7 @@ use onebridges::sensors::{self as ssc, Kind as SensorKind};
 use onecamera::backend_hal::{
     sysfs_torch_brightness, SYSFS_SAMSUNG_REAR_FLASH, SYSFS_TORCH_LEDS, SYSFS_TORCH_SWITCHES,
 };
+use onecamera::flash_led;
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
@@ -951,7 +952,8 @@ fn read_sysfs_u32(path: &str) -> Option<u32> {
 ///
 /// Preserves One UI's issue #121 invariant on Qualcomm flash LED drivers (`led:switch_N` + `led:torch_N`):
 /// - `led:torch_N/brightness` holds the torch current One UI's camera HAL expects; OFF clears ONLY
-///   `led:switch_N/brightness` and never writes `0` to `led:torch_N/brightness`.
+///   `led:switch_N/brightness` and never writes `0` to `led:torch_N/brightness`. A `0` also takes an LED from the
+///   camera driver's trigger, so the switch gets its own back (`onecamera::flash_led`).
 /// - On session exit (`shutdown` / `Drop`), `led:switch_N/brightness` is set to `0` and any modified
 ///   `led:torch_N/brightness` is restored to One UI's saved non-zero value.
 #[derive(Debug)]
@@ -973,6 +975,7 @@ enum SysfsTorch {
     },
     RearFlash {
         path: String,
+        on: &'static str,
         active: bool,
     },
 }
@@ -1019,7 +1022,7 @@ impl SysfsTorch {
         }
         let rear_flash = join_sysfs(root, SYSFS_SAMSUNG_REAR_FLASH);
         if is_writable_file(&rear_flash) {
-            return Some(Self::RearFlash { path: rear_flash, active: false });
+            return Some(Self::RearFlash { path: rear_flash, on: flash_led::rear_flash_on(root), active: false });
         }
         None
     }
@@ -1064,7 +1067,7 @@ impl SysfsTorch {
                     *active = true;
                 } else {
                     // Never write 0 to led:torch_N/brightness (issue #121): clear only the switch node.
-                    std::fs::write(&*switch_path, "0\n")?;
+                    flash_led::off(switch_path)?;
                     *active = false;
                 }
                 Ok(())
@@ -1078,15 +1081,15 @@ impl SysfsTorch {
                     }
                     *active = true;
                 } else {
-                    std::fs::write(&*torch_path, "0\n")?;
+                    flash_led::off(torch_path)?;
                     *last_written = Some(0);
                     *active = false;
                 }
                 Ok(())
             }
-            Self::RearFlash { path, active } => {
+            Self::RearFlash { path, on, active } => {
                 if level_milli > 0 {
-                    std::fs::write(&*path, "1\n")?;
+                    std::fs::write(&*path, *on)?;
                     *active = true;
                 } else {
                     std::fs::write(&*path, "0\n")?;
@@ -1101,7 +1104,7 @@ impl SysfsTorch {
         match self {
             Self::QualcommSwitch { torch_path, switch_path, saved_current, modified_current, active, .. } => {
                 if *active {
-                    let _ = std::fs::write(&*switch_path, "0\n");
+                    let _ = flash_led::off(switch_path);
                     *active = false;
                 }
                 if *modified_current {
@@ -1113,12 +1116,12 @@ impl SysfsTorch {
             }
             Self::DirectLed { torch_path, last_written, active, .. } => {
                 if *active {
-                    let _ = std::fs::write(&*torch_path, "0\n");
+                    let _ = flash_led::off(torch_path);
                     *last_written = Some(0);
                     *active = false;
                 }
             }
-            Self::RearFlash { path, active } => {
+            Self::RearFlash { path, active, .. } => {
                 if *active {
                     let _ = std::fs::write(&*path, "0\n");
                     *active = false;
@@ -1599,6 +1602,7 @@ mod tests {
         std::fs::write(torch_dir.join("max_brightness"), "500\n").unwrap();
         std::fs::write(torch_dir.join("brightness"), "10\n").unwrap();
         std::fs::write(switch_dir.join("brightness"), "0\n").unwrap();
+        std::fs::write(switch_dir.join("trigger"), "none [switch0_trigger]\n").unwrap();
 
         let root = dir.to_str().unwrap();
         let mut torch = SysfsTorch::probe(root).expect("qualcomm switch torch detected");
@@ -1609,8 +1613,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "250");
         assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "1");
 
-        // OFF clears only the switch and never zeroes led:torch_0/brightness (issue #121).
+        // OFF clears only the switch and never zeroes led:torch_0/brightness (issue #121). The 0 took the switch from
+        // the camera driver's trigger, so it is given back.
         torch.set(0).unwrap();
+        assert_eq!(std::fs::read_to_string(switch_dir.join("trigger")).unwrap(), "switch0_trigger\n");
         assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "0");
         assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "250");
 

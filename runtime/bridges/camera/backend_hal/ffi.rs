@@ -1844,6 +1844,13 @@ impl HalBackend {
             let provider_class = classes.provider as *const AIBinderClass;
             let provider_cb_class = classes.provider_cb as *const AIBinderClass;
             let callback_class = classes.callback as *const AIBinderClass;
+            if !self.inventory_only && self.torch_sysfs.is_none() {
+                let healed = flash_led::attach("");
+                if !healed.is_empty() {
+                    cam_log!("hal: the camera's driver has its flash LED again: {}", healed.join(", "));
+                }
+                flash_led::release("");
+            }
             // binder_threads() above: the HAL's calls into the callback arrive on those threads.
             // Discover AIDL ICameraProvider instances (ONEIOS_CAMERA_PROVIDER override, VINTF manifests, then
             // standard Treble fallbacks starting with internal/0 so Samsung/Qualcomm takes the exact same first hit).
@@ -2849,6 +2856,10 @@ impl Backend for HalBackend {
         // No opened device for this camera (its open failed this boot): reconnect once if the provider died, else use
         // the sysfs fallback below rather than returning ENODEV before trying sysfs (issue #248).
         let strength = torch_strength_level(level, camera.flash_max_level);
+        let healed = flash_led::attach("");
+        if !healed.is_empty() {
+            cam_log!("hal: the camera's driver has its flash LED again: {}", healed.join(", "));
+        }
         let aidl_on = |this: &mut Self| -> Option<Result<(), CallFailure>> {
             let dev = this.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder)?;
             if !binder_is_alive(dev) {
@@ -2890,6 +2901,10 @@ impl Backend for HalBackend {
             other => other,
         };
         if matches!(aidl_result, Some(Ok(()))) {
+            // While the node that lit the LED is on, the flash chip passes the HAL by: back to the HAL alone.
+            if self.torch_sysfs.is_some() && clear_tracked_torch_at("", &mut self.torch_sysfs).is_ok() {
+                let _ = aidl_on(self);
+            }
             self.torch_device_id = Some(torch_id.to_owned());
             cam_log!(
                 "hal: camera {torch_id} torch {level}/1000 (strength {strength}/{})",

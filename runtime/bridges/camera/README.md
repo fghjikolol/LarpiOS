@@ -550,7 +550,7 @@ are at the top of this file.
     Qualcomm flash driver the switch lights the LED and `torch_N` holds the torch current One UI's camera HAL set (10
     with the torch off on an SM-S938B), and zeroing it left One UI's flashlight dead until a restart. The switch saves
     every flash node in `control/base/torch` and the return writes One UI's values back (`torch: ... -> 10 (One UI's
-    value)` in `return.log`); a lit switch node or `rear_flash` is still zeroed, and `torch_N` only on a phone without
+    value)` in `return.log`); a lit switch node and `rear_flash` are still zeroed, and `torch_N` only on a phone without
     switch nodes. Host-tested (`force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch`, the return's
     `torch_off` on a fake sysfs); not booted.
     Since 2026-12-13 (issue #248, Galaxy S25 "flashlight (some boots)") the sysfs fallback (`set_sysfs_torch`, used by
@@ -560,6 +560,20 @@ are at the top of this file.
     LED stayed dark on every boot where the HAL path did not answer; a missing HAL device also returned `ENODEV`
     before the fallback was tried. Proof line on the phone: `torch 1000/1000 via sysfs /sys/class/leds/led:switch_0/brightness`.
     Host-tested (`set_sysfs_torch_at_lights_the_switch_on_qualcomm_flash_drivers`); not booted.
+    Since 2027-01-02 (a base Galaxy S25 whose flashlight worked in neither system; `flash_led.rs`; host-tested, not
+    booted): why a zero hurts. Writing 0 to an LED's `brightness` also takes the LED from its trigger
+    ([led-class.c](https://github.com/torvalds/linux/blob/v6.6/drivers/leds/led-class.c), `brightness_store`), and the
+    camera's driver lights a Qualcomm flash LED through `torchN_trigger` and `switchN_trigger` only
+    ([cam_flash_core.c](https://github.com/samsung-sm8650/android_kernel_samsung_sm8650-modules/blob/lineage-22.1/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_flash/cam_flash_core.c)
+    of the S24, `cam_flash_ops`; the S25's is taken to be the same [I]). So did every switch node that was zeroed, and every
+    `torch_N` whose saved value was 0, which is so until the first flashlight after a boot. Now whoever gets a 0 is given its
+    trigger back, a `torch_N` beside a switch never gets one, and the helper (at its start and before each ON) and the
+    return give a lost trigger back: `hal: the camera's driver has its flash LED again: led:switch_0`,
+    `torch: led:switch_0 is the camera driver's again (switch0_trigger)`.
+    `rear_flash` is written at every cleanup, whatever it reads: with a flash chip of its own (S2MPB02, the S24 Ultra)
+    an ON through it shuts the camera's driver out until the next write, and it can read 0 with the LED lit. With the
+    PMIC's flash the number is the current in mA for three LEDs, and the old `1` lit nothing: 75 there, where reading it
+    gives nothing and a `led:switch_0` exists.
 - **HIDL sensor stand-in, provider reconnect, and Samsung `rear_flash` fallback (2026-12-20, issue #444, host-tested, not booted):**
   - `backend_hal/hidl_sensor.rs` + `backend_hal/ffi.rs`: in takeover sessions (`system_server` stopped), Samsung's
     SM8550/Fold5 vendor camera provider blocks inside `open`/`configureStreams` waiting for the HIDL service

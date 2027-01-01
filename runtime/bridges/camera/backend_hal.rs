@@ -16,6 +16,8 @@
 //! The parcels' layouts are functions over a [`Parcel`] (AParcel on Android, `tests::Fake` on a host, where they are
 //! tested); the binder calls and the buffers are Android's only (`ffi`).
 
+use crate::flash_led;
+
 /// Android `STATUS_DEAD_OBJECT` (`-EPIPE`, `-32`): the remote binder process died.
 pub const STATUS_DEAD_OBJECT: i32 = -32;
 
@@ -205,9 +207,10 @@ pub const SYSFS_TORCH_LEDS: [&str; 5] = [
     "/sys/class/leds/torch-light0",
 ];
 /// Linux LED class torch switch nodes (Qualcomm flash LED drivers latch the torch enable via `led:switch_*`).
-pub const SYSFS_TORCH_SWITCHES: [&str; 2] = ["/sys/class/leds/led:switch_0", "/sys/class/leds/led:switch_1"];
-/// Samsung camera flash sysfs fallback (`0` = off, `1` = torch on).
-pub const SYSFS_SAMSUNG_REAR_FLASH: &str = "/sys/class/camera/flash/rear_flash";
+pub const SYSFS_TORCH_SWITCHES: [&str; 3] =
+    ["/sys/class/leds/led:switch_0", "/sys/class/leds/led:switch_1", "/sys/class/leds/led:switch_2"];
+/// Samsung camera flash sysfs fallback (`0` = off; [`flash_led::rear_flash_on`]: torch on).
+pub const SYSFS_SAMSUNG_REAR_FLASH: &str = flash_led::REAR_FLASH;
 
 fn sysfs_path(root: &str, path: &str) -> String {
     if root.is_empty() || path.starts_with(root) {
@@ -219,25 +222,25 @@ fn sysfs_path(root: &str, path: &str) -> String {
 
 fn zero_if_nonzero(path: &str) -> bool {
     let nonzero = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|v| v > 0);
-    nonzero && std::fs::write(path, "0\n").is_ok()
+    nonzero && flash_led::off(path).is_ok()
 }
 
 /// Emergency sysfs torch-off sweep under `root` (pass `""` on device, temp dir in unit tests): writes `"0\n"` to
-/// `active_path` (if any) and zeroes any non-zero brightness in [`SYSFS_TORCH_SWITCHES`] and
-/// [`SYSFS_SAMSUNG_REAR_FLASH`], and in [`SYSFS_TORCH_LEDS`] only on a phone with no switch node. On a Qualcomm flash
+/// `active_path` (if any) and [`SYSFS_SAMSUNG_REAR_FLASH`] and zeroes any non-zero brightness in
+/// [`SYSFS_TORCH_SWITCHES`], and in [`SYSFS_TORCH_LEDS`] only on a phone with no switch node. On a Qualcomm flash
 /// driver the switch lights the LED and `led:torch_N/brightness` holds the torch current One UI's camera HAL set (10
 /// with the torch off on an SM-S938B): zeroing it left One UI's flashlight dead until a restart (issue #121,
-/// 2026-12-08). Returns `true` if at least one node was written.
+/// 2026-12-08), because it also takes an LED from its trigger ([`flash_led`]). Returns `true` if at least one node was
+/// written.
 pub fn force_sysfs_torch_off_at(root: &str, active_path: Option<&str>) -> bool {
     let has_switch =
         SYSFS_TORCH_SWITCHES.iter().any(|dir| std::path::Path::new(&format!("{root}{dir}/brightness")).is_file());
     let mut wrote = false;
     if let Some(p) = active_path {
-        let full = sysfs_path(root, p);
-        if std::fs::write(&full, "0\n").is_ok() {
-            wrote = true;
-        }
+        wrote = flash_led::off(&sysfs_path(root, p)).is_ok();
     }
+    // First: the driver behind it turns the LED off without a loss.
+    wrote |= flash_led::release(root);
     for dir in SYSFS_TORCH_LEDS {
         let brightness = format!("{root}{dir}/brightness");
         if !has_switch && zero_if_nonzero(&brightness) {
@@ -250,10 +253,6 @@ pub fn force_sysfs_torch_off_at(root: &str, active_path: Option<&str>) -> bool {
             wrote = true;
         }
     }
-    let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
-    if zero_if_nonzero(&rear_flash) {
-        wrote = true;
-    }
     wrote
 }
 
@@ -263,7 +262,7 @@ pub fn force_sysfs_torch_off_at(root: &str, active_path: Option<&str>) -> bool {
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn clear_tracked_torch_at(root: &str, active_path: &mut Option<String>) -> std::io::Result<()> {
     if let Some(path) = active_path {
-        std::fs::write(sysfs_path(root, path), "0\n")?;
+        flash_led::off(&sysfs_path(root, path))?;
         *active_path = None;
     }
     Ok(())
@@ -294,7 +293,9 @@ pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str
         return None;
     }
     let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
-    if std::path::Path::new(&rear_flash).is_file() && std::fs::write(&rear_flash, "1\n").is_ok() {
+    if std::path::Path::new(&rear_flash).is_file()
+        && std::fs::write(&rear_flash, flash_led::rear_flash_on(root)).is_ok()
+    {
         return Some(rear_flash);
     }
     let switch = SYSFS_TORCH_SWITCHES
@@ -2657,7 +2658,9 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&rear).unwrap().trim(), "0");
         assert_eq!(std::fs::read_to_string(&custom).unwrap().trim(), "0");
 
-        // Second sweep with no active_path and all nodes already 0 does nothing and returns false.
+        // A second sweep writes rear_flash alone: its 0 does not say that the LED is off.
+        assert!(force_sysfs_torch_off_at(&root, None));
+        std::fs::remove_file(&rear).unwrap();
         assert!(!force_sysfs_torch_off_at(&root, None));
         // No switch node: led:torch_N lights the LED itself and is zeroed.
         std::fs::remove_dir_all(dir.join("sys/class/leds/led:switch_0")).unwrap();

@@ -3574,10 +3574,12 @@ done > "$B/backlight" 2>/dev/null
 # The flash LEDs as One UI has them (control/base/torch, 2026-12-08, issue #121): on a Qualcomm flash driver
 # led:torch_N/brightness holds the torch current One UI's camera HAL set (10 with the torch off on an SM-S938B) and
 # led:switch_N lights it. The return puts each node back to this value instead of zeroing it: a zeroed torch_N left One
-# UI's flashlight dead until a restart.
+# UI's flashlight dead until a restart. Third: the LED's trigger, without which the camera's driver cannot reach it.
 for tn in "$T"/sys/class/leds/led:torch_*/brightness "$T"/sys/class/leds/torch-light*/brightness \
           "$T"/sys/class/leds/led:switch_*/brightness "$T"/sys/class/camera/flash/rear_flash; do
-    [ -f "$tn" ] && echo "${tn#"$T"} $(cat "$tn" 2>/dev/null)"
+    [ -f "$tn" ] || continue
+    tv=$(cat "$tn" 2>/dev/null)
+    echo "${tn#"$T"} ${tv:--} $(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "${tn%/*}/trigger" 2>/dev/null)"
 done > "$B/torch" 2>/dev/null
 clocks_save
 # The USB gadget and adbd as One UI has them (control/base/usb), for the

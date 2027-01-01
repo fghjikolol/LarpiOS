@@ -23,6 +23,7 @@ pub mod util;
 
 pub mod convert;
 pub mod core;
+pub mod flash_led;
 pub mod meta;
 pub mod msg;
 pub mod proto;

@@ -946,35 +946,63 @@ done < "$CTL/base/backlight" 2>/dev/null
 # (led:switch_N on a Qualcomm flash driver) or rear_flash; led:torch_N/brightness only holds the torch current One UI's
 # camera HAL set (10 with the torch off on an SM-S938B). Until 2026-12-08 every non-zero node was zeroed, and a zeroed
 # torch_N left One UI's flashlight dead until a restart (issue #121, v0.1.65). Now: a node the switch saved
-# (control/base/torch) goes back to One UI's value; a switch node or rear_flash with no saved value is zeroed when lit;
+# (control/base/torch) goes back to One UI's value; a switch node is zeroed when lit;
 # a torch_N with no saved value is zeroed only where the phone has no switch node (there it lights the LED itself).
+# 2027-01-02: why the zero hurts. Writing 0 to an LED's brightness also takes the LED from its trigger (led-class.c,
+# brightness_store), and the camera's driver reaches it only through that: no flashlight in One UI nor in the next iOS
+# until the phone restarts. A saved 0 was enough, when iOS's flashlight was the first since the boot. So torch_N never
+# gets a 0 beside a switch, whoever gets one is given its trigger back, and so is an LED that came without.
 # Logged only; never stops the return.
+led_trigger() { sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$1/trigger" 2>/dev/null | head -n 1; }
+led_attach() { # LED [its trigger [after a 0]]
+    [ -f "$1/trigger" ] || return 0
+    [ -n "${3:-}" ] || case "$(led_trigger "$1")" in ''|none) ;; *) return 0 ;; esac
+    lt=${2:-}
+    case "$lt" in ''|none) lt=$(echo "${1##*/}" | sed -nE 's/^led:(torch|switch|flash)_([0-9]+)$/\1\2_trigger/p') ;; esac
+    case "$lt" in ''|*[!A-Za-z0-9_-]*) return 0 ;; esac
+    grep -qw -- "$lt" "$1/trigger" 2>/dev/null || return 0
+    if echo "$lt" 2>/dev/null > "$1/trigger"; then
+        say "torch: ${1##*/} is the camera driver's again ($lt)"
+    else
+        say "torch: ${1##*/} did not get its trigger $lt back (logged only)"
+    fi
+}
 torch_off() {
-    has_switch=0
+    has_switch=0; dark=""
     for sw in "$T"/sys/class/leds/led:switch_*/brightness; do [ -f "$sw" ] && has_switch=1; done
+    # Samsung's own switch first: its driver turns the LED off without a loss. What it reads does not say whether the LED
+    # is lit, and one that is left on shuts the camera's driver out.
+    rf="$T/sys/class/camera/flash/rear_flash"
+    if [ -f "$rf" ]; then echo 0 2>/dev/null > "$rf" || say "torch: rear_flash could not be written (logged only)"; fi
     for tn in "$T"/sys/class/leds/led:torch_*/brightness \
               "$T"/sys/class/leds/torch-light*/brightness \
-              "$T"/sys/class/leds/led:switch_*/brightness \
-              "$T"/sys/class/camera/flash/rear_flash; do
+              "$T"/sys/class/leds/led:switch_*/brightness; do
         [ -f "$tn" ] || continue
         tv=$(cat "$tn" 2>/dev/null)
         case "$tv" in ''|*[!0-9]*) continue ;; esac
         base=$(awk -v p="${tn#"$T"}" '$1 == p { print $2; exit }' "$CTL/base/torch" 2>/dev/null)
         case "$base" in ''|*[!0-9]*) base="" ;; esac
-        if [ -n "$base" ]; then
-            want=$base
-        else
-            case "$tn" in
-                */led:torch_*|*/torch-light*) [ "$has_switch" = 0 ] || continue ;;
-            esac
-            want=0
-        fi
+        want=${base:-0}
+        case "$tn" in
+            */led:switch_*) want=0 ;; # One UI's flashlight was on at the switch: its new framework knows nothing of it
+            *) [ "$want" != 0 ] || [ "$has_switch" = 0 ] || continue ;;
+        esac
         [ "$tv" != "$want" ] || continue
+        was=$(led_trigger "${tn%/*}")
         if echo "$want" > "$tn" 2>/dev/null; then
             say "torch: ${tn#"$T"} $tv -> $want$( [ -n "$base" ] && echo " (One UI's value)")"
+            [ "$want" = 0 ] || continue
+            led_attach "${tn%/*}" "$was" zeroed
+            # A newer kernel gives the LED what its trigger last had. Dark counts more.
+            case "$(cat "$tn" 2>/dev/null)" in ''|0) ;; *) echo 0 2>/dev/null > "$tn"; dark="$dark ${tn%/*} " ;; esac
         else
             say "torch: ${tn#"$T"} could not be written (was $tv, wanted $want; logged only)"
         fi
+    done
+    for ld in "$T"/sys/class/leds/led:torch_* "$T"/sys/class/leds/led:switch_* "$T"/sys/class/leds/led:flash_*; do
+        [ -d "$ld" ] || continue
+        case "$dark" in *" $ld "*) continue ;; esac
+        led_attach "$ld" "$(awk -v p="${ld#"$T"}/brightness" '$1 == p { print $3; exit }' "$CTL/base/torch" 2>/dev/null)"
     done
     return 0
 }

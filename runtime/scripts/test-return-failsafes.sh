@@ -5,6 +5,7 @@
 #   2. Display composer discovery and start/restart (#486, #514, #507, #505), HIDL registration (#625, #628)
 #   3. Android 14 shmem_enabled sysfs write via shell builtin echo + readback (#503)
 #   5. A session paused with the screen off runs again before it is asked to end; the charging limit goes back
+#   6. The flash LED is dark, and the camera driver can still reach it
 set -eu
 
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -643,3 +644,42 @@ grep -q '^-9 99999997 ' "$FIXTURE/state/kill.log" || fail "5: the nap helper was
 if grep -q '99999998' "$FIXTURE/state/kill.log"; then fail "5: a program that is not the helper was killed"; fi
 cleanup
 echo "return-failsafes test: pass (5: a paused session runs again before it ends, and charging goes back)"
+
+# --- Test 6: the flash LED is dark after the return, and the camera's driver can still reach it: no 0 for a torch current
+# beside a switch, and a trigger for whoever has none. The kernel takes an LED from its trigger at a 0. ---
+new_fixture
+LEDS="$FIXTURE/sys/class/leds"
+mkdir -p "$LEDS/led:torch_0" "$LEDS/led:torch_1" "$LEDS/led:switch_0" "$LEDS/led:flash_0" "$LEDS/red" "$FIXTURE/sys/class/camera/flash"
+: > "$FIXTURE/sys/class/camera/flash/rear_flash"
+echo 25 > "$LEDS/led:torch_0/brightness"
+echo 25 > "$LEDS/led:torch_1/brightness"
+echo 1 > "$LEDS/led:switch_0/brightness"
+echo 0 > "$LEDS/led:flash_0/brightness"
+echo 7 > "$LEDS/red/brightness"
+echo "none [torch0_trigger] torch1_trigger switch0_trigger flash0_trigger" > "$LEDS/led:torch_0/trigger"
+echo "[none] torch0_trigger torch1_trigger switch0_trigger flash0_trigger" > "$LEDS/led:torch_1/trigger"
+echo "none torch0_trigger torch1_trigger [switch0_trigger] flash0_trigger" > "$LEDS/led:switch_0/trigger"
+echo "[none] torch0_trigger torch1_trigger switch0_trigger flash0_trigger" > "$LEDS/led:flash_0/trigger"
+echo "[none] timer" > "$LEDS/red/trigger"
+cat > "$BASE/torch" <<'TORCH'
+/sys/class/leds/led:torch_0/brightness 0 torch0_trigger
+/sys/class/leds/led:torch_1/brightness 10 torch1_trigger
+/sys/class/leds/led:switch_0/brightness 1 switch0_trigger
+/sys/class/camera/flash/rear_flash -
+TORCH
+run_return || { printf '%s\n' "$OUTPUT" >&2; fail "6: the return failed"; }
+led() { [ "$(cat "$LEDS/$1")" = "$2" ] || fail "6: $1 is '$(cat "$LEDS/$1")', not '$2'"; }
+led led:torch_0/brightness 25
+led led:torch_0/trigger "none [torch0_trigger] torch1_trigger switch0_trigger flash0_trigger"
+led led:torch_1/brightness 10
+led led:torch_1/trigger torch1_trigger
+led led:switch_0/brightness 0
+led led:switch_0/trigger switch0_trigger
+led led:flash_0/trigger flash0_trigger
+led red/brightness 7
+led red/trigger "[none] timer"
+[ "$(cat "$FIXTURE/sys/class/camera/flash/rear_flash")" = 0 ] || fail "6: rear_flash was not taken back"
+contains "torch: led:flash_0 is the camera driver's again (flash0_trigger)"
+contains "One UI restored in place"
+cleanup
+echo "return-failsafes test: pass (6: the flash LED is dark and still the camera driver's)"
