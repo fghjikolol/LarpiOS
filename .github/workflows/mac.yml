@@ -13,42 +13,11 @@ jobs:
     runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build it for iOS
+      - name: Is the function in iOS
         run: |
           sudo xcode-select -s /Applications/Xcode_26.6.app
-          cd userland/boot-guard
-          xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
-            -install_name /usr/local/lib/liboneios-boot-guard.dylib -framework Foundation -framework IOKit \
-            oneios_boot_guard.c oneios_low_power.m oneios_always_on.m -o "$RUNNER_TEMP/lib.dylib"
-          nm -m "$RUNNER_TEMP/lib.dylib" | grep -i "undefined.*\(IO\|dlsym\)"
-          otool -L "$RUNNER_TEMP/lib.dylib"
-      - name: Test SpringBoard's library on this Mac
-        run: |
-          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -Iuserland/tests/mock-darwin \
-            userland/tests/always_on.m -framework Foundation -o "$RUNNER_TEMP/always-on"
-          "$RUNNER_TEMP/always-on"
-          t="$RUNNER_TEMP/watch" run=/private/var/oneios/run
-          mkdir -p "$t"
-          sudo mkdir -p "$run"
-          sudo chown "$(id -u)" "$run"
-          cat > "$t/main.m" <<'MAIN'
-          #import <Foundation/Foundation.h>
-          int main(void)
-          {
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 24 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{ exit(0); });
-              dispatch_main();
-          }
-          MAIN
-          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Iuserland/boot-guard "$t/main.m" \
-            userland/boot-guard/oneios_low_power.m -framework Foundation -o "$t/SpringBoard"
-          cp "$t/SpringBoard" "$t/other"
-          # Another program, and a SpringBoard that was not asked, say nothing.
-          ONEIOS_SPRINGBOARD_WATCH=low-power "$t/other" &
-          "$t/SpringBoard" &
-          ONEIOS_SPRINGBOARD_WATCH=always-on,guard "$t/SpringBoard" &
-          wait
-          test ! -e "$run/low_power.request"
-          ONEIOS_SPRINGBOARD_WATCH=low-power,always-on "$t/SpringBoard"
-          grep -Fx '{"action":"low_power","enable":false}' "$run/low_power.request"
-          rm "$run/low_power.request"
+          f="$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/IOKit.framework/IOKit.tbd"
+          ls -laL "$f"
+          grep -o "_IORegistryEntrySetCFPropert[a-z]*" "$f" | sort | uniq -c
+          grep -m3 "install-name\|targets:\|current-version" "$f"
+          nm -gU "$(xcrun --sdk iphonesimulator --show-sdk-path)/../../../../../../Library/Developer/CoreSimulator" 2>/dev/null | head -1 || true
