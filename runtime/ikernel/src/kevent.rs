@@ -976,14 +976,48 @@ fn persistent_edge(flags: u16) -> bool {
 
 const kEdgeFdMin: c_int = 900;
 
+/// Whether the read and write filters of `fd` are to stay quiet, as Linux calls a stream socket without a peer hung up.
+/// The entry that socket() made goes with the connect or listen of this process. A socket that another process
+/// connected, through a descriptor sent over SCM_RIGHTS, kept it for good, and the program waited for data that had
+/// come long ago: ask the socket as well (iDroid #4715). Only a stream socket can be asked. The host ends of a control
+/// socket are connected before the guest connects.
+fn still_waiting(fd: c_int) -> bool {
+    if waiting_socket(fd) == 0 {
+        return false;
+    }
+    let option = |name: c_int| {
+        let mut value: c_int = 0;
+        let mut len = core::mem::size_of::<c_int>() as libc::socklen_t;
+        // SAFETY: the option and its length are writable locals.
+        let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, name, (&raw mut value).cast(), &mut len) };
+        (rc == 0).then_some(value)
+    };
+    if option(libc::SO_TYPE) != Some(libc::SOCK_STREAM) {
+        return true;
+    }
+    if option(libc::SO_ACCEPTCONN).is_some_and(|listening| listening != 0) {
+        return false;
+    }
+    // SAFETY: the address and its length are writable locals.
+    unsafe {
+        let mut peer: libc::sockaddr_storage = core::mem::zeroed();
+        let mut len = core::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        libc::getpeername(fd, (&raw mut peer).cast(), &mut len) != 0
+    }
+}
+
 fn register_edge(i: c_int, fd: c_int) -> c_int {
     let ident = kn(i).kev.ident as c_int;
     // Reserve the private duplicate at EV_ADD, so any allocation error reaches
     // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
-    if waiting_socket(ident) != 0 {
+    if still_waiting(ident) {
         let k = kn(i);
         k.edge_fd = fd;
         k.watch_token = 0;
+        return 0;
+    }
+    // Armed already, for a peer that another process gave the socket, before this process's own connect came.
+    if kn(i).watch_token != 0 && kn(i).edge_fd == fd {
         return 0;
     }
     let err = arm_edge(i, fd, libc::EPOLL_CTL_ADD);
@@ -1660,7 +1694,7 @@ fn epoll_arm(i: c_int) {
     // filt_sowrite_common): Network.framework adds its filters before it connects, and an EV_EOF
     // then fails the connection at once (ENETDOWN, "The Internet connection appears to be
     // offline"). Armed once the socket connects or listens (socket_ready).
-    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && waiting_socket(k.kev.ident as c_int) != 0 {
+    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && still_waiting(k.kev.ident as c_int) {
         return;
     }
     k.in_epoll = true;
@@ -5351,6 +5385,53 @@ pub(crate) mod tests {
                 let _ = fd_closed(fd);
                 unsafe { libc::close(fd) };
             }
+        }
+    }
+
+    #[test]
+    fn a_socket_that_another_process_connected_is_heard() {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        test_ensure_epoll();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for flags in [EV_ADD, EV_ADD | EV_CLEAR] {
+            let kq = kqueue_create().v0 as c_int;
+            // SAFETY: a new socket, closed with its owner.
+            let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let owner = unsafe { std::net::TcpStream::from_raw_fd(socket) };
+            let fd = owner.as_raw_fd();
+            socket_waiting(fd);
+            let watch = |filter| Kev { ident: fd as u64, filter, flags, ..Kev::ZERO };
+            let mut ev = [Kev::ZERO; 2];
+            let r = kevent_call(kq, &[watch(EVFILT_WRITE)], &mut ev, 50);
+            assert_eq!((r.err, r.v0), (0, 0), "no peer yet: nothing to say");
+            // The other process holds the same socket by a descriptor of its own.
+            let elsewhere = owner.try_clone().unwrap();
+            let to = listener.local_addr().unwrap();
+            let std::net::SocketAddr::V4(to) = to else { unreachable!() };
+            // SAFETY: a zeroed address that is filled in.
+            let rc = unsafe {
+                let mut a: libc::sockaddr_in = core::mem::zeroed();
+                a.sin_family = libc::AF_INET as _;
+                a.sin_port = to.port().to_be();
+                a.sin_addr.s_addr = u32::from(*to.ip()).to_be();
+                libc::connect(elsewhere.as_raw_fd(), (&raw const a).cast(), core::mem::size_of_val(&a) as _)
+            };
+            assert_eq!(rc, 0);
+            let (mut server, _) = listener.accept().unwrap();
+            server.write_all(b"abc").unwrap();
+            let r = kevent_call(kq, &[watch(EVFILT_READ)], &mut ev, 1000);
+            assert_eq!((r.err, r.v0), (0, 1), "flags {flags:#x}");
+            assert_eq!((ev[0].filter, ev[0].data, ev[0].flags & (EV_EOF | EV_ERROR)), (EVFILT_READ, 3, 0));
+            // A connect of this process that comes now finds the watch armed and leaves it so.
+            socket_ready(fd);
+            assert_eq!(waiting_socket(fd), 0);
+            server.write_all(b"de").unwrap();
+            let r = kevent_call(kq, &[watch(EVFILT_READ)], &mut ev[..1], 1000);
+            assert_eq!((r.err, r.v0, ev[0].flags & (EV_EOF | EV_ERROR)), (0, 1, 0));
+            assert_eq!(fd_closed(fd), 0);
+            assert_eq!(fd_closed(kq), 0);
+            unsafe { libc::close(kq) };
         }
     }
 
