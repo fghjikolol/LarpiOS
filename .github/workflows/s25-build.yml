@@ -316,7 +316,8 @@ jobs:
           install -m 755 "$parts/graphics/ikernel-gpu-tuned/libreims_vgpu.so" "$stage/$tuned/libreims_vgpu.so"
           say "added: $tuned/libreims_vgpu.so, $(stat -c %s "$stage/$tuned/libreims_vgpu.so") bytes"
           # The words of what this build is for.
-          word() { grep -aqF -- "$2" "$stage/$1" || fail "$1 does not say $2"; }
+          missing=
+          word() { grep -aqF -- "$2" "$stage/$1" || missing="$missing; ${1##*/}: $2"; }
           for w in cell-slot 'S25 (SM-S931)' 'mobile data as in One UI' "One UI's APN" 'the host keeps the bearer' perf-mode \
             still-screen-fps screen-off-saver screen-off-nap low_power; do
             word bin/xnuhost "$w"
@@ -325,7 +326,7 @@ jobs:
             'gpu library: the tuned one' ikernel-gpu-library=auto usb-link=iphone 'a PC now finds the iPhone'; do
             word bin/xnuhost "$w"
           done
-          for w in 'no watch in it for the rest of this session' ONEIOS_AOD_KEEP OneiOSDisplayState \
+          for w in 'no watch in it for the rest of this session' ONEIOS_AOD_KEEP "iOS's display: state" \
             'the network statistics of every program are kept' 'bluetoothd called a callback that is not there' \
             ONEIOS_START_ORDER AppleDiagnosticDataAccessReadOnly 'iOS hears of no PC on the cable'; do
             word bin/ikernel "$w"
@@ -339,6 +340,7 @@ jobs:
           for w in ONEIOS_SPRINGBOARD_WATCH OneiOSDisplayState BLSDisableFlipbookAttribute; do
             word "$guest/usr/local/lib/liboneios-boot-guard.dylib" "$w"
           done
+          [ -z "$missing" ] || fail "words that are not there${missing}"
           # No setting of the official catalog may be gone.
           names() { sed 's/{"name":/\n&/g' "$1" | sed -n 's/^{"name":"\([^"]*\)".*/\1/p' | LC_ALL=C sort; }
           names "$old/lib/switches.json" > "$RUNNER_TEMP/settings-was"
