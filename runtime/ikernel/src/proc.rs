@@ -428,7 +428,8 @@ struct Table {
     backboard_swaps: AtomicU32,     // 1 once backboardd's swap worker published readiness
     backboard_restarted: AtomicU32, // 1 once startup hang recovery has claimed its single restart
     springboard_guard: AtomicU32,   // one claim per native session, shared by launchd and all its children
-    springboard_watch: AtomicI64,   // low_power_watch_survived: the last start with that helper, -1 once it is out
+    springboard_watch: AtomicI64,   // watch_survived: the last start with that library, -1 once it is out
+    springboard_strikes: AtomicU32, // watch_survived: starts in a row that came too soon after the one before
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
@@ -884,9 +885,12 @@ static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
 // oneios-appleid-compat and oneios-store-download (both default on, off with =0), read once at init from xnuhost env.
 static APPLEID_COMPAT: AtomicBool = AtomicBool::new(true);
 static STORE_DOWNLOAD: AtomicBool = AtomicBool::new(true);
-// A session with a performance mode wants to hear of iOS's Low Power Mode (ONEIOS_LOW_POWER_WATCH=1 from xnuhost), and the
-// guest has the helper for it. Read once at pid 1's init: launchd starts every SpringBoard.
+// What SpringBoard's library (userland/boot-guard) is loaded for, where the guest has it. A session with a performance
+// mode wants to hear of iOS's Low Power Mode (ONEIOS_LOW_POWER_WATCH=1 from xnuhost). Where the phone's row asks for an
+// Always-On Display until a wake (ONEIOS_AOD_KEEP=1), iOS has to go on drawing it. Read once at pid 1's init: launchd
+// starts every SpringBoard.
 static LOW_POWER_WATCH: AtomicBool = AtomicBool::new(false);
+static ALWAYS_ON_WATCH: AtomicBool = AtomicBool::new(false);
 // Whether each native-sapd shim is actually staged. Resolved ONCE at init (the native-sapd mounts are in place
 // before pid 1 forks, so existence is stable for the session): every spawn then reads a cheap atomic, never a stat
 // (research finding 6 fix: PR #547's service_dylibs stat'd up to 5 dylibs on every spawn).
@@ -1371,8 +1375,31 @@ fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> 
     path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
 }
 
-/// The helpers of `program`, and one more entry for its environment: SpringBoard's (userland/boot-guard) tells xnuhost
-/// about Low Power Mode in a session with a performance mode. It comes last, so no other helper loses its place to it.
+/// What SpringBoard's library (userland/boot-guard) does, beside the S25 FE's startup guard: it tells xnuhost about Low
+/// Power Mode, and keeps iOS's Always-On Display drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Watch {
+    low_power: bool,
+    always_on: bool,
+}
+
+impl Watch {
+    /// The list for SpringBoard's environment (userland/boot-guard/oneios_watch.h), with the startup guard or without.
+    fn list(self, guard: bool) -> Option<&'static CStr> {
+        Some(match (guard, self.low_power, self.always_on) {
+            (_, false, false) => return None,
+            (false, true, false) => c"ONEIOS_SPRINGBOARD_WATCH=low-power",
+            (false, false, true) => c"ONEIOS_SPRINGBOARD_WATCH=always-on",
+            (false, true, true) => c"ONEIOS_SPRINGBOARD_WATCH=low-power,always-on",
+            (true, true, false) => c"ONEIOS_SPRINGBOARD_WATCH=guard,low-power",
+            (true, false, true) => c"ONEIOS_SPRINGBOARD_WATCH=guard,always-on",
+            (true, true, true) => c"ONEIOS_SPRINGBOARD_WATCH=guard,low-power,always-on",
+        })
+    }
+}
+
+/// The helpers of `program`, and one more entry for its environment, for SpringBoard's library. That comes last, so no
+/// other helper loses its place to it.
 fn image_dylibs(
     program: &CStr,
     env: &[CString],
@@ -1380,47 +1407,51 @@ fn image_dylibs(
     out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> (usize, Option<&'static CStr>) {
     let n = profile_dylibs(program, env, added, out);
-    let path = program.to_bytes();
-    let wanted = LOW_POWER_WATCH.load(Ordering::Relaxed)
-        && path == crate::home_cores::kSpringBoard
-        // SAFETY: the shared process table lives until the end of the native session.
+    if program.to_bytes() != crate::home_cores::kSpringBoard {
+        return (n, None);
+    }
+    crate::brightness::on_springboard_start();
+    let watch = Watch {
+        low_power: LOW_POWER_WATCH.load(Ordering::Relaxed),
+        always_on: ALWAYS_ON_WATCH.load(Ordering::Relaxed),
+    };
+    // SAFETY: the shared process table lives until the end of the native session.
+    let survived = watch != Watch::default()
         && unsafe { table_ptr().as_ref() }
-            .is_some_and(|t| low_power_watch_survived(&t.springboard_watch, steady_now_ns()));
-    add_low_power_watch(path, wanted, n, out)
+            .is_some_and(|t| watch_survived(&t.springboard_watch, &t.springboard_strikes, steady_now_ns()));
+    add_watch(if survived { watch } else { Watch::default() }, n, out)
 }
 
-/// A helper that SpringBoard cannot load, or that ends it, must not keep iOS from starting. launchd starts SpringBoard
-/// again within seconds; a start less than a minute after one with the helper takes it out for the rest of the session.
-/// `last`: that start on CLOCK_MONOTONIC in ns, 0 before the first, -1 once the helper is out.
-fn low_power_watch_survived(last: &AtomicI64, now: i64) -> bool {
+/// A library that SpringBoard cannot load, or that ends it, must not keep iOS from starting. launchd starts SpringBoard
+/// again within seconds; the second start in a row that comes less than a minute after the one before takes the library
+/// out for the rest of the session. (One may be a respring.) `last`: the start before, on CLOCK_MONOTONIC in ns, 0 for
+/// none, -1 once the library is out.
+fn watch_survived(last: &AtomicI64, strikes: &AtomicU32, now: i64) -> bool {
     const SETTLED_NS: i64 = 60_000_000_000;
     let before = last.load(Ordering::Acquire);
-    let survived = before == 0 || (before > 0 && now - before >= SETTLED_NS);
-    if before >= 0 && !survived {
-        logf!("ikernel: SpringBoard ended soon after its start: no Low Power Mode watch in this session");
+    if before < 0 {
+        return false;
+    }
+    let soon = before != 0 && now - before < SETTLED_NS;
+    let count = if soon { strikes.load(Ordering::Relaxed) + 1 } else { 0 };
+    strikes.store(count, Ordering::Relaxed);
+    let survived = count < 2;
+    if !survived {
+        logf!("ikernel: SpringBoard ended twice soon after its start: no watch in it for the rest of this session");
     }
     last.store(if survived { now.max(1) } else { -1 }, Ordering::Release);
     survived
 }
 
-fn add_low_power_watch(
-    path: &[u8],
-    wanted: bool,
-    n: usize,
-    out: &mut [&'static [u8]; kServiceDylibSlots],
-) -> (usize, Option<&'static CStr>) {
-    if !wanted || path != crate::home_cores::kSpringBoard {
-        return (n, None);
-    }
+fn add_watch(watch: Watch, n: usize, out: &mut [&'static [u8]; kServiceDylibSlots]) -> (usize, Option<&'static CStr>) {
     // The S25 FE's startup guard is the same library: it then does both.
-    if out[..n].contains(&kBootGuardPath.to_bytes()) {
-        return (n, Some(c"ONEIOS_LOW_POWER_WATCH=guard"));
-    }
-    if n == out.len() {
-        return (n, None);
+    let guard = out[..n].contains(&kBootGuardPath.to_bytes());
+    let Some(list) = watch.list(guard).filter(|_| guard || n < out.len()) else { return (n, None) };
+    if guard {
+        return (n, Some(list));
     }
     out[n] = kBootGuardPath.to_bytes();
-    (n + 1, Some(c"ONEIOS_LOW_POWER_WATCH=only"))
+    (n + 1, Some(list))
 }
 
 fn profile_dylibs(
@@ -1717,12 +1748,11 @@ pub fn init_first(pid: i32) {
     let guard = pid == 1
         && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
         && guest_regular_file_exists(kBootGuardPath);
-    LOW_POWER_WATCH.store(
-        pid == 1
-            && std::env::var("ONEIOS_LOW_POWER_WATCH").as_deref() == Ok("1")
-            && guest_regular_file_exists(kBootGuardPath),
-        Ordering::Relaxed,
-    );
+    let watch =
+        |name: &str| pid == 1 && std::env::var(name).as_deref() == Ok("1") && guest_regular_file_exists(kBootGuardPath);
+    LOW_POWER_WATCH.store(watch("ONEIOS_LOW_POWER_WATCH"), Ordering::Relaxed);
+    ALWAYS_ON_WATCH
+        .store(crate::features::on(crate::features::Feature::AodLive) && watch("ONEIOS_AOD_KEEP"), Ordering::Relaxed);
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
@@ -6282,54 +6312,58 @@ pub(crate) mod tests {
         assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
     }
     #[test]
-    fn springboards_low_power_watch_comes_after_every_other_helper() {
+    fn springboards_watch_comes_after_every_other_helper() {
         let guard = kBootGuardPath.to_bytes();
-        let board = crate::home_cores::kSpringBoard;
-        let only = Some(c"ONEIOS_LOW_POWER_WATCH=only");
+        let [none, low, aod, both] = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(low_power, always_on)| Watch { low_power, always_on });
         fn slots(used: &[&'static CStr]) -> [&'static [u8]; kServiceDylibSlots] {
             let mut out = [b"".as_slice(); kServiceDylibSlots];
             out.iter_mut().zip(used).for_each(|(slot, lib)| *slot = lib.to_bytes());
             out
         }
+        // Nothing to do: exactly the helpers of before.
         let mut out = slots(&[]);
-        // No performance mode, or another program: exactly the helpers of before.
-        assert_eq!(add_low_power_watch(board, false, 0, &mut out), (0, None));
-        for path in [b"/usr/libexec/backboardd".as_slice(), b"/tmp/SpringBoard"] {
-            assert_eq!(add_low_power_watch(path, true, 0, &mut out), (0, None));
-        }
+        assert_eq!(add_watch(none, 0, &mut out), (0, None));
         assert_eq!(out, slots(&[]));
-        assert_eq!((add_low_power_watch(board, true, 0, &mut out), out[0]), ((1, only), guard));
-        // Beside the island or the status bar, and after the passcode's own two.
-        let mut out = slots(&[kUltraIslandDylibPath]);
-        assert_eq!(add_low_power_watch(board, true, 1, &mut out), (2, only));
-        assert_eq!(out, slots(&[kUltraIslandDylibPath, kBootGuardPath]));
-        let mut out = slots(&[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath]);
-        assert_eq!(add_low_power_watch(board, true, 3, &mut out), (4, only));
-        assert_eq!(out, slots(&[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath, kBootGuardPath]));
-        // The S25 FE's first SpringBoard: one library, both jobs, also with every place taken.
+        for (watch, list) in [
+            (low, c"ONEIOS_SPRINGBOARD_WATCH=low-power"),
+            (aod, c"ONEIOS_SPRINGBOARD_WATCH=always-on"),
+            (both, c"ONEIOS_SPRINGBOARD_WATCH=low-power,always-on"),
+        ] {
+            let mut out = slots(&[]);
+            assert_eq!((add_watch(watch, 0, &mut out), out[0]), ((1, Some(list)), guard));
+            // Beside the island or the status bar, and after the passcode's own two.
+            let mut out = slots(&[kUltraIslandDylibPath]);
+            assert_eq!(add_watch(watch, 1, &mut out), (2, Some(list)));
+            assert_eq!(out, slots(&[kUltraIslandDylibPath, kBootGuardPath]));
+            let mut out = slots(&[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath]);
+            assert_eq!(add_watch(watch, 3, &mut out), (4, Some(list)));
+            assert_eq!(out, slots(&[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath, kBootGuardPath]));
+        }
+        // The S25 FE's first SpringBoard: one library, every job, also with every place taken.
         let mut out = slots(&[kUltraIslandDylibPath, kBootGuardPath]);
-        assert_eq!(add_low_power_watch(board, true, 2, &mut out), (2, Some(c"ONEIOS_LOW_POWER_WATCH=guard")));
+        assert_eq!(add_watch(none, 2, &mut out), (2, None));
+        assert_eq!(add_watch(low, 2, &mut out), (2, Some(c"ONEIOS_SPRINGBOARD_WATCH=guard,low-power")));
         let mut out = slots(&[kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath, kFaceIdDylibPath]);
-        assert_eq!(add_low_power_watch(board, true, 4, &mut out), (4, Some(c"ONEIOS_LOW_POWER_WATCH=guard")));
+        assert_eq!(add_watch(both, 4, &mut out), (4, Some(c"ONEIOS_SPRINGBOARD_WATCH=guard,low-power,always-on")));
         // No room: the others stay.
         let used = [kUltraIslandDylibPath, STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath];
         let mut full = slots(&used);
-        assert_eq!(add_low_power_watch(board, true, 4, &mut full), (4, None));
+        assert_eq!(add_watch(both, 4, &mut full), (4, None));
         assert_eq!(full, slots(&used));
     }
 
     #[test]
-    fn a_springboard_that_ends_soon_after_its_start_goes_on_without_the_low_power_watch() {
+    fn a_springboard_that_ends_twice_soon_after_its_start_goes_on_without_the_watch() {
         const S: i64 = 1_000_000_000;
-        let last = AtomicI64::new(0);
-        assert!(low_power_watch_survived(&last, 40 * S));
-        // A respring an hour later keeps it, and so does one a minute after that.
-        assert!(low_power_watch_survived(&last, 3640 * S));
-        assert!(low_power_watch_survived(&last, 3700 * S));
-        // It died at once: launchd's next start, and every one after it, has no helper.
-        assert!(!low_power_watch_survived(&last, 3711 * S));
-        assert!(!low_power_watch_survived(&last, 3722 * S));
-        assert!(!low_power_watch_survived(&last, 90_000 * S));
+        let (last, strikes) = (AtomicI64::new(0), AtomicU32::new(0));
+        let mut start = |second: i64| watch_survived(&last, &strikes, second * S);
+        assert!(start(40));
+        // A respring an hour later keeps it, and so do one soon after it and one a minute after that.
+        assert!(start(3640) && start(3650) && start(3710));
+        // It died at once, twice: launchd's next start, and every one after it, has no library.
+        assert!(start(3720));
+        assert!(!start(3730) && !start(3741) && !start(90_000));
     }
 
     #[test]

@@ -122,12 +122,15 @@ pub struct Snapshot {
     pub has_als: bool,
 }
 
-/// QuartzCore's FlipBook lifetime and its optional power-saving hint have separate setters.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Who says that iOS's Always-On Display is up. QuartzCore's FlipBook lifetime and its optional power-saving hint have
+/// separate setters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum AotSource {
     Service,
     PowerSaving,
+    /// SpringBoard (userland/boot-guard/oneios_always_on.m): iOS draws it itself, and to QuartzCore the display is on.
+    Live,
 }
 
 // Shared across processes. Backboardd updates this under the brightness lock.
@@ -1393,6 +1396,19 @@ pub fn on_set_properties_dict(entries: &[(Vec<u8>, PropVal)]) -> bool {
         }
     }
 
+    // 2c. iOS's display in its own words, from SpringBoard.
+    if let Some((state, _)) = get(b"OneiOSDisplayState").and_then(PropVal::as_number) {
+        if let Some(PropVal::String(reason)) = get(b"OneiOSDisplayReason") {
+            // (a line of it: what is not plain ASCII becomes a question mark)
+            let mut line = [0u8; 200];
+            let plain = reason.iter().map(|&b| if b == b' ' || b.is_ascii_graphic() { b } else { b'?' });
+            line.iter_mut().zip(plain).take(199).for_each(|(to, b)| *to = b);
+            logf!("ikernel: iOS's display: state %u, %s", state as c_uint, cbuf(&line).as_ptr());
+        }
+        on_display_state(state);
+        handled = true;
+    }
+
     // 3. Direct perceived `brightness` (integer 0..255 or 0..65536 or { value = N }).
     if let Some(bval) = get(b"brightness") {
         if let Some(v) = extract_brightness_int(bval) {
@@ -1776,9 +1792,14 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
         // On 24B156 FlipBook sets AOTEnable on enter/resume and clears it on exit/suspend.
         // Parameter 20 can be zero during that lifetime (Boot 31). Keep parameter-only clients
         // working, but let their zero cancel only an AOD request made by the parameter itself.
-        if source == AotSource::PowerSaving
-            && ((*sh).aot == Some(AotSource::Service) || (!enabled && (*sh).aot.is_none()))
-        {
+        // A live AOD has no FlipBook: should iOS go over to one after all, that is the one that counts.
+        let ours = match (source, (*sh).aot) {
+            (AotSource::Service, now) => enabled || now != Some(AotSource::Live),
+            (AotSource::PowerSaving, None) => enabled,
+            (AotSource::Live, None) => true,
+            (_, now) => now == Some(source),
+        };
+        if !ours {
             return;
         }
         (*sh).aot = enabled.then_some(source);
@@ -1791,7 +1812,8 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
                 (*sh).aod_entry_level = (*sh).level_u16;
                 (*sh).aod_entry_linear = (*sh).linear;
             }
-            (*sh).aot_left_ms = if enabled { 0 } else { monotonic_ms() };
+            // (a live AOD ends with a wake and with nothing else)
+            (*sh).aot_left_ms = if enabled || source == AotSource::Live { 0 } else { monotonic_ms() };
             (*sh).power_mode.set(next_mode);
             (*sh).sent_valid = false;
             Some(next_mode)
@@ -1803,9 +1825,37 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
         let source = match source {
             AotSource::Service => c"AOTEnable",
             AotSource::PowerSaving => c"IOMFB.set_parameter(AOT)",
+            AotSource::Live => c"SpringBoard",
         };
         logf!("ikernel: brightness: %s -> display power %s", source.as_ptr(), label.as_ptr());
     }
+}
+
+/// iOS's display state, as BacklightServices in SpringBoard counts it: 0 off, 1 Always-On Display, 2 on, 3 on and dimmed.
+/// A change to 1 is heard of when its fade is over, the others when they begin.
+///
+/// Off is one of iOS's own reasons to end its Always-On Display: Low Power Mode, a Focus, the heat. The power request that
+/// follows it is a real one then ([`resolve_power`]), and nothing that the hold is for.
+fn on_display_state(state: u64) {
+    match state {
+        0 => {
+            let sh = shared_ptr();
+            // SAFETY: sh points to valid Shared; guarded by shm::Lock.
+            unsafe {
+                let _hold = shm::Hold::new(&(*sh).lock);
+                if (*sh).aot == Some(AotSource::Live) {
+                    (*sh).aot = None;
+                }
+            }
+        }
+        1 => on_aot_enabled(true, AotSource::Live),
+        _ => on_aot_enabled(false, AotSource::Live),
+    }
+}
+
+/// A new SpringBoard begins with its display on. Whatever the one before it has said is over.
+pub fn on_springboard_start() {
+    on_aot_enabled(false, AotSource::Live);
 }
 
 /// Resolves a guest power request against the AOD state: the mode to send, and whether the request started an AOD
@@ -2663,5 +2713,80 @@ mod tests {
             assert_eq!(state(), (DISPLAY_POWER_OFF, false));
         }
         keep(false);
+    }
+
+    /// iOS goes on drawing its Always-On Display, and SpringBoard says when it is there.
+    #[test]
+    fn a_live_aod_ends_with_a_wake_or_when_ios_turns_it_off() {
+        let _g = TEST_GUARD.lock().unwrap();
+        reset_test_state();
+        let say = |name: &[u8], value: PropVal| {
+            let reason = (b"OneiOSDisplayReason".to_vec(), PropVal::String("on \u{2022}->off lock button".into()));
+            assert!(on_set_properties(&encode_bin(&PropVal::Dict(vec![(name.to_vec(), value), reason]))));
+        };
+        let board = |state: u64| say(b"OneiOSDisplayState", PropVal::Number { value: state, bits: 64 });
+        let flipbook = |on: bool| say(b"AOTEnable", PropVal::Bool(on));
+        let power = on_display_power;
+        let state = || (display_power_mode(), current_snapshot().aod_hold);
+        const ON: (u8, bool) = (DISPLAY_POWER_ON, false);
+        const OFF: (u8, bool) = (DISPLAY_POWER_OFF, false);
+        const LIVE: (u8, bool) = (DISPLAY_POWER_AOD, false);
+        const HELD: (u8, bool) = (DISPLAY_POWER_AOD, true);
+        for kept in [false, true] {
+            // SAFETY: TEST_GUARD.
+            unsafe { (*shared_ptr()).aod_keep = kept };
+            power(true);
+            // A lock. What QuartzCore says of a display that is on, and of a FlipBook that is not used, changes nothing.
+            board(1);
+            assert_eq!(state(), LIVE);
+            flipbook(false);
+            power(true);
+            board(1);
+            assert_eq!(state(), LIVE);
+            // A wake ends it at once, and the next Off is one.
+            board(2);
+            assert_eq!(state(), ON);
+            power(true);
+            power(false);
+            assert_eq!(state(), OFF);
+            // Low Power Mode, a Focus, the heat: iOS says so first. The picture stays until its power request.
+            power(true);
+            board(1);
+            board(0);
+            assert_eq!(state(), LIVE);
+            power(false);
+            assert_eq!(state(), OFF);
+            board(0);
+            assert_eq!(state(), OFF);
+            // The reason is over.
+            power(true);
+            board(1);
+            assert_eq!(state(), LIVE);
+            // An Off of which iOS says nothing: the panel stays lit, and the host draws its clock.
+            power(false);
+            assert_eq!(state(), HELD);
+            board(2);
+            assert_eq!(state(), HELD);
+            power(true);
+            assert_eq!(state(), ON);
+            // Should iOS hand over to its FlipBook all the same, everything is as without this.
+            board(1);
+            flipbook(true);
+            board(1);
+            board(0);
+            power(false);
+            assert_eq!(state(), HELD);
+            flipbook(false);
+            power(true);
+            assert_eq!(state(), ON);
+            // SpringBoard ends, and the next one begins with its display on.
+            board(1);
+            on_springboard_start();
+            assert_eq!(state(), ON);
+            on_springboard_start();
+            assert_eq!(state(), ON);
+        }
+        // SAFETY: as above.
+        unsafe { (*shared_ptr()).aod_keep = false };
     }
 }

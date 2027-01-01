@@ -1145,19 +1145,28 @@ The profile selection has host coverage. The visual result needs a phone boot.
 Build the signed SpringBoard guard with `oneios-tool build ikernel guest --guest-parts boot-guard`.
 An updated runtime stages `/usr/local/lib/liboneios-boot-guard.dylib` during native preparation.
 
-The same library tells xnuhost about iOS's Low Power Mode (`oneios_low_power.m`, 2026-12-29). In a session with a
-performance mode ([s25.md](s25.md), `perf-mode`) xnuhost sets `ONEIOS_LOW_POWER_WATCH=1` for ikernel, which loads the
-library into every SpringBoard as its last helper, with `ONEIOS_LOW_POWER_WATCH=only` in the environment (`guard` where
-the startup guard is armed too). From 20 s after its start it writes `low_power.request` (`{"action":"low_power",
-"enable":true}`) into `/private/var/oneios/run` at the start and at each `NSProcessInfoPowerStateDidChangeNotification`.
-Other sessions do not load it for this. A SpringBoard that starts within a minute of the last start with the helper goes
-without it, and so does every later one of the session, so a helper that cannot load costs one start and not iOS
-(`ikernel: SpringBoard ended soon after its start: no Low Power Mode watch in this session`). Host-tested only; whether
-iOS lets Low Power Mode be turned on in a session is not known yet. Proof lines: `ikernel: control: iOS's Low Power Mode is
-on`, then `ikernel: perf mode: cool (Low Power Mode)`.
-Only the first SpringBoard on the Galaxy S25 FE profile with iOS 27.3 loads it. The
+Only the first SpringBoard on the Galaxy S25 FE profile with iOS 27.3 loads it for that. The
 [startup check](native-runtime.md#s25-fe-springboard-startup) uses Darwin notifications and a main-queue
 callback. It never triggers solely because the display is static.
+
+### SpringBoard's library
+
+The same library has two more jobs, in every SpringBoard of a session that wants them. ikernel loads it as SpringBoard's last
+helper, with what it is there for in the environment: `ONEIOS_SPRINGBOARD_WATCH=low-power,always-on`, and `guard` in the list
+where the startup guard is armed too. Each begins 20 s after SpringBoard.
+
+- **`low-power`** (`oneios_low_power.m`, 2026-12-29), in a session with a performance mode ([s25.md](s25.md), `perf-mode`; xnuhost
+  sets `ONEIOS_LOW_POWER_WATCH=1` for ikernel). It tells xnuhost about iOS's Low Power Mode: `low_power.request`
+  (`{"action":"low_power","enable":true}`) in `/private/var/oneios/run` at the start and at each
+  `NSProcessInfoPowerStateDidChangeNotification`. Host-tested only; whether iOS lets Low Power Mode be turned on in a session is
+  not known yet. Proof lines: `ikernel: control: iOS's Low Power Mode is on`, then `ikernel: perf mode: cool (Low Power Mode)`.
+- **`always-on`** (`oneios_always_on.m`, 2027-01-01), where the phone's row sets `ONEIOS_AOD_KEEP=1` (the base S25) and not with
+  `ikernel-features=-aod-live`. It keeps iOS's Always-On Display drawing and tells ikernel what iOS's display does
+  ([hardware.md](hardware.md#a-live-always-on-display)).
+
+Other sessions do not load it. A library that SpringBoard cannot load, or that ends it, costs two starts and not iOS: after the
+second start in a row that comes within a minute of the one before, SpringBoard goes without it for the rest of the session
+(`ikernel: SpringBoard ended twice soon after its start: no watch in it for the rest of this session`).
 
 ## Import a saved Wi-Fi network
 

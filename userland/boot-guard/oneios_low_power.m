@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Tells xnuhost when iOS's Low Power Mode goes on and off: it is the Cool mode of a session with performance modes
 // (docs/s25.md, docs/userland.md). SpringBoard is there for the whole session and hears Foundation's public
-// notification. iKernel loads this library into it for that only with ONEIOS_LOW_POWER_WATCH in the environment
+// notification. iKernel loads this library into it for that only with "low-power" in ONEIOS_SPRINGBOARD_WATCH
 // (runtime/ikernel/src/proc.rs, image_dylibs). Not booted.
 #import <Foundation/Foundation.h>
 
-#include <stdlib.h>
-#include <string.h>
-
 #include "oneios_low_power.h"
+#include "oneios_watch.h"
 
 static const char kRunFolder[] = "/private/var/oneios/run";
 static const int64_t kStartDelay = 20 * (int64_t)NSEC_PER_SEC;
@@ -32,8 +30,7 @@ static void tell(int tries)
 __attribute__((constructor))
 static void start_low_power_watch(void)
 {
-    const char *name = getprogname();
-    if (!getenv("ONEIOS_LOW_POWER_WATCH") || !name || strcmp(name, "SpringBoard") != 0)
+    if (!oneios_watch_wants("low-power"))
         return;
     queue = dispatch_queue_create("org.oneios.low-power", DISPATCH_QUEUE_SERIAL);
     // SpringBoard's own start comes first.

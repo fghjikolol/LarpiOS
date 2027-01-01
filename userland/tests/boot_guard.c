@@ -21,7 +21,7 @@ static const char *program, *watch_word;
 #define dispatch_get_main_queue() 1
 #define dispatch_get_global_queue(priority, flags) 2
 #define getprogname() program
-#define getenv(name) (assert(!strcmp(name, "ONEIOS_LOW_POWER_WATCH")), watch_word)
+#define getenv(name) (assert(!strcmp(name, "ONEIOS_SPRINGBOARD_WATCH")), watch_word)
 #define getpid() current_pid
 #define _exit(status) (exited = (status))
 #define write(fd, data, length) (length)
@@ -85,10 +85,10 @@ int main(void)
     program = "backboardd";
     start_guard();
     assert(!timer);
-    program = "SpringBoard"; watch_word = "only";
+    program = "SpringBoard"; watch_word = "low-power,always-on";
     start_guard();
     assert(!timer); // loaded for Low Power Mode alone
-    watch_word = "guard"; begin(); tick(); tick(); assert(exited == 1);
+    watch_word = "guard,low-power"; begin(); tick(); tick(); assert(exited == 1);
     watch_word = NULL;
     begin(); finished = 1; tick(); assert(!timer && !main_work && !exited);
     begin(); blanked = 1; tick(); assert(!timer && !exited);

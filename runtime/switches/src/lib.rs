@@ -173,6 +173,8 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-aod-keep",
     "start-order",
     "-start-order",
+    "aod-live",
+    "-aod-live",
     // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
     "guest-oom-first",
     "-guest-oom-first",
@@ -259,8 +261,8 @@ pub const SWITCHES: &[Switch] = &[
             conf("aod-clock", Kind::Choice(&["off", "auto", "always"]), "off", None),
             "Display",
             "Clock on the Always-On Display",
-            "auto: when iOS turns its Always-On Display off or shows nothing there, OneiOS shows the time, the date and the \
-             battery until you wake the phone. always: from the start, in place of iOS's picture. off: iOS's picture only.",
+            "auto: iOS's own picture, and the time, the date and the battery in its place where it is missing. always: that \
+             plain clock from the start. off: iOS's picture only.",
         )
     },
     Switch {
@@ -738,7 +740,7 @@ pub const SWITCHES: &[Switch] = &[
             "iDroid features",
             "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
              export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint; \
-             on the Galaxy S25 also ntstat, aod-keep, start-order. Empty leaves every feature on by default.",
+             on the Galaxy S25 also ntstat, aod-keep, aod-live, start-order. Empty leaves every feature on by default.",
         )
     },
     Switch {

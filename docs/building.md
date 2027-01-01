@@ -3171,7 +3171,8 @@ Run `oneios-tool build ikernel guest --guest-parts status-bar` to build just the
 The normal iOS guest set and both release builders include it.
 
 Run `oneios-tool build ikernel guest --guest-parts boot-guard` to build and sign the arm64e
-[S25 FE startup guard](native-runtime.md#s25-fe-springboard-startup) on its own. The full guest
+[SpringBoard library](userland.md#springboards-library) on its own, which has the
+[S25 FE startup guard](native-runtime.md#s25-fe-springboard-startup) in it. The full guest
 and release builds include it automatically. `oneinstaller` remains a separate opt-in guest part.
 Installing its `OneInstaller.app` with `phone ikernel install-guest-app` also links
 the helper as `/var/jb/bin/oneinstaller`. See [Jailbreak support](jailbreak.md).

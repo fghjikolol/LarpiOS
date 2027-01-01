@@ -7175,11 +7175,49 @@ lock fade and through the next minute, then tap and use the power key to
 wake. With AOD disabled in Settings, check that locking blanks the panel.
 Physical refresh and luminance require a device measurement.
 
+### A live Always-On Display
+
+An iPhone's display can show the next pictures by itself. Apple calls that the FlipBook. Some seconds after the lock iOS
+leaves it a few pictures of the Lock Screen, stops drawing, fades its light to the floor and turns its own side of the display
+off. The registry says that the panel here has one too (`always-on-device-flipbook` of `/arm-io/disp0`, as on the iPhone), and
+it has none: what stays is a black picture, or the host's clock below.
+
+iOS also has a live mode, for what needs more than the FlipBook can show. It goes on drawing its Lock Screen, with the
+wallpaper, the widgets and the notifications, a change a minute. BacklightServices chooses it for a display without a FlipBook
+([vphone-cli](https://github.com/Lakr233/vphone-cli) gets it that way on iOS 27.0.1 and 27.1), and also while anyone holds a
+`BLSAssertion` with `BLSDisableFlipbookAttribute`, as parts of SpringBoard do. With `ONEIOS_AOD_KEEP=1` (the base S25's row)
+SpringBoard's library holds one for the whole session (`userland/boot-guard/oneios_always_on.m`, [userland.md](userland.md#springboards-library)).
+`ikernel-features=-aod-live` turns that off.
+
+To the kernel a live AOD is a display that is on, only darker: no `AOTEnable`, no power request. So the library also sets two
+properties of `AppleARMBacklight`, which `ikernel/src/brightness.rs` takes:
+
+| `OneiOSDisplayState` | When | What ikernel does |
+|---|---|---|
+| 1 | AOD is up, its fade is over | as `AOTEnable`: dimmed AOD on both power links, VSync at 1 Hz. iOS's compositor draws with every VSync, so that is a picture a second |
+| 2, 3 | iOS begins to light its display, or has | AOD ends at once, before the first picture of the wake |
+| 0 | iOS begins to end AOD by itself: Low Power Mode, a Focus that wants it, heat | the power request that follows is a real Off: no hold and no clock of the host's |
+
+`OneiOSDisplayReason` is iOS's own line about the change, for the log. An Off of which SpringBoard says nothing is held as
+before, and should iOS use the FlipBook after all (`AOTEnable`), everything is as without this. A new SpringBoard begins with
+its display on.
+
+
+Proof lines in `xnuhost.log`: some 20 s after SpringBoard's start `ikernel: iOS's display: state 2, asked for a live Always-On
+Display: ...`, at a lock `state 1, ...` and `ikernel: brightness: SpringBoard -> display power AOD`, at the wake `state 2, ...` and
+`SpringBoard -> display power ON`. Between them no `display off asked during AOD` and no `aod clock: ... the host shows the time`.
+
+Tried on 2027-01-01 in SpringBoard itself, in Apple's simulators of iOS 26.5 and 27.0, whose display service was told that
+there is a FlipBook, as it is here. Without the library iOS had gone over to the FlipBook some seconds after the lock. With it
+the FlipBook stayed off and the Lock Screen live for a minute, until the wake. The library said 1 when the fade was over, 3
+seconds after the lock button, and 2 at once with the wake. iOS 27.1 chooses by the same rule (read in its code). ikernel and the
+bridge are host-tested. Not booted on a phone.
+
 ### The host's clock in Always-On Display
 
-iOS turns its display off during AOD when it sees no reason to show it (a pocket, a phone face down). The panel stays in AOD
-(the hold of `ikernel/src/brightness.rs`), but iOS draws nothing more. With `aod-clock=auto|always` xnuhost draws a clock of its
-own then (`runtime/xnuhost/src/ikernel_host/aod_clock.rs`; default `off`, `auto` on the base S25):
+Where iOS hands its AOD over to the FlipBook, the panel stays in AOD (the hold of `ikernel/src/brightness.rs`), but iOS draws
+nothing more. With `aod-clock=auto|always` xnuhost draws a clock of its own then
+(`runtime/xnuhost/src/ikernel_host/aod_clock.rs`; default `off`, `auto` on the base S25):
 
 - **When.** `MSG_POWER` on `brightness.sock` carries a flag, `POWER_HELD`, while AOD goes on without iOS. `auto` starts with it,
   and also when iOS's picture is black: xnuhost reads the GPU host's one-shot snapshot 2.5, 6, 12 and 30 s into AOD and every

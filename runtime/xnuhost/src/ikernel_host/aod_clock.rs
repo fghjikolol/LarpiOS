@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! The host's own clock for the Always-On Display (`aod-clock=off|auto|always`).
 //!
-//! iOS ends its Always-On Display for reasons of its own (a pocket, a phone face down, nobody near it) and turns its
-//! display off. ikernel then keeps the panel in AOD (`brightness::resolve_power`, the hold), but iOS believes that the
-//! display is off and draws no more: the picture is whatever it left there, black after a fade, and its clock would
-//! stand still. With `auto` this file draws the time from there on, and also when iOS's picture is black without that;
-//! with `always` from the start of AOD. It uses the two paths a locked session has anyway: the GPU host lets go of the
+//! iOS leaves its Always-On Display to a part of the panel that only an iPhone has, the FlipBook, and turns its side of
+//! the display off. Where SpringBoard's library (`userland/boot-guard/oneios_always_on.m`) keeps iOS drawing, this file
+//! has nothing to do. Without it ikernel keeps the panel in AOD (`brightness::resolve_power`, the hold), but iOS believes
+//! that the display is off and draws no more: the picture is whatever it left there, black after a fade, and its clock
+//! would stand still. With `auto` this file draws the time from there on, and also when iOS's picture is black without
+//! that; with `always` from the start of AOD. It uses the two paths a locked session has anyway: the GPU host lets go of the
 //! panel as for a display off (`KgslBoost::take_panel`), and the picture goes through the dumb buffers as a frame drawn
 //! on the CPU does (`Panel::host_picture`). One picture a minute.
 //!

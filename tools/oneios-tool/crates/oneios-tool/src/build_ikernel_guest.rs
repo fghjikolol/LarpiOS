@@ -11,7 +11,8 @@
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
 //! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
-//! - `boot-guard`: SpringBoard startup guard and Low Power Mode watch (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
+//! - `boot-guard`: SpringBoard's library (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`: startup
+//!   guard, Low Power Mode watch and live Always-On Display
 //! - `passcode`: opt-in software passcode (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-passcode.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `oneinstaller`: legacy standalone installer, built only when explicitly selected.
@@ -3783,12 +3784,16 @@ pub(crate) fn plan_units(
                 let path = oneios_package::pack::IKERNEL_BOOT_GUARD;
                 units.push(GuestUnit {
                     cache_key: "boot-guard".into(),
-                    label: "SpringBoard startup guard and Low Power Mode watch".into(),
+                    label: "SpringBoard startup guard, Low Power Mode watch and live Always-On Display".into(),
                     sources: vec![
                         require_file(&dir.join("oneios_boot_guard.c"))?,
                         require_file(&dir.join("oneios_low_power.m"))?,
+                        require_file(&dir.join("oneios_always_on.m"))?,
                     ],
-                    extra_inputs: vec![require_file(&dir.join("oneios_low_power.h"))?],
+                    extra_inputs: vec![
+                        require_file(&dir.join("oneios_low_power.h"))?,
+                        require_file(&dir.join("oneios_watch.h"))?,
+                    ],
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: Path::new("guest").join(path),
@@ -3806,6 +3811,8 @@ pub(crate) fn plan_units(
                         &format!("/{path}"),
                         "-framework",
                         "Foundation",
+                        "-framework",
+                        "IOKit",
                     ]
                     .into_iter()
                     .map(str::to_owned)
@@ -5493,6 +5500,8 @@ int main(void) {
             ("userland/boot-guard/oneios_boot_guard.c", ""),
             ("userland/boot-guard/oneios_low_power.m", ""),
             ("userland/boot-guard/oneios_low_power.h", ""),
+            ("userland/boot-guard/oneios_always_on.m", ""),
+            ("userland/boot-guard/oneios_watch.h", ""),
             ("userland/ikernel-passcode/passcode.m", ""),
             ("userland/ikernel-passcode/store.h", ""),
             ("userland/ikernel-passcode/store.m", ""),
@@ -5720,8 +5729,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(bar.target, "arm64e-apple-ios16.0");
         let guard = by_key("boot-guard");
         let guard_dir = dir.join("userland/boot-guard");
-        assert_eq!(guard.sources, [guard_dir.join("oneios_boot_guard.c"), guard_dir.join("oneios_low_power.m")]);
-        assert_eq!(guard.extra_inputs, [guard_dir.join("oneios_low_power.h")]);
+        assert_eq!(
+            guard.sources,
+            ["oneios_boot_guard.c", "oneios_low_power.m", "oneios_always_on.m"].map(|name| guard_dir.join(name))
+        );
+        assert_eq!(guard.extra_inputs, ["oneios_low_power.h", "oneios_watch.h"].map(|name| guard_dir.join(name)));
         assert_eq!(guard.expected_arch, "arm64e");
         assert_eq!(guard.target, "arm64e-apple-ios27.0");
         assert_eq!(guard.sign_id, "org.oneios.BootGuard");
@@ -5739,7 +5751,9 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
                 "-install_name",
                 "/usr/local/lib/liboneios-boot-guard.dylib",
                 "-framework",
-                "Foundation"
+                "Foundation",
+                "-framework",
+                "IOKit"
             ]
         );
         let island = by_key("ultra-island");

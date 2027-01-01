@@ -48,6 +48,10 @@ mkdir -p "$B"
   "$B/boot-guard" && ok "SpringBoard startup recovery" || bad "SpringBoard startup recovery"
 "$CC" -std=c11 -Wall -Wextra -Werror "$HERE/low_power.c" -o "$B/low-power" &&
   "$B/low-power" && ok "Low Power Mode word for xnuhost" || bad "Low Power Mode word for xnuhost"
+if [ "$(uname -s)" = Darwin ]; then
+  "$CC" -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -I"$HERE/mock-darwin" "$HERE/always_on.m" \
+    -framework Foundation -o "$B/always-on" && "$B/always-on" && ok "Always-On Display that goes on" || bad "Always-On Display that goes on"
+fi
 FLAGS="-std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -DONEIOS_HOST_TEST -O1 -Wall -Wextra -Werror"
 [ "$(uname -s)" != Darwin ] || FLAGS="$FLAGS -D_DARWIN_C_SOURCE"   # flock, setgroups, O_NOFOLLOW are BSD's
 for name in oneios-init oneios-bootstat oneios-seed oneios-thermal; do
