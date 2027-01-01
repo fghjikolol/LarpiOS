@@ -4360,6 +4360,7 @@ impl Config {
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
             "ikernel-gpu-library" => self.ikernel.gpu_library.as_str().to_string(),
+            "ikernel-island" => self.ikernel.island.clone(),
             "native-cellular" => on(self.native_cellular.unwrap_or(false)),
             "s26-cellular" => on(self.s26_cellular),
             "cell-slot" => {
