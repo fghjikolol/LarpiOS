@@ -21,6 +21,7 @@ use crate::trap::{copy_in, copy_out, Sys};
 use crate::{bsd_if, kevent, lock, path, shm, vm};
 
 mod delegation;
+mod look;
 pub(crate) mod netagent;
 pub(crate) mod netsrc;
 pub(crate) mod ntstat;
@@ -693,13 +694,20 @@ pub fn necp_route_tick() {
     if !G_HAS_NECP.load(Ordering::SeqCst) {
         return;
     }
-    let _lock = lock::Hold::new(&G_NECP_LOCK);
-    unsafe {
-        if have_clients() {
-            refresh_route();
-        } else {
-            stop_unused_route_watch();
+    {
+        let _lock = lock::Hold::new(&G_NECP_LOCK);
+        // SAFETY: under the lock.
+        unsafe {
+            if !have_clients() {
+                stop_unused_route_watch();
+                return;
+            }
         }
+    }
+    if let Some(look) = look::for_check() {
+        let _lock = lock::Hold::new(&G_NECP_LOCK);
+        // SAFETY: under the lock.
+        unsafe { install_look(&look) };
     }
 }
 
@@ -957,11 +965,19 @@ pub mod tcp_endpoints {
 
 // Called by the epoll thread, independently of any guest call on the descriptor.
 pub fn necp_route_event() {
+    if network_changed() {
+        bsd_if::invalidate_socket_interfaces();
+        look::renew(0); // this thread serves every event of the process: it does not wait
+    }
+}
+
+/// Empties the watch. Whether one of the two files that describe the network was replaced.
+fn network_changed() -> bool {
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
         let src = *G_ROUTE_SOURCE.get();
         if src < 0 {
-            return; // last client already closed
+            return false; // last client already closed
         }
         #[repr(C, align(8))]
         struct InotifyBuf([u8; 4096]);
@@ -976,13 +992,12 @@ pub fn necp_route_event() {
                 && pos + hdr + elen <= n as usize
                 && matches!(before_nul(&buf.0[pos + hdr..pos + hdr + elen]), b"network-v4" | b"network-dns");
             if (e.mask & IN_Q_OVERFLOW) != 0 || name_matches {
-                bsd_if::invalidate_socket_interfaces();
-                refresh_route();
-                break;
+                return true;
             }
             pos += hdr + elen;
         }
     }
+    false
 }
 
 pub fn net_fd_closed(fd: c_int) {
@@ -1059,7 +1074,7 @@ pub fn necp_from_fileport(key: u64, fd: c_int) {
         return;
     }
     let _lock = lock::Hold::new(&G_NECP_LOCK);
-    // SAFETY: as in refresh_route, hold the mapped state lock before syncing.
+    // SAFETY: as in install_look, hold the mapped state lock before syncing.
     unsafe {
         if let Some(desc) = necp_list().iter_mut().find(|d| d.fileports.contains(&key)) {
             let first = desc.fds.is_empty();
@@ -1190,7 +1205,8 @@ pub fn necp_reset(how: NecpReset) {
         G_HAS_NECP.store(!necp_list().is_empty(), Ordering::SeqCst);
         if how != NecpReset::Spawn && have_clients() {
             start_route_watch();
-            refresh_route();
+            // No other guest thread is there that could wait for the lock.
+            install_look(&look::usable());
         }
         for fd in closing {
             close(fd);
@@ -5783,6 +5799,7 @@ struct NecpInner {
     flow_updates: bool,
     routes: NecpRoutes,
     dns_hash: u32,
+    looked_ns: u64, // when the look behind `routes` and `dns_hash` began
     policy_generation: u64,
     agent_generation: u64,
     noffered: usize,
@@ -6124,7 +6141,7 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
     if !G_HAS_SOCKET_FLOWS.load(Ordering::Relaxed) {
         return false;
     }
-    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    let hold = lock::Hold::new(&G_NECP_LOCK);
     // SAFETY: the descriptor list and the selected shared state are locked in
     // the same order as necp_action. No network I/O is performed under either.
     unsafe {
@@ -6145,7 +6162,7 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
         if matches!(check, SocketCheck::WebKit(expected) if expected != cookie) || socket_cookie(fd) != Some(cookie) {
             return false;
         }
-        refresh_route();
+        let _lock = refresh_route(hold);
         for desc in necp_list() {
             if desc.socket_cookie_for(NecpSocketRef::Fd(fd)) != Some(cookie) || desc.fds.is_empty() {
                 continue;
@@ -6274,16 +6291,26 @@ fn necp_uplink_ready(routes: &NecpRoutes, root: &Path) -> bool {
     active_ip != 0 && network_v4_matches_source(root, active_ip)
 }
 
-unsafe fn refresh_route() {
-    let mut routes = bsd_if::net_necp_interfaces();
-    let root = Path::new(OsStr::from_bytes(path::root().to_bytes()));
-    if !necp_uplink_ready(&routes, root) {
-        routes.primary = 0;
-    }
+/// Runs `f` with the lock let go and takes it again. What the caller read under it before may be gone.
+fn without_lock<'a, T>(hold: lock::Hold<'a>, f: impl FnOnce() -> T) -> (lock::Hold<'a>, T) {
+    let lock = hold.l_;
+    drop(hold);
+    let result = f();
+    (lock::Hold::new(lock), result)
+}
+
+// Caller holds G_NECP_LOCK with `hold` and uses the one it gets back.
+unsafe fn refresh_route(hold: lock::Hold) -> lock::Hold {
+    let (hold, look) = without_lock(hold, look::usable);
+    // SAFETY: the lock is held again.
+    unsafe { install_look(&look) };
+    hold
+}
+
+// Caller holds G_NECP_LOCK. Nothing in here asks the host's kernel for the network.
+unsafe fn install_look(look: &look::Look) {
     let policy_generation = policy_session::generation();
     let agent_generation = netagent::generation();
-    // Compute the DNS digest once outside descriptor locks so clients re-evaluate immediately.
-    let dns_hash = if routes.primary != 0 { host_dns4_hash() } else { 0 };
     unsafe {
         for desc in necp_list().iter_mut() {
             let state_ptr = desc.state.0;
@@ -6299,7 +6326,11 @@ unsafe fn refresh_route() {
                     client.read = false;
                 }
             }
-            if !state.install_routes(routes, dns_hash) && !policy_changed {
+            let newer = look.begun_ns >= state.looked_ns;
+            if newer {
+                state.looked_ns = look.begun_ns;
+            }
+            if !(newer && state.install_routes(look.routes, look.dns_hash)) && !policy_changed {
                 continue;
             }
             if let Some(fd) = desc.fds.first() {
@@ -6817,10 +6848,51 @@ fn necp_interface(
     NecpInterface { name: raw_name, index, generation, ty, delegate, flags, mtu }
 }
 
+/// COPY_INTERFACE. Linux is asked for the interface, so this runs without NECP's lock.
+fn necp_copy_interface(a: &[u64]) -> Sys {
+    let size = a[5] as usize;
+    // SAFETY: the caller has checked both guest ranges, and the copies report a fault.
+    unsafe {
+        if a[2] == 0 || a[3] != 4 || size < size_of::<NecpInterface>() {
+            return Sys::fail(d::EINVAL_);
+        }
+        let Some(req_index) = read_guest::<u32>(a[2]) else { return Sys::fail(d::EFAULT_) };
+        let iface = if req_index == INTERFACE_INDEX {
+            let (mtu, ipv6_routable) = bsd_if::necp_wifi_details();
+            necp_wifi_interface(mtu, ipv6_routable)
+        } else if req_index == CELL_INTERFACE_INDEX {
+            // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
+            necp_interface(b"pdp_ip0", CELL_INTERFACE_INDEX, 1, 5, 0, 0x1401, bsd_if::net_if_mtu(CELL_INTERFACE_INDEX))
+        } else if req_index == bsd_if::IFINDEX_LO {
+            necp_interface(b"lo0", bsd_if::IFINDEX_LO, 1, 1, 0, 0, 16384)
+        } else if req_index == bsd_if::IFINDEX_AWDL && bsd_if::net_if_linux_index(req_index).is_some() {
+            // AWDL is link-local and multicast capable, without DNS or a routable default path.
+            necp_interface(
+                bsd_if::IFNAME_AWDL.to_bytes(),
+                req_index,
+                1,
+                4,
+                0,
+                NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
+                bsd_if::net_if_mtu(req_index),
+            )
+        } else if let Some(tun) = utun::necp_interface(req_index) {
+            tun
+        } else {
+            return Sys::fail(d::ENOENT_);
+        };
+        let n = size_of::<NecpInterface>();
+        if !write_guest(a[4], &iface) || !zero_guest(a[4] + n as u64, size - n) {
+            return Sys::fail(d::EFAULT_);
+        }
+        Sys::ok(0)
+    }
+}
+
 fn necp_action(a: &[u64]) -> Sys {
     use crate::bsd_sysctl::{copy_in, copy_out};
     let fd = a[0] as c_int;
-    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    let hold = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
         let Some(owner) = necp_descriptor(fd) else {
             return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::err(ENODEV) });
@@ -6828,7 +6900,6 @@ fn necp_action(a: &[u64]) -> Sys {
         if owner.policy_session.is_some() {
             return Sys::fail(d::err(ENODEV));
         }
-        let state_ptr = owner.state.0;
         let size = a[5] as usize;
         if a[2] != 0 && a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
             return Sys::fail(d::EFAULT_);
@@ -6837,48 +6908,8 @@ fn necp_action(a: &[u64]) -> Sys {
             return Sys::fail(d::EFAULT_);
         }
         if a[1] == 9 {
-            // COPY_INTERFACE
-            if a[2] == 0 || a[3] != 4 || size < size_of::<NecpInterface>() {
-                return Sys::fail(d::EINVAL_);
-            }
-            let Some(req_index) = read_guest::<u32>(a[2]) else { return Sys::fail(d::EFAULT_) };
-            let iface = if req_index == INTERFACE_INDEX {
-                let (mtu, ipv6_routable) = bsd_if::necp_wifi_details();
-                necp_wifi_interface(mtu, ipv6_routable)
-            } else if req_index == CELL_INTERFACE_INDEX {
-                // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
-                necp_interface(
-                    b"pdp_ip0",
-                    CELL_INTERFACE_INDEX,
-                    1,
-                    5,
-                    0,
-                    0x1401,
-                    bsd_if::net_if_mtu(CELL_INTERFACE_INDEX),
-                )
-            } else if req_index == bsd_if::IFINDEX_LO {
-                necp_interface(b"lo0", bsd_if::IFINDEX_LO, 1, 1, 0, 0, 16384)
-            } else if req_index == bsd_if::IFINDEX_AWDL && bsd_if::net_if_linux_index(req_index).is_some() {
-                // AWDL is link-local and multicast capable, without DNS or a routable default path.
-                necp_interface(
-                    bsd_if::IFNAME_AWDL.to_bytes(),
-                    req_index,
-                    1,
-                    4,
-                    0,
-                    NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
-                    bsd_if::net_if_mtu(req_index),
-                )
-            } else if let Some(tun) = utun::necp_interface(req_index) {
-                tun
-            } else {
-                return Sys::fail(d::ENOENT_);
-            };
-            let n = size_of::<NecpInterface>();
-            if !write_guest(a[4], &iface) || !zero_guest(a[4] + n as u64, size - n) {
-                return Sys::fail(d::EFAULT_);
-            }
-            return Sys::ok(0);
+            drop(hold);
+            return necp_copy_interface(a);
         }
         let action = a[1];
         let copy = matches!(action, 4 | 16 | 26);
@@ -6899,20 +6930,23 @@ fn necp_action(a: &[u64]) -> Sys {
                 return Sys::fail(e);
             }
             start_route_watch();
-            refresh_route();
+            drop(refresh_route(hold));
             return Sys::ok(0);
         }
+        let mut look = copy && (action == 4 || *G_ROUTE_SOURCE.get() < 0);
         if action == 1 {
             if size == 0 || size > delegation::PARAMETERS_MAX {
                 return Sys::fail(d::EINVAL_);
             }
             start_route_watch(); // subscribe before sampling
-            refresh_route();
-        } else if copy && (action == 4 || *G_ROUTE_SOURCE.get() < 0) {
-            refresh_route();
+            look = true;
         }
-        // Route refresh may have visited the entire list. Reborrow this descriptor.
-        let Some(owner) = necp_descriptor(fd) else { return Sys::fail(d::EBADF_) };
+        let _lock = if look { refresh_route(hold) } else { hold };
+        // The lock was let go for the look: another thread can have closed the descriptor.
+        let Some(owner) = necp_descriptor(fd).filter(|d| d.policy_session.is_none()) else {
+            return Sys::fail(d::EBADF_);
+        };
+        let state_ptr = owner.state.0;
         let _hold = shm::Hold::new(&(*state_ptr).lock);
         let state = &mut (*state_ptr).inner;
         state.withdraw_claimed(owner);

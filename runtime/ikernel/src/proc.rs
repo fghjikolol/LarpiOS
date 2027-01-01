@@ -1668,7 +1668,7 @@ const kSlotNames: [Option<&CStr>; 8] = [
     Some(c"netagent"),
     Some(c"necp-policies"),
     Some(c"fsevents"),
-    None,
+    Some(c"necp-look"),
 ];
 
 pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {

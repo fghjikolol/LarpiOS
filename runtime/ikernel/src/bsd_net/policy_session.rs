@@ -78,6 +78,7 @@ static PROVIDER_NO_UPLINK_LOGGED: core::sync::atomic::AtomicBool = core::sync::a
 /// Called once before the first guest fork. The arena is shared by all guests.
 pub(crate) fn init() {
     super::socket_attrs::init();
+    super::look::init();
     let p = crate::proc::shared_slot(c"necp-policies", size_of::<Registry>()).cast::<Registry>();
     assert!(!p.is_null());
     REGISTRY.store(p, Ordering::Release);
