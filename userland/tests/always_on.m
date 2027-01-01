@@ -4,16 +4,20 @@
 #undef NDEBUG
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <dlfcn.h>
 
 // The kernel: what it was told, in order.
 static NSMutableArray<NSNumber *> *heard;
 static NSString *reason;
-static void hear(NSDictionary *words)
+static kern_return_t hear(unsigned int service, CFTypeRef properties)
 {
-    assert(words.count == 2);
+    NSDictionary *words = (__bridge NSDictionary *)properties;
+    assert(service && words.count == 2);
     [heard addObject:words[@"OneiOSDisplayState"]];
     reason = words[@"OneiOSDisplayReason"];
+    return KERN_SUCCESS;
 }
+#define dlsym(where, name) (assert(!strcmp(name, "IORegistryEntrySetCFProperties")), (void *)hear)
 
 #include "../boot-guard/oneios_always_on.m"
 

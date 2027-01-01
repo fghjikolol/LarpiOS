@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// iOS's own Always-On Display on a panel that is not Apple's (docs/hardware.md, "Always-On Display").
+// iOS's own Always-On Display on a panel that is not Apple's (docs/hardware.md, "A live Always-On Display").
 //
 // An iPhone's display can show the next pictures by itself, which Apple calls its FlipBook. Some seconds after the lock
 // iOS leaves it a few of them, stops drawing and turns its own side of the display off. Here that left a black panel.
@@ -12,9 +12,10 @@
 //
 // iKernel loads this library into SpringBoard for it only with "always-on" in ONEIOS_SPRINGBOARD_WATCH
 // (runtime/ikernel/src/proc.rs, image_dylibs). Apple's classes are looked up at run time: where iOS has changed them,
-// nothing happens here. Tried in the iOS 27 simulator; not booted on a phone.
+// nothing happens here. Tried in the SpringBoard of the iOS 26.5 and 27.0 simulators; not booted on a phone.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 
 #include "oneios_watch.h"
 
@@ -37,13 +38,18 @@ enum { kOff, kAlwaysOn, kOn, kDimmed };
 static const int64_t kStartDelay = 20 * (int64_t)NSEC_PER_SEC;
 static const int64_t kRetryDelay = 10 * (int64_t)NSEC_PER_SEC;
 
+// The SDK keeps this function of IOKit from apps for iOS. Apple's own display service calls it all the time.
+typedef kern_return_t (*SetProperties)(io_object_t entry, CFTypeRef properties);
+
 static void tell(NSInteger state, NSString *why)
 {
+    SetProperties set = (SetProperties)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperties");
     io_service_t backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
     if (!backlight)
         return;
     NSDictionary *words = @{@"OneiOSDisplayState" : @(state), @"OneiOSDisplayReason" : why ?: @""};
-    IORegistryEntrySetCFProperties(backlight, (__bridge CFDictionaryRef)words);
+    if (set)
+        set(backlight, (__bridge CFDictionaryRef)words);
     IOObjectRelease(backlight);
 }
 
@@ -113,7 +119,7 @@ static BOOL start(void)
     [backlight addObserver:watch];
     assertion = [[holder alloc] initWithExplanation:@"OneiOS: the panel has no FlipBook" attributes:@[ [flipbook disableFlipbook] ]];
     [assertion acquireWithObserver:nil];
-    tell([backlight backlightState], [NSString stringWithFormat:@"its Always-On Display is live: %@", assertion]);
+    tell([backlight backlightState], [NSString stringWithFormat:@"asked for a live Always-On Display: %@", assertion]);
     return YES;
 }
 

@@ -14,6 +14,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build it for iOS
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          cd userland/boot-guard
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
+            -install_name /usr/local/lib/liboneios-boot-guard.dylib -framework Foundation -framework IOKit \
+            oneios_boot_guard.c oneios_low_power.m oneios_always_on.m -o "$RUNNER_TEMP/lib.dylib"
+          nm -m "$RUNNER_TEMP/lib.dylib" | grep -i "undefined.*\(IO\|dlsym\)"
+          otool -L "$RUNNER_TEMP/lib.dylib"
       - name: Test SpringBoard's library on this Mac
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -Iuserland/tests/mock-darwin \
