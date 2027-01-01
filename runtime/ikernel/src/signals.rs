@@ -1177,8 +1177,12 @@ pub fn stop_if_suspended(th: *mut ThreadHost, uc: *mut ucontext_t) {
     }
 }
 
+/// Mach thread_suspend: returns once the thread stands, for every caller. It has no time limit, as XNU's has none
+/// (thread_wait): a thread can need seconds to reach a place where it can stand, in a page fault while memory is short.
+/// It failed after one second, and JavaScriptCore, which stops threads to collect garbage, ends the process then: the
+/// page or the video is gone (iDroid #5426).
 pub fn thread_suspend_port(port: u32) -> c_int {
-    let (th, tid, key) = {
+    let (th, tid, key, first) = {
         let _guard = RetiredHold::new();
         let th = live_find(port);
         if th.is_null() {
@@ -1186,11 +1190,11 @@ pub fn thread_suspend_port(port: u32) -> c_int {
         }
         // SAFETY: retirement and reuse are excluded until the guard drops.
         unsafe {
-            let count = word(&raw mut (*th).suspend_count);
-            if count.fetch_add(1, Ordering::SeqCst) > 0 || th == tls_th() {
+            let first = word(&raw mut (*th).suspend_count).fetch_add(1, Ordering::SeqCst) == 0;
+            if th == tls_th() {
                 return 0;
             }
-            (th, (*th).host_tid, (*th).thread_port_key.load(Ordering::Acquire))
+            (th, (*th).host_tid, (*th).thread_port_key.load(Ordering::Acquire), first)
         }
     };
     // Revalidate after each wait. Never keep a Rust reference into a block
@@ -1198,7 +1202,12 @@ pub fn thread_suspend_port(port: u32) -> c_int {
     let gone = move || {
         !live_has(th) || unsafe { (*th).host_tid != tid || (*th).thread_port_key.load(Ordering::Acquire) != key }
     };
-    for _ in 0..500 {
+    let me = tls_th();
+    for tries in 0u32.. {
+        // SAFETY: the caller's own live block. Exec gives the other threads four seconds to end.
+        if !me.is_null() && unsafe { (*me).terminating.load(Ordering::SeqCst) } != 0 {
+            return 5; // the suspend stays, as in XNU
+        }
         let addr = {
             let _guard = RetiredHold::new();
             if gone() {
@@ -1207,7 +1216,9 @@ pub fn thread_suspend_port(port: u32) -> c_int {
             // SAFETY: this is the same live peer under the retirement guard.
             unsafe {
                 let stopped = &raw mut (*th).stopped;
+                // Standing, resumed by somebody else meanwhile, or in a call whose registers are the thread's.
                 if word(stopped).load(Ordering::SeqCst) != 0
+                    || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) <= 0
                     || matches!(
                         word(&raw mut (*th).call_state).compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst),
                         Ok(_) | Err(2)
@@ -1215,23 +1226,23 @@ pub fn thread_suspend_port(port: u32) -> c_int {
                 {
                     return 0;
                 }
-                if libc::syscall(libc::SYS_tgkill, getpid_(), tid, kSuspendSignal) != 0 && errno() == libc::ESRCH {
+                // A thread caught in the kernel's own code goes on between two signals. The first caller sends one
+                // every 2 ms, and every 20 ms once 100 ms are over; the others every 100 ms, should the first go away.
+                let send = if first { tries < 50 || tries % 10 == 0 } else { tries % 50 == 49 };
+                if send
+                    && libc::syscall(libc::SYS_tgkill, getpid_(), tid, kSuspendSignal) != 0
+                    && errno() == libc::ESRCH
+                {
                     return 0;
                 }
                 stopped
             }
         };
         futex_call(addr.cast(), FUTEX_WAIT_PRIVATE, 0, &kStopTick);
+        if tries == 5000 {
+            logf!("ikernel: thread_suspend: thread %d has not stopped in 10 seconds", tid);
+        }
     }
-    let _guard = RetiredHold::new();
-    if gone() {
-        return 0;
-    }
-    logf!("ikernel: thread_suspend: thread %d did not stop in a second", tid);
-    // SAFETY: the peer still owns the same block.
-    let count = word(unsafe { &raw mut (*th).suspend_count });
-    let _ = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v > 0).then(|| v - 1));
-    futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
     5
 }
 
@@ -2358,29 +2369,40 @@ pub fn install_signal_handlers() {
     // SAFETY: sigaction with a zeroed, filled-in struct; the handler is entry.S's.
     let mut sa: libc::sigaction = unsafe { core::mem::zeroed() };
     sa.sa_sigaction = signal_entry_addr();
-    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
     // SAFETY: valid local sigset_t.
     unsafe { libc::sigemptyset(&mut sa.sa_mask) };
-    for s in [libc::SIGSYS, libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGTRAP, libc::SIGFPE] {
+    for s in [
+        libc::SIGSYS,
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGTRAP,
+        libc::SIGFPE,
+        kDumpSignal,
+        kSuspendSignal,
+        kTerminateSignal,
+    ] {
+        sa.sa_flags = handler_flags(s);
         // SAFETY: valid sigaction struct.
         if unsafe { libc::sigaction(s, &sa, null_mut()) } != 0 {
             fatal!("sigaction %d", s);
         }
     }
-    sa.sa_flags |= libc::SA_RESTART;
-    // SAFETY: valid sigaction struct.
-    if unsafe { libc::sigaction(kDumpSignal, &sa, null_mut()) } != 0 {
-        fatal!("sigaction %d", kDumpSignal);
-    }
-    // SAFETY: valid sigaction struct.
-    if unsafe { libc::sigaction(kSuspendSignal, &sa, null_mut()) } != 0 {
-        fatal!("sigaction %d", kSuspendSignal);
-    }
-    // SAFETY: as above.
-    if unsafe { libc::sigaction(kTerminateSignal, &sa, null_mut()) } != 0 {
-        fatal!("sigaction %d", kTerminateSignal);
-    }
     dump_signal_mask(libc::SIG_BLOCK);
+}
+
+/// thread_suspend, thread_terminate and exec send their signals again and again until the thread stops, and real-time
+/// signals queue: a thread that waits for memory in a page fault, or gets no processor, finds them all at once. Nested,
+/// some fifty frames fill its signal stack and the next ones overwrite it, so these two come one after another. The
+/// one that ends a thread also ends the host call it waits in: no SA_RESTART.
+fn handler_flags(signal: c_int) -> c_int {
+    let base = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    match signal {
+        kTerminateSignal => base,
+        kSuspendSignal => base | libc::SA_RESTART,
+        kDumpSignal => base | libc::SA_NODEFER | libc::SA_RESTART,
+        _ => base | libc::SA_NODEFER,
+    }
 }
 
 /// Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
@@ -3545,6 +3567,72 @@ mod tests {
         set_tls_th(old);
         assert_eq!(probe(port.name), trap::Sys::fail(d::ESRCH_));
         port.terminate(port.name);
+    }
+
+    extern "C" fn no_op(_: c_int) {}
+
+    #[test]
+    fn thread_suspend_waits_for_a_late_thread_whoever_asked_first() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        crate::ipc::init(1);
+        proc::init_first(1);
+        // SAFETY: the kernel's own handler is not installed in a host test.
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = no_op as *const () as usize;
+            sa.sa_flags = handler_flags(kSuspendSignal) & !(libc::SA_SIGINFO | libc::SA_ONSTACK);
+            libc::sigaction(kSuspendSignal, &sa, null_mut());
+        }
+        let late = std::time::Duration::from_millis(1200);
+        let (tell, told) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let port = ThreadPort::create();
+            // SAFETY: the thread owns the zero-initialized block through live_remove.
+            let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+            th.host_tid = gettid_();
+            th.set_thread_port(port);
+            let raw = &raw mut *th;
+            set_tls_th(raw);
+            live_add(raw);
+            tell.send(port.name).unwrap();
+            // Neither in a system call nor in the program's own code, as in a page fault that waits for memory.
+            std::thread::sleep(late);
+            stop_if_suspended(raw, null_mut());
+            let count = th.suspend_count;
+            live_remove(raw);
+            set_tls_th(null_mut());
+            port.terminate(port.name);
+            count
+        });
+        let name = told.recv().unwrap();
+        let begun = std::time::Instant::now();
+        let ask = move || {
+            let result = thread_suspend_port(name);
+            let _guard = RetiredHold::new();
+            // SAFETY: the peer stands, or the assertion below fails.
+            let standing = unsafe { word(&raw mut (*live_find(name)).stopped) }.load(Ordering::SeqCst);
+            (result, standing, begun.elapsed() >= late)
+        };
+        let other = std::thread::spawn(ask);
+        let answers = [ask(), other.join().unwrap()];
+        assert_eq!([thread_resume_port(name), thread_resume_port(name)], [0, 0]);
+        assert_eq!(peer.join().unwrap(), 0);
+        assert_eq!(answers, [(0, 1, true); 2]);
+    }
+
+    #[test]
+    fn repeated_stop_signals_do_not_nest_and_ending_a_thread_ends_its_wait() {
+        for s in [kSuspendSignal, kTerminateSignal] {
+            assert_eq!(handler_flags(s) & libc::SA_NODEFER, 0);
+        }
+        for s in [libc::SIGSYS, libc::SIGSEGV, kDumpSignal] {
+            assert_ne!(handler_flags(s) & libc::SA_NODEFER, 0, "one of these can come while another is handled");
+        }
+        assert_eq!(handler_flags(kTerminateSignal) & libc::SA_RESTART, 0);
+        assert_ne!(handler_flags(kSuspendSignal) & libc::SA_RESTART, 0);
     }
 
     #[test]
