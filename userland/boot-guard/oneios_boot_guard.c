@@ -73,9 +73,9 @@ static void start_guard(void)
     const char *name = getprogname();
     if (!name || strcmp(name, "SpringBoard") != 0)
         return;
-    // iKernel also loads this library for oneios_low_power.m alone, and says so: then there is no guard.
-    const char *watch = getenv("ONEIOS_LOW_POWER_WATCH");
-    if (watch && strcmp(watch, "only") == 0)
+    // iKernel also loads this library for its other files alone, and says so: then there is no guard.
+    const char *watch = getenv("ONEIOS_SPRINGBOARD_WATCH");
+    if (watch && !strstr(watch, "guard"))
         return;
     owner = getpid();
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC),
