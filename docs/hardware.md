@@ -7212,8 +7212,8 @@ Display: ...`, at a lock `state 1, ...` and `ikernel: brightness: SpringBoard ->
 Tried on 2027-01-01 in SpringBoard itself, in Apple's simulators of iOS 26.5 and 27.0, whose display service was told that
 there is a FlipBook, as it is here. Without the library iOS had gone over to the FlipBook some seconds after the lock. With it
 the FlipBook stayed off and the Lock Screen live for a minute, until the wake. The library said 1 when the fade was over, 3
-seconds after the lock button, and 2 at once with the wake. iOS 27.1 chooses by the same rule (read in its code). ikernel and the
-bridge are host-tested. Not booted on a phone.
+seconds after the lock button, and 2 at once with the wake. iOS 27.2.1 (24B156) chooses by the same rule, as its code says. ikernel
+and the bridge are host-tested. Not booted on a phone.
 
 ### The host's clock in Always-On Display
 
