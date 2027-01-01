@@ -1,4 +1,4 @@
-# SpringBoard's library for the Always-On Display in the SpringBoard of Apple's iOS 27 simulator. Nothing of it ships.
+# SpringBoard's library for the Always-On Display in the SpringBoard of Apple's iOS simulators. Nothing of it ships.
 name: aod look
 on:
   push:
@@ -13,22 +13,21 @@ defaults:
     shell: bash
 jobs:
   look:
-    runs-on: xcode-27
-    timeout-minutes: 60
+    runs-on: macos-26
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build it for the simulator
         run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
           xcrun simctl list runtimes
-          xcrun simctl list devices available | grep -i "iphone\|^--" | head -40
-          xcrun --sdk iphonesimulator clang -target arm64-apple-ios27.0-simulator -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+          xcrun --sdk iphonesimulator clang -target arm64-apple-ios26.0-simulator -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
             -fobjc-arc -dynamiclib -Ilook/include -Iuserland/boot-guard look/look.m -framework Foundation -o "$RUNNER_TEMP/look.dylib"
           codesign -f -s - "$RUNNER_TEMP/look.dylib"
-      - name: Look
-        run: |
+          cat > "$RUNNER_TEMP/look.sh" <<'LOOK'
           look() { # NAME RUNTIME WATCH FORCE
             local id log="$RUNNER_TEMP/$1.log"
-            id=$(xcrun simctl create "look-$1" "iPhone 18 Pro" "$2") || { xcrun simctl list devicetypes | grep -i iphone; return 1; }
+            id=$(xcrun simctl create "look-$1" "$MODEL" "$2") || { xcrun simctl list devicetypes | grep -i iphone; return 1; }
             : > "$log"; chmod a+rw "$log"
             xcrun simctl boot "$id"
             xcrun simctl bootstatus "$id" -b | tail -2
@@ -45,12 +44,37 @@ jobs:
             xcrun simctl spawn "$id" log show --last 3m --info --debug --style compact --predicate 'subsystem == "com.apple.BacklightServices" OR subsystem == "com.apple.BacklightServicesHost" OR category CONTAINS[c] "backlight"' | cut -c1-420 | tail -150
             xcrun simctl shutdown "$id"
           }
-          r=com.apple.CoreSimulator.SimRuntime.iOS-27-0
-          look with-27-0 "$r" always-on 1
-          look without-27-0 "$r" "" 1
-          look with-27-2 com.apple.CoreSimulator.SimRuntime.iOS-27-2 always-on 1
+          pictures() {
+            for f in "$RUNNER_TEMP"/*-aod.png; do
+              sips -Z 700 -s format jpeg -s formatOptions 50 "$f" --out "${f%.png}.jpg" > /dev/null
+              echo "PICTURE $(basename "$f" .png)"; base64 -b 180 -i "${f%.png}.jpg"; echo "END"; rm "$f"
+            done
+          }
+          LOOK
+      - name: Look at iOS 26
+        env:
+          MODEL: iPhone 17 Pro
+        run: |
+          . "$RUNNER_TEMP/look.sh"
+          r=com.apple.CoreSimulator.SimRuntime.iOS-26-5
+          look with-26-5 "$r" always-on 1
+          look without-26-5 "$r" "" 1
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head
-          for f in "$RUNNER_TEMP"/*-aod.png; do
-            sips -Z 700 -s format jpeg -s formatOptions 50 "$f" --out "${f%.png}.jpg" > /dev/null
-            echo "PICTURE $(basename "$f" .png)"; base64 -b 180 -i "${f%.png}.jpg"; echo "END"
+          pictures
+      - name: Get iOS 27
+        run: |
+          xcodebuild -downloadPlatform iOS -buildVersion 27.0 2>&1 | tail -5 || true
+          xcodebuild -downloadPlatform iOS -buildVersion 27.2 2>&1 | tail -5 || true
+          xcrun simctl list runtimes
+      - name: Look at iOS 27
+        env:
+          MODEL: iPhone 17 Pro
+        run: |
+          . "$RUNNER_TEMP/look.sh"
+          for v in 27-0 27-2; do
+            r=com.apple.CoreSimulator.SimRuntime.iOS-$v
+            xcrun simctl list runtimes | grep "$r" || continue
+            look with-$v "$r" always-on 1
+            look without-$v "$r" "" 1
           done
+          ls "$RUNNER_TEMP"/*-aod.png && pictures
