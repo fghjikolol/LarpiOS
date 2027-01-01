@@ -71,7 +71,7 @@ pub const SCHED_OTHER: u32 = 0;
 /// Default unbounded `uclamp.max` ceiling.
 pub const UCLAMP_MAX_UNBOUNDED: u32 = 1024;
 /// Background-only `uclamp.max` ceilings applied under sustained thermal pressure (`thermal_link.rs`).
-/// Keeps background iOS daemons (`nice >= 0`, `util_min == 0`) off high-voltage Prime/Big OPP so Samsung's kernel
+/// Keeps unboosted background iOS daemons off high-voltage Prime/Big OPP so Samsung's kernel
 /// thermal daemon has more headroom before throttling foreground `SpringBoard` / `backboardd`. Never touches
 /// foreground/UI/compositor/GPU/audio/realtime/boosted threads or GPU clocks.
 pub const BG_BACKOFF_MODERATE_UCLAMP_MAX: u32 = 512;
@@ -102,8 +102,8 @@ pub fn boot_init_uclamp_max() -> Option<u32> {
 }
 
 /// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
-/// (foreground UI, compositor, GPU, audio, media, and core system daemons). The Lock Screen's wallpaper processes are
-/// not listed: their own background workers may be slowed, their drawing threads not ([`is_poster_drawing_thread`]).
+/// (foreground UI, compositor, GPU, audio, media, and core system daemons). Unboosted poster and
+/// widget workers at background QoS remain eligible.
 pub const THERMAL_BG_PROTECTED_COMMS: [&str; 22] = [
     "backboardd",
     "SpringBoard",
@@ -151,6 +151,14 @@ pub fn thermal_bg_uclamp_max(level: u32) -> u32 {
 /// completely uncapped so rapid app opening/closing stays at 120 FPS.
 pub const PROACTIVE_SOC_BG_MIN_NICE: i32 = 5;
 
+/// iKernel's `threads.rs` starts app leaders and host helpers at -4. The leader can change QoS,
+/// so also recognize the app's utility (+4) and maintenance (+14) tiers.
+/// Posters share +4 for interactive work. Treat it conservatively too. A default daemon can have
+/// -2 interactive workers, so a negative nice on an arbitrary sibling is insufficient.
+pub(super) fn marks_app_tier(policy: u32, nice: i32, util_min: u32, leader: bool) -> bool {
+    (leader && (nice < 0 || util_min > 0)) || (policy == SCHED_OTHER && matches!(nice, -4 | 4 | 14))
+}
+
 /// Whether a descendant `ikernel-gpuhost` thread is a background housekeeping worker (never a hot per-frame
 /// render/submit/scanout thread and never an on-demand `rvg-compile-*` shader compiler needed during app launches).
 pub fn is_thermal_bg_gpuhost_housekeeping_thread(thread_comm: &str) -> bool {
@@ -172,29 +180,20 @@ pub fn is_thermal_bg_gpuhost_thread(thread_comm: &str) -> bool {
         || thread_comm.starts_with("rvg-pool-")
 }
 
-/// The nice `ikernel` gives the drawing threads of a wallpaper process (`threads.rs`, `BackgroundPoster`): never
-/// better than +4, so `backboardd` wins a tie. Its real background work has +8 and up.
-pub const POSTER_DRAWING_NICE: i32 = 4;
-
 /// The Lock Screen's wallpaper: `PosterBoard` and its `MercuryPosterExtension`-like extensions (15-byte `comm`).
 pub fn is_poster(proc_comm: &str) -> bool {
     proc_comm == "PosterBoard" || proc_comm.contains("PosterEx")
 }
 
-/// A wallpaper thread that draws. Unlocking moves this picture on every frame, so a hot phone must not slow it like a
-/// daemon: `uclamp.max` 192 also holds down the `uclamp.min` that a touch asks for (`kgsl_boost.rs`, `UiClamp`).
-pub fn is_poster_drawing_thread(nice: i32, proc_comm: &str) -> bool {
-    nice <= POSTER_DRAWING_NICE && is_poster(proc_comm)
-}
-
-/// Whether a descendant thread may receive a background-only `uclamp.max` thermal ceiling.
-/// Strictly limited to unboosted `SCHED_OTHER` background daemon threads (`nice >= 0`, `util_min == 0`) outside the
-/// protected foreground/UI/compositor/GPU/audio/system process set.
+/// Sustained-pressure candidates outside protected processes. Nice +4 is app utility or
+/// interactive poster work. Nice 0 also requires the process check below.
 pub fn is_thermal_bg_backoff_eligible(policy: u32, nice: i32, util_min: u32, proc_comm: &str) -> bool {
-    policy == SCHED_OTHER && nice >= 0 && util_min == 0 && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
+    policy == SCHED_OTHER && nice >= 0 && nice != 4 && util_min == 0 && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
 }
 
 /// Thread-aware version of [`is_thermal_bg_backoff_eligible`] for sustained thermal pressure or cold-boot pacing.
+/// App default (0) and utility (+4) workers share a process with its interactive tier. Only
+/// explicitly lower-priority work in that process may be paced, even if another policy is active.
 /// Keeps all protected processes uncapped; on `ikernel-gpuhost`, only paces shader compilers during the cold-boot
 /// storm (`include_gpu_compilers == true`), leaving on-demand app-launch shader compilation uncapped post-boot.
 /// After the boot the wallpaper's drawing threads stay uncapped too.
@@ -205,19 +204,20 @@ pub fn is_thermal_bg_backoff_eligible_thread(
     proc_comm: &str,
     thread_comm: &str,
     include_gpu_compilers: bool,
+    app_tier: bool,
 ) -> bool {
-    if policy != SCHED_OTHER || nice < 0 || util_min != 0 {
-        return false;
-    }
     if proc_comm == "ikernel-gpuhost" {
+        if policy != SCHED_OTHER || nice < 0 || util_min != 0 {
+            return false;
+        }
         return if include_gpu_compilers {
             is_thermal_bg_gpuhost_thread(thread_comm)
         } else {
             is_thermal_bg_gpuhost_housekeeping_thread(thread_comm)
         };
     }
-    !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
-        && (include_gpu_compilers || !is_poster_drawing_thread(nice, proc_comm))
+    (!app_tier || nice >= PROACTIVE_SOC_BG_MIN_NICE)
+        && is_thermal_bg_backoff_eligible(policy, nice, util_min, proc_comm)
 }
 
 /// Post-boot proactive SoC background pacing eligibility: strictly limited to genuine low-priority background/utility
@@ -581,10 +581,10 @@ mod tests {
         assert_eq!(thermal_bg_uclamp_max(40), BG_BACKOFF_TRAPPING_UCLAMP_MAX);
         assert_eq!(thermal_bg_uclamp_max(50), BG_BACKOFF_TRAPPING_UCLAMP_MAX);
 
-        // Background daemons at nice >= 0 with no uclamp.min boost are eligible.
+        // Unboosted default daemons and lower-priority work are candidates.
         assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, "searchd"));
         assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 10, 0, "photoanalysisd"));
-        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "biomed"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 5, 0, "biomed"));
 
         // Realtime, negative nice (foreground apps -4 / compositor -8), boosted threads, and protected procs are never eligible.
         assert!(!is_thermal_bg_backoff_eligible(libc::SCHED_FIFO as u32, 0, 0, "searchd"));
@@ -598,24 +598,22 @@ mod tests {
                 "{protected} must never be background-throttled"
             );
         }
-        // Unboosted background threads of PosterBoard / PosterEx / WidgetRenderer_ are eligible, while
-        // boosted (util_min > 0) or foreground (nice < 0) threads stay protected.
-        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
-        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, "PosterBoard"));
-        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "WidgetRenderer_"));
+        // Poster interactive work shares nice +4 with app utility. Lower tiers remain eligible.
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 8, 0, "PosterBoard"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 10, 0, "WidgetRenderer_"));
         assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 512, "MercuryPosterEx"));
         assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, -4, 0, "PosterBoard"));
     }
 
     #[test]
     fn a_hot_phone_slows_the_wallpapers_background_work_but_not_its_drawing() {
-        let hot = |nice, comm| is_thermal_bg_backoff_eligible_thread(SCHED_OTHER, nice, 0, comm, "", false);
+        // Its drawing threads have +4 (`threads.rs`, `BackgroundPoster`), which marks their process as an app's.
+        let app = marks_app_tier(SCHED_OTHER, 4, 0, false);
+        let hot = |nice, comm| is_thermal_bg_backoff_eligible_thread(SCHED_OTHER, nice, 0, comm, "", false, app);
         for comm in ["PosterBoard", "MercuryPosterEx", "PhotosPosterEx"] {
-            assert!(!hot(0, comm) && !hot(POSTER_DRAWING_NICE, comm), "{comm} draws the Lock Screen");
+            assert!(!hot(0, comm) && !hot(4, comm), "{comm} draws the Lock Screen");
             assert!(hot(8, comm) && hot(16, comm), "{comm}: background work");
-            // The boot's pace holds everything, as before: nothing is animated yet.
-            assert!(is_thermal_bg_backoff_eligible_thread(SCHED_OTHER, 4, 0, comm, "", true));
         }
-        assert!(hot(4, "searchd") && hot(4, "WidgetRenderer_"));
     }
 }
