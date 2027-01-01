@@ -250,7 +250,7 @@ equals_file "$stage/control/cpu-cap.level" 0
 cleanup
 echo 'thermal-cap test: pass (S25 case steps do not act on an unverified fallback sensor)'
 
-# The chip steps of the base S25 (s25-soc-cap): the S26 Ultra's thresholds for CPU and GPU, iKernel only.
+# The chip steps of the base S25 (s25-soc-cap), by the average of about four seconds, iKernel only.
 lines() { # <count> <line>
     li=0
     while [ "$li" -lt "$1" ]; do echo "$2"; li=$((li + 1)); done
@@ -264,27 +264,49 @@ s25_chip_fixture() { # <zones> <millidegrees>
 }
 
 s25_chip_fixture 25 45000
-lines 6 '350 300' > "$FIXTURE/thermal-next"
-printf '45000\n71000\n79000\n86000\n86000\n86000\n' > "$FIXTURE/soc-next"
+lines 91 '350 300' > "$FIXTURE/thermal-next"
+{ echo 45000; lines 30 90000; lines 30 93000; lines 30 98000; } > "$FIXTURE/soc-next"
 run_cap
-contains 'S25 chip: 71000 mC'
-contains 'level 1 (80 % of each policy'
-contains 'S25 GPU: 80% of top: /sys/kernel/gpu/gpu_max_clock=900000000'
-contains 'level 2 (60 % of each policy'
-contains 'S25 GPU: 60% of top: /sys/kernel/gpu/gpu_max_clock=660000000'
-contains 'level 3 (50 % of each policy'
-contains 'S25 GPU: 50% of top: /sys/kernel/gpu/gpu_max_clock=525000000'
+contains 'mC on average, now 90000 mC'
+contains 'level 1 (85 % of each policy'
+contains 'S25 GPU: 85% of top: /sys/kernel/gpu/gpu_max_clock=967000000'
+contains 'level 2 (70 % of each policy'
+contains 'S25 GPU: 70% of top: /sys/kernel/gpu/gpu_max_clock=832000000'
+contains 'level 3 (55 % of each policy'
+contains 'S25 GPU: 55% of top: /sys/kernel/gpu/gpu_max_clock=660000000'
 contains 'stricter cap from soc'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
-equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 525000000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1650000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 660000000
 [ ! -e "$stage/session/return.request" ] || fail 'S25 chip heat alone requested return'
 cleanup
-echo 'thermal-cap test: pass (S25 chip steps cap CPU and GPU at 70, 78 and 85 C and never ask for return)'
+echo 'thermal-cap test: pass (S25 chip steps cap CPU and GPU at 78, 86 and 93 C on average and never ask for return)'
 
-s25_chip_fixture 25 86000
-lines 80 '350 300' > "$FIXTURE/thermal-next"
-{ lines 26 82000; lines 26 75000; lines 28 67000; } > "$FIXTURE/soc-next"
+# An app that opens: 95 C for a second and a half, every four. Nothing of it is a step.
+s25_chip_fixture 25 45000
+lines 64 '350 300' > "$FIXTURE/thermal-next"
+for burst in 1 2 3 4; do lines 10 50000; lines 6 95000; done > "$FIXTURE/soc-next"
 run_cap
+if printf '%s\n' "$OUTPUT" | grep -F 'S25 chip:' >/dev/null; then fail 'short bursts slowed the S25 down'; fi
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+# A reading at 100 C is one at once, and given back step by step.
+s25_chip_fixture 25 45000
+lines 50 '350 300' > "$FIXTURE/thermal-next"
+{ echo 45000; echo 100000; lines 48 60000; } > "$FIXTURE/soc-next"
+run_cap
+contains 'now 100000 mC'
+contains 'level 3 (55 % of each policy'
+contains 'level 2 (70 % of each policy'
+contains 'level 1 (85 % of each policy'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+echo 'thermal-cap test: pass (S25 chip steps leave bursts alone and act at once at 100 C)'
+
+s25_chip_fixture 25 97000
+lines 60 '350 300' > "$FIXTURE/thermal-next"
+lines 60 60000 > "$FIXTURE/soc-next"
+run_cap
+contains 'level 3 (55 % of each policy'
 contains 'S25 GPU: 100% of top'
 equals_file "$stage/control/cpu-cap.level" 0
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
@@ -293,13 +315,22 @@ cleanup
 echo 'thermal-cap test: pass (S25 chip steps come back one at a time)'
 
 # The case's step holds when it is the stricter one, and the chip's when that is.
-s25_chip_fixture 25 71000
+s25_chip_fixture 25 80000
 printf '460\n' > "$FIXTURE/sys/class/power_supply/battery/lrp"
 lines 8 '460 300' > "$FIXTURE/thermal-next"
-lines 8 71000 > "$FIXTURE/soc-next"
+lines 8 80000 > "$FIXTURE/soc-next"
 run_cap
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1650000
 equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 660000000
+cleanup
+s25_chip_fixture 25 88000
+printf '420\n' > "$FIXTURE/sys/class/power_supply/battery/lrp"
+lines 8 '420 300' > "$FIXTURE/thermal-next"
+lines 8 88000 > "$FIXTURE/soc-next"
+run_cap
+contains 'stricter cap from soc'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 2100000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 832000000
 cleanup
 echo 'thermal-cap test: pass (S25 takes the stricter of its case and chip steps)'
 
@@ -325,7 +356,7 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3
 cleanup
 echo 'thermal-cap test: pass (S25 chip steps end without sensors, with s25-soc-cap=0 and outside iKernel)'
 
-# A performance mode (session/power.state, written by xnuhost): a share of the tops under every heat step.
+# A performance mode (session/power.state, written by xnuhost): one more ceiling beside the heat steps.
 mode_steps() { # the state file at each step of the fake sleep, "-" takes it away
     cat > "$FIXTURE/mode-next"
     head -n 1 "$FIXTURE/mode-next" > "$stage/session/power.state"
@@ -357,16 +388,37 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3
 cleanup
 echo 'thermal-cap test: pass (a performance mode caps CPU and GPU, follows the screen and ends with its file)'
 
-# Heat: a share of what the mode leaves. The GPU takes the strictest.
-s25_chip_fixture 25 71000
-lines 8 '350 300' > "$FIXTURE/thermal-next"
-lines 8 71000 > "$FIXTURE/soc-next"
-echo '65 100 0 balanced/on' | mode_steps
+# Heat and a mode: the lower of the two, never one of the other.
+for want in '65 100 0 balanced/on|80000|1950000|967000000|mode balanced/on,' '85 100 0 balanced/on/used|88000|2100000|832000000|soc,'; do
+    IFS='|' read -r w_mode w_chip w_cpu w_gpu w_from <<WANT
+$want
+WANT
+    s25_chip_fixture 25 "$w_chip"
+    lines 8 '350 300' > "$FIXTURE/thermal-next"
+    lines 8 "$w_chip" > "$FIXTURE/soc-next"
+    echo "$w_mode" | mode_steps
+    run_cap
+    equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" "$w_cpu"
+    equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" "$w_gpu"
+    contains "stricter cap from $w_from"
+    cleanup
+done
+
+# A touch and its end: the ceiling follows each, the log stops telling.
+s25_chip_fixture 25 45000
+lines 40 '350 300' > "$FIXTURE/thermal-next"
+{ li=0; while [ "$li" -lt 9 ]; do printf '65 100 0 balanced/on\n\n85 100 0 balanced/on/used\n\n'; li=$((li + 1)); done; echo '65 100 0 balanced/on'; } | mode_steps
 run_cap
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1560000
-equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 900000000
-contains 'stricter cap from soc, of mode balanced/on'
+seen '1950000 1200000000 1'
+seen '2550000 1200000000 1'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1950000
+contains 'stricter cap from mode balanced/on/used'
+told=$(printf '%s\n' "$OUTPUT" | grep -c 'cpu-cap: level ')
+[ "$told" -le 8 ] || fail "the log tells every touch ($told lines)"
 cleanup
+echo 'thermal-cap test: pass (a used screen gets more, without a line for every touch)'
+
+# The battery is a safeguard: a share of the mode's.
 for want in '100 100 0 fast/on:1800000' '55 70 0 cool/on:990000'; do
     s25_chip_fixture 25 45000
     printf '550\n' > "$FIXTURE/sys/class/power_supply/battery/temp"
@@ -408,11 +460,11 @@ mkdir -p "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
 echo 1843200 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit -1 -1\n' >> "$stage/control/base/clocks"
 lines 8 '470 300' > "$FIXTURE/thermal-next"
-echo '65 70 0 cool/on' | mode_steps
+echo '75 70 0 cool/on' | mode_steps
 run_cap
-seen '1950000 832000000 1'
+seen '2250000 832000000 1'
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" -1
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1260000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1950000
 equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 832000000
 cleanup
 echo 'thermal-cap test: pass (another phone takes a mode with its own case steps)'

@@ -726,6 +726,7 @@ impl Bridge {
         let hz = self.paths.panel_hz;
         let saver = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::radio_saver);
         let naps = perf_mode::NapWatch::default();
+        let bursts = boost.clone();
         let sinks = perf_mode::Sinks {
             tune: Box::new(move |plan| {
                 if let Some(p) = panel.upgrade() {
@@ -746,6 +747,14 @@ impl Bridge {
         };
         let session = (!self.paths.perf_session.is_empty()).then(|| std::path::Path::new(&self.paths.perf_session));
         let control = PerfControl::start(self.paths.perf, session, sinks);
+        if let (Some(boost), Some(control)) = (&bursts, &control) {
+            let control = Arc::downgrade(control);
+            boost.set_effort_hook(Box::new(move |effort| {
+                if let Some(c) = control.upgrade() {
+                    c.effort(effort);
+                }
+            }));
+        }
         perf_mode::set_session(control.clone());
         *self.perf.lock().unwrap_or_else(|e| e.into_inner()) = control;
     }

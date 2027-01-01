@@ -1688,13 +1688,18 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     if { [ "${SOC_ON:-0}" = 1 ] || [ "${S25_SOC:-0}" = 1 ]; } && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
         PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
     fi
-    # A performance mode (mode_tick, in --cpu-cap) lowers the tops, and a heat step is a share of what it leaves, as the S26
-    # Ultra's steps are of its session tops: a mode adds to a step and never lifts one. HEAT_PCT: the share without a mode.
+    # A performance mode (mode_tick, in --cpu-cap) and a step of the case or the chip are two ceilings: the lower one counts,
+    # so a mode never lifts a step. Until 2027-01-02 a step was a share of the mode's: 60 % of 65 % with the chip at 78 C,
+    # slower than One UI ever makes this phone. The battery's steps are a safeguard and still a share of the mode's.
+    # HEAT_PCT: the share without a mode.
     HEAT_PCT=$PCT
     if [ "${MODE_CPU:-100}" != 100 ]; then
-        PCT=$((PCT * MODE_CPU / 100))
-        [ "$PCT" -ge 25 ] || PCT=25
-        if [ "$HEAT_PCT" = 100 ]; then CAP_SOURCE="mode $MODE_WORDS"; else CAP_SOURCE="$CAP_SOURCE, of mode $MODE_WORDS"; fi
+        m_pct=$((MODE_CPU * BPCT / 100))
+        [ "$m_pct" -ge 25 ] || m_pct=25
+        if [ "$m_pct" -lt "$PCT" ]; then
+            PCT=$m_pct
+            if [ "$BPCT" = 100 ]; then CAP_SOURCE="mode $MODE_WORDS"; else CAP_SOURCE="battery, of mode $MODE_WORDS"; fi
+        fi
     fi
     if [ "${BOOT_PACE_ON:-0}" = 1 ]; then
         [ "$HEAT_PCT" -le "${BOOT_PCT:-100}" ] || HEAT_PCT=$BOOT_PCT
@@ -2057,7 +2062,8 @@ case "$MODE" in
             TOPS="$TOPS $top" LOS="$LOS $lo"
         done
         # Writes the stricter of the case and battery caps, unless the session is over.
-        cap_write() {
+        cap_write() { # [use]: only a touch or its end moved a mode's ceiling
+            cap_why=$1 # ("set" below takes $1)
             cap_pct
             out="" i=0 pol_failed=0 cml_min_want=""
             for node in $NODES; do
@@ -2114,9 +2120,16 @@ case "$MODE" in
             cap_lv=$LEVEL
             [ "$cap_lv" != 0 ] || [ "$MODE_CPU" = 100 ] || cap_lv=1
             echo "$cap_lv" 2>/dev/null > "$CTL/cpu-cap.level"
+            # A touch and its end move a mode's ceiling every few seconds: the log has the first ones, as the proof, and then
+            # only what heat or the mode itself changes.
+            if [ "$cap_why" = use ]; then
+                USE_SAID=$((USE_SAID + 1))
+                [ "$USE_SAID" -le 6 ] || return 0
+            fi
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
+        USE_SAID=0
         GPU_APPLIED=unknown GPU_FAILURES=0
         SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
@@ -2183,23 +2196,46 @@ case "$MODE" in
                 [ "$S25_GPU_BAD" -lt 3 ] || csay "S25 GPU: not capped after three tries; the CPU cap goes on alone"
             fi
         }
-        # The base S25's chip steps, iKernel only (docs/s25.md, "Base S25: chip temperature steps"): the S26 Ultra's 70, 78
-        # and 85 C at 80, 60 and 50 % of the CPU policies and the GPU, from the same raw zones. A comfort step and not a
-        # condition of the session: without 8 readable sensors on 3 ticks it ends, and the case and battery steps go on.
-        S25_SOC=0 S25_SOC_FEW=0
+        # The base S25's chip steps, iKernel only (docs/s25.md, "Base S25: chip temperature steps"), from the raw zones that
+        # the S26 Ultra's use. They go by an average of about four seconds: opening an app takes one core over 80 C for a
+        # moment, and by the hottest single reading the phone then stayed slow for six seconds, again and again. 78, 86 and
+        # 93 C on average: 85, 70 and 55 % of the CPU policies and the GPU; one reading of 100 C: 55 % at once. A step is given
+        # back after three seconds 3 C below its threshold. A comfort step and not a condition of the session: without 8
+        # readable sensors on 3 ticks it ends, and the case and battery steps go on.
+        S25_SOC=0 S25_SOC_FEW=0 SOC_AVG=0 S25_T=0 S25_AT=0
         if [ "$CASE_POLICY" = s25-lrp ] && [ "$(cat "$CTL/base/engine" 2>/dev/null)" = ikernel ]; then
             case "$(takeover_conf s25-soc-cap)" in
                 0|no|false|off) csay "S25 chip steps: off (s25-soc-cap)" ;;
                 *) S25_SOC=1 SOC_MIN=8 SOC_ZONES=$(soc_zones) ;;
             esac
         fi
+        s25_soc_step() { # S25_T counts quarter seconds (fine_wait)
+            s_q=$((S25_T - S25_AT)) S25_AT=$S25_T
+            [ "$s_q" -ge 1 ] || s_q=1
+            [ "$s_q" -le 8 ] || s_q=8
+            if [ "$SOC_AVG" = 0 ]; then SOC_AVG=$SOC_MAX; else SOC_AVG=$((SOC_AVG + (SOC_MAX - SOC_AVG) * s_q / 16)); fi
+            if [ "$SOC_MAX" -ge 100000 ] || [ "$SOC_AVG" -ge 93000 ]; then s_lv=3
+            elif [ "$SOC_AVG" -ge 86000 ]; then s_lv=2
+            elif [ "$SOC_AVG" -ge 78000 ]; then s_lv=1
+            else s_lv=0; fi
+            case "$SOC_LEVEL" in 3) s_back=90000 ;; 2) s_back=83000 ;; *) s_back=75000 ;; esac
+            if [ "$s_lv" -ge "$SOC_LEVEL" ]; then
+                SOC_LEVEL=$s_lv SOC_LOW=0
+            elif [ "$SOC_AVG" -gt "$s_back" ]; then
+                SOC_LOW=0
+            else
+                SOC_LOW=$((SOC_LOW + s_q))
+                [ "$SOC_LOW" -lt 12 ] || SOC_LEVEL=$((SOC_LEVEL - 1)) SOC_LOW=0
+            fi
+            case "$SOC_LEVEL" in 0) SOC_PCT=100 ;; 1) SOC_PCT=85 ;; 2) SOC_PCT=70 ;; *) SOC_PCT=55 ;; esac
+        }
         s25_soc_tick() {
             [ "$S25_SOC" = 1 ] || return 0
             old_soc_pct=$SOC_PCT
             soc_read
             if [ "$SOC_COUNT" -ge "$SOC_MIN" ]; then
                 S25_SOC_FEW=0
-                soc_step
+                s25_soc_step
             else
                 S25_SOC_FEW=$((S25_SOC_FEW + 1))
                 [ "$S25_SOC_FEW" -ge 3 ] || return 0
@@ -2207,7 +2243,7 @@ case "$MODE" in
                 csay "S25 chip steps: off, only $SOC_COUNT readable sensors; the case and battery steps go on"
             fi
             [ "$SOC_PCT" != "$old_soc_pct" ] || return 0
-            csay "S25 chip: $SOC_MAX mC ($SOC_HOT), CPU and GPU at $SOC_PCT % of their tops"
+            csay "S25 chip: $SOC_AVG mC on average, now $SOC_MAX mC ($SOC_HOT), CPU and GPU at $SOC_PCT % of their tops"
             cap_write || return 1
             s25_gpu_step
             return 0
@@ -2248,6 +2284,7 @@ case "$MODE" in
         # session/power.state which shares of the tops it leaves, "<CPU %> <GPU %> <1: iOS may be paused> <words>". The
         # session can write that file, so two numbers from 25 to 100 and a flag are all that is taken from it, and the heat
         # steps hold under any of them. No file (no mode, or xnuhost ended): the whole tops.
+        # The words end in "/used" or "/late" while the screen is used (perf_mode.rs, Effort).
         MODE_CPU=100 MODE_GPU=100 MODE_WORDS=none
         mode_tick() { # false when the session is over
             m_c="" m_g="" m_n="" m_w="" m_r=""
@@ -2259,15 +2296,17 @@ case "$MODE" in
             esac
             [ "$m_c" -ge 25 ] || m_c=25
             [ "$m_g" -ge 25 ] || m_g=25
-            old_mode_cpu=$MODE_CPU
+            old_mode_cpu=$MODE_CPU m_why=mode
+            m_was=${MODE_WORDS%/used} m_is=${m_w%/used}
+            [ "${m_was%/late}" != "${m_is%/late}" ] || m_why=use
             MODE_CPU=$m_c MODE_GPU=$m_g MODE_WORDS=$m_w
             nap_step "$m_n"
-            [ "$MODE_CPU" = "$old_mode_cpu" ] || cap_write || return 1
+            [ "$MODE_CPU" = "$old_mode_cpu" ] || cap_write "$m_why" || return 1
             s25_gpu_step
             return 0
         }
-        # One CAP_EVERY in short steps. A warm chip of the base S25 is read every 0.25 s (SOC_RECOVER_TICKS counts those), a
-        # cool one every second. A mode's file is read twice a second, so a screen that lights up has its clocks by then.
+        # One CAP_EVERY in short steps. A warm chip of the base S25 is read every 0.25 s (S25_T counts those), a cool one
+        # every second. A mode's file is read twice a second, so a screen that lights up has its clocks by then.
         fine_wait() {
             j=0 chip_at=0
             while [ "$j" -lt 8 ]; do
@@ -2278,6 +2317,7 @@ case "$MODE" in
                     s25_soc_tick || return 1
                     chip_at=$((j + 4))
                 fi
+                j_was=$j
                 if [ "$S25_SOC" = 1 ] && { [ "$SOC_LEVEL" -gt 0 ] || [ "$SOC_MAX" -ge 60000 ]; }; then
                     chip_at=0
                     sleep 0.25; j=$((j + 1))
@@ -2286,6 +2326,7 @@ case "$MODE" in
                 else
                     sleep 1; j=$((j + 4))
                 fi
+                S25_T=$((S25_T + j - j_was))
             done
             return 0
         }

@@ -2415,10 +2415,11 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
   with its own 60 % cap). The case and battery rules limit CPU clocks only, bounded by the saved top and
   hardware minimum. On SM-S948B the independent junction rule can further limit CPU and GPU clocks.
-  With a [performance mode](s25.md#base-s25-cool-balanced-and-fast-2026-12-29) (`perf-mode`, iKernel) these percentages
-  are shares of the CPU ceiling that xnuhost asks for in `session/power.state`, never under 25 % of the saved top. The
-  watcher reads that file twice a second; without it, or with a line that is not two shares and a flag, there is no
-  ceiling of a mode. `control/cpu-cap.level` is then at least 1, so a return that cannot write a clock back restarts.
+  With a [performance mode](s25.md#base-s25-cool-balanced-and-fast-2026-12-29) (`perf-mode`, iKernel) the CPU ceiling
+  that xnuhost asks for in `session/power.state` is one more limit beside these: the lowest counts, and the battery cap's
+  percentages are shares of it, never under 25 % of the saved top. xnuhost asks for a higher one while the screen is
+  used. The watcher reads that file twice a second; without it, or with a line that is not two shares and a flag, there
+  is no ceiling of a mode. `control/cpu-cap.level` is then at least 1, so a return that cannot write a clock back restarts.
 
 For a full Android identity without a named match, the line begins
 `host-info: device=automatic takeover=untested engine=ikernel metal=required` followed by single-word

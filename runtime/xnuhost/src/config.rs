@@ -956,7 +956,8 @@ pub struct Config {
     pub takeover_stops: String,
     /// The SM-S931B case steps in the runtime switch (on; 0 leaves battery safety alone).
     pub s25_case_cpu_cap: bool,
-    /// Base Galaxy S25, iKernel Takeover: step the CPU and the GPU down with the chip at 70, 78 and 85 C (the switch script).
+    /// Base Galaxy S25, iKernel Takeover: step the CPU and the GPU down with the chip, at 78, 86 and 93 C on average (the
+    /// switch script).
     pub s25_soc_cap: bool,
     /// takeover-reclaim=0|1 (1) and takeover-swappiness=N|keep (keep; N 0-200): the OneOS switch's memory steps in
     /// session-mode=takeover, after its stops and before xnuhost (docs/booter.md 2.9d, "More RAM in the takeover";

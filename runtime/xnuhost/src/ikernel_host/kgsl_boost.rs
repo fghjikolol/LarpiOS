@@ -29,7 +29,7 @@ use xh_core::logi;
 
 use super::control_link::ControlReporter;
 use super::panel::PowerMode;
-use super::perf_mode::FloorRange;
+use super::perf_mode::{Effort, FloorRange};
 use super::realtime::is_poster;
 use crate::config::GpuLevel;
 use crate::gpu3d_kgsl::policy::parse_frequencies;
@@ -254,6 +254,15 @@ impl Demand {
     /// The burst's `min_pwrlevel`, or `fixed` without steps.
     fn level(&self, fixed: usize) -> usize {
         self.steps.map_or(fixed, |s| s[self.step])
+    }
+
+    /// Frames that are late at the highest floor wait for the CPU, or for a GPU that gives no more.
+    fn effort(&self) -> Effort {
+        if self.step == 2 {
+            Effort::Late
+        } else {
+            Effort::Used
+        }
     }
 
     /// A new burst. The step of one that ended a moment ago is still the better guess.
@@ -571,6 +580,7 @@ struct State {
 }
 
 type DisplayPowerHook = Box<dyn Fn(bool) + Send + Sync>;
+type EffortHook = Box<dyn Fn(Effort) + Send + Sync>;
 
 struct Inner {
     floors: FloorProfile,
@@ -586,6 +596,9 @@ struct Inner {
     /// Optional display-power listener (wired by `ScanoutReceiver::start_drm` so `IDPW` lock/unlock blanks and resumes
     /// KMS scanout cleanly without stale pre-lock frame flashes).
     display_power_hook: Mutex<Option<DisplayPowerHook>>,
+    /// Hears of each burst, and whether its frames come late (`perf_mode.rs`: the CPU's share of its tops). Only with the
+    /// steps of a performance mode.
+    effort_hook: Mutex<Option<EffortHook>>,
     /// Optional control-link telemetry reporter for thermal-tier and write-error events.
     control: Mutex<Option<ControlReporter>>,
     /// Atomic thermal snapshot pushed from `ThermalAlsLink` (zero redundant PMIC sysfs reads when active).
@@ -670,7 +683,7 @@ impl Inner {
 
     fn apply_floor_now(&self, on: bool, force_restore: bool, now_ns: u64) {
         let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let boost_ui = if on {
+        let (boost_ui, effort) = if on {
             let sample = self.sample_thermal(now_ns);
             let (prev_applied, needs_restore, prev_tier, new_tier, target_idx) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,9 +736,9 @@ impl Inner {
                 st.applied_idx = st.needs_restore.then_some(target_idx);
             }
             if st.gpu_only {
-                UiBoostLevel::Off
+                (UiBoostLevel::Off, Effort::Rest)
             } else {
-                UiBoostLevel::for_tier(new_tier)
+                (UiBoostLevel::for_tier(new_tier), st.demand.effort())
             }
         } else {
             let (was_active, had_applied, needs_restore) = {
@@ -760,10 +773,13 @@ impl Inner {
             if restored_ok || force_restore {
                 st.needs_restore = false;
             }
-            UiBoostLevel::Off
+            (UiBoostLevel::Off, Effort::Rest)
         };
         // Release KGSL sysfs lock before the /proc walk so touch_wake never waits on UiClamp scans.
         drop(_io);
+        if let Some(hook) = self.effort_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            hook(effort);
+        }
         // The /proc walk and hundreds of scheduler updates can take several frame periods.
         // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
         if let Some(ui) = &self.ui {
@@ -1155,6 +1171,7 @@ impl KgslBoost {
             ui,
             sysfs_lock: Mutex::new(()),
             display_power_hook: Mutex::new(None),
+            effort_hook: Mutex::new(None),
             control: Mutex::new(None),
             pushed_enclosure: AtomicBool::new(false),
             pushed_soc_deci_c: AtomicI32::new(THERMAL_UNKNOWN_DECI_C),
@@ -1296,6 +1313,11 @@ impl KgslBoost {
         if let Some(hook) = self.inner.display_power_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             hook(!take);
         }
+    }
+
+    /// Registers the listener of the bursts.
+    pub fn set_effort_hook(&self, hook: EffortHook) {
+        *self.inner.effort_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// Registers a listener invoked on `IDPW` display power changes (`false` = lock/off, `true` = unlock/on).
@@ -2485,6 +2507,8 @@ mod tests {
         let sysfs = Box::new(MockSysfs { writes: writes.clone(), wakes: Arc::new(AtomicU64::new(0)) });
         let floors = FloorProfile::from_freqs(&s25_freqs(), 14, 4);
         let kgsl = KgslBoost::with_floors(floors, s25_freqs(), 400, sysfs, false, None);
+        let (told, heard) = std::sync::mpsc::channel();
+        kgsl.set_effort_hook(Box::new(move |effort| told.send(effort).unwrap()));
         let t0 = 10_000 * MS;
         // Without a mode: the row's 900 MHz, however late the frames are.
         kgsl.inner.touch_at(t0, false);
@@ -2493,6 +2517,7 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), [4]);
         kgsl.inner.watchdog_step(t0 + 2_000 * MS);
         assert_eq!(*writes.lock().unwrap(), [4, 14], "One UI's floor again");
+        assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Effort::Used, Effort::Rest]);
 
         // Balanced: 607 MHz, then 900 for a late frame, then the top.
         kgsl.set_tuning(Some(FloorRange { start: 50, most: 100 }), 100, 0);
@@ -2504,6 +2529,7 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), [4, 14, 8, 4, 0]);
         kgsl.inner.watchdog_step(t1 + 2_000 * MS);
         assert_eq!(writes.lock().unwrap().last(), Some(&14));
+        assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Effort::Used, Effort::Used, Effort::Late, Effort::Rest]);
 
         // Cool never goes above 55 % of the top.
         kgsl.set_tuning(Some(FloorRange { start: 35, most: 55 }), 66, 2 * TICK);

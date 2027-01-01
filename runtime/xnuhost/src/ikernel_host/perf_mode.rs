@@ -6,7 +6,8 @@
 //! - the switch script's CPU cap (`oneios_switch.sh --cpu-cap`) alone writes `scaling_max_freq` and the GPU's maximum.
 //!   It reads two shares of the tops from `session/power.state` and takes the stricter of them and its heat steps, so a
 //!   mode can never lift a heat step, and the return undoes them with the rest of the clocks.
-//! - [`super::kgsl_boost::KgslBoost`] holds the GPU's floor during touches and animations.
+//! - [`super::kgsl_boost::KgslBoost`] holds the GPU's floor during touches and animations, and says here when one runs
+//!   and when its frames come late ([`Effort`]): the CPU's share is higher then, and for four seconds after.
 //! - ikernel starts fewer frames (`IDFP` on the panel link): 60 a second in Cool, and on a still screen in Balanced.
 //! - [`super::net_uplink`] gives the Wi-Fi chip its power saving back while the screen is off.
 //!
@@ -79,6 +80,18 @@ pub struct FramePace {
     pub after_ms: u32,
 }
 
+/// What is on the screen asks of the CPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effort {
+    /// Nobody touches it, and nothing that they started still moves.
+    #[default]
+    Rest,
+    /// A touch or an animation.
+    Used,
+    /// The same, and its frames stay late at every step of the GPU's floor.
+    Late,
+}
+
 /// What the settings, the mode, Low Power Mode and the screen come to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -121,17 +134,19 @@ impl Settings {
         }
     }
 
-    pub fn plan(&self, low_power: bool, screen: PowerMode) -> Plan {
+    pub fn plan(&self, low_power: bool, screen: PowerMode, effort: Effort) -> Plan {
         let dark = screen != PowerMode::On;
         let mode = self.effective(low_power);
-        // Percent of One UI's own tops at the switch. Balanced holds the S25's Prime pair near 2.9 of 4.47 GHz and the
-        // Performance cores near 2.3 of 3.53, Cool near the S26 Ultra's session tops (2.44 and 2.11 GHz), which are the
-        // only ones of this kind a phone here has run with.
+        // Percent of One UI's own tops at the switch, by `Effort`. At rest Balanced holds the S25's Prime pair near 2.9 of
+        // 4.47 GHz and the Performance cores near 2.3 of 3.53, Cool near the S26 Ultra's session tops (2.44 and 2.11 GHz),
+        // which are the only ones of this kind a phone here has run with. Until 2027-01-02 those were the ceilings in use
+        // too, and a base S25's screen was reported under 30 frames a second. 85 % leaves out the last, costly steps
+        // (3.8 and 3.0 GHz).
         let (lit, off, gpu_pct, floor, ui_pct) = match mode {
-            PerfMode::Off => (100, 100, 100, None, 100),
-            PerfMode::Cool => (55, 45, 70, Some(FloorRange { start: 35, most: 55 }), 66),
-            PerfMode::Balanced => (65, 50, 100, Some(FloorRange { start: 50, most: 100 }), 100),
-            PerfMode::Fast => (100, 60, 100, Some(FloorRange { start: 75, most: 100 }), 100),
+            PerfMode::Off => ([100; 3], 100, 100, None, 100),
+            PerfMode::Cool => ([55, 65, 65], 45, 70, Some(FloorRange { start: 35, most: 55 }), 66),
+            PerfMode::Balanced => ([65, 85, 100], 50, 100, Some(FloorRange { start: 50, most: 100 }), 100),
+            PerfMode::Fast => ([100; 3], 60, 100, Some(FloorRange { start: 75, most: 100 }), 100),
         };
         let pace = match mode {
             PerfMode::Cool => FramePace { active: 60, still: 60, after_ms: STILL_AFTER_MS },
@@ -140,7 +155,7 @@ impl Settings {
             _ => FramePace::default(),
         };
         Plan {
-            cpu_pct: if dark && self.screen_off_saver { off } else { lit },
+            cpu_pct: if dark && self.screen_off_saver { off } else { lit[effort as usize] },
             gpu_pct,
             floor,
             ui_pct,
@@ -250,8 +265,28 @@ struct State {
     low_power: bool,
     screen: PowerMode,
     dark_since: Option<Instant>,
+    effort: Effort,
+    /// The last touch or animation is over, and this is when its share of the CPU ends too.
+    rest_at: Option<Instant>,
     changed: bool,
     stop: bool,
+}
+
+impl State {
+    /// How long until something is due without a change from outside.
+    fn due_in(&self, now: Instant) -> Option<Duration> {
+        let nap = (self.set.nap_min != 0 && self.dark_since.is_some()).then_some(NAP_LOOK);
+        let rest = self.rest_at.map(|at| at.saturating_duration_since(now));
+        [nap, rest].into_iter().flatten().min()
+    }
+
+    /// The effort that counts at `now`.
+    fn effort_at(&mut self, now: Instant) -> Effort {
+        if self.rest_at.is_some_and(|at| now >= at) {
+            (self.effort, self.rest_at) = (Effort::Rest, None);
+        }
+        self.effort
+    }
 }
 
 struct Inner {
@@ -271,21 +306,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// `session/power.state`: "<CPU %> <GPU %> <1: iOS may be paused> <words for the log>".
-fn state_line(plan: &Plan, mode: PerfMode, low_power: bool, screen: PowerMode, nap: bool) -> String {
+fn state_line(plan: &Plan, mode: PerfMode, low_power: bool, screen: PowerMode, effort: Effort, nap: bool) -> String {
     let screen = match screen {
         PowerMode::On => "on",
         PowerMode::Aod => "aod",
         PowerMode::Off => "off",
     };
     let low = if low_power { "/low-power" } else { "" };
+    let effort = match effort {
+        Effort::Used if screen == "on" => "/used",
+        Effort::Late if screen == "on" => "/late",
+        _ => "",
+    };
     format!(
-        "{} {} {} {}{}/{}\n",
+        "{} {} {} {}{}/{}{}\n",
         plan.cpu_pct.clamp(MIN_PCT, 100),
         plan.gpu_pct.clamp(MIN_PCT, 100),
         u8::from(nap),
         mode.as_str(),
         low,
-        screen
+        screen,
+        effort
     )
 }
 
@@ -304,11 +345,11 @@ impl Inner {
         let mut write_failed = false;
         let mut blocked: Option<&'static str> = None;
         loop {
-            let (set, low_power, screen, dark_since) = {
+            let (set, low_power, screen, dark_since, effort) = {
                 let mut st = lock(&self.state);
                 while !st.changed && !st.stop {
-                    if st.set.nap_min != 0 && st.dark_since.is_some() {
-                        let (s, r) = self.wake.wait_timeout(st, NAP_LOOK).unwrap_or_else(|e| e.into_inner());
+                    if let Some(wait) = st.due_in(Instant::now()) {
+                        let (s, r) = self.wake.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
                         st = s;
                         if r.timed_out() {
                             break;
@@ -321,9 +362,10 @@ impl Inner {
                     return;
                 }
                 st.changed = false;
-                (st.set, st.low_power, st.screen, st.dark_since)
+                let effort = st.effort_at(Instant::now());
+                (st.set, st.low_power, st.screen, st.dark_since, effort)
             };
-            let next = set.plan(low_power, screen);
+            let next = set.plan(low_power, screen, effort);
             // A longer dark time than asked, and nothing that needs iOS running.
             let due = set.nap_min != 0
                 && screen == PowerMode::Off
@@ -335,7 +377,7 @@ impl Inner {
             blocked = reason;
             let nap = due && reason.is_none();
             // The file first: a nap must end before anything else is started for a lit screen.
-            let text = state_line(&next, set.effective(low_power), low_power, screen, nap);
+            let text = state_line(&next, set.effective(low_power), low_power, screen, effort, nap);
             if text != line {
                 if let Some(path) = &self.file {
                     match write_state(path, &text) {
@@ -388,6 +430,8 @@ impl PerfControl {
                 low_power: false,
                 screen: PowerMode::On,
                 dark_since: None,
+                effort: Effort::Rest,
+                rest_at: None,
                 changed: true,
                 stop: false,
             }),
@@ -420,6 +464,25 @@ impl PerfControl {
                 _ => None,
             };
         });
+    }
+
+    /// From the GPU boost's thread: a touch or an animation runs (`Used`, `Late`), or the last one ended (`Rest`). The end
+    /// counts [`STILL_AFTER_MS`] later: a page that is being read gets the next touch in full, and the switch's watcher,
+    /// which looks twice a second, no ceiling to write between two touches.
+    pub fn effort(&self, effort: Effort) {
+        let mut st = lock(&self.inner.state);
+        if effort == Effort::Rest {
+            if st.effort != Effort::Rest && st.rest_at.is_none() {
+                st.rest_at = Some(Instant::now() + Duration::from_millis(u64::from(STILL_AFTER_MS)));
+                self.inner.wake.notify_one();
+            }
+            return;
+        }
+        st.rest_at = None;
+        if std::mem::replace(&mut st.effort, effort) != effort {
+            st.changed = true;
+            self.inner.wake.notify_one();
+        }
     }
 
     pub fn report(&self) -> Report {
@@ -532,14 +595,14 @@ mod tests {
     fn a_phone_without_the_settings_has_nothing_of_this() {
         assert!(!Settings::default().any());
         assert!(PerfControl::start(Settings::default(), None, quiet()).is_none());
-        let plan = Settings::default().plan(true, PowerMode::Off);
+        let plan = Settings::default().plan(true, PowerMode::Off, Effort::Late);
         assert_eq!((plan.cpu_pct, plan.gpu_pct, plan.floor, plan.ui_pct), (100, 100, None, 100));
         assert_eq!((plan.pace, plan.radio_saving), (FramePace::default(), false));
     }
 
     #[test]
     fn modes_order_their_limits() {
-        let of = |mode, low, screen| Settings { mode, ..s25() }.plan(low, screen);
+        let of = |mode, low, screen| Settings { mode, ..s25() }.plan(low, screen, Effort::Rest);
         let [cool, balanced, fast] =
             [PerfMode::Cool, PerfMode::Balanced, PerfMode::Fast].map(|m| of(m, false, PowerMode::On));
         assert!(cool.cpu_pct < balanced.cpu_pct && balanced.cpu_pct < fast.cpu_pct && fast.cpu_pct == 100);
@@ -563,7 +626,20 @@ mod tests {
         assert_eq!(of(PerfMode::Fast, true, PowerMode::On), cool);
         // The saver off: a dark screen changes nothing.
         let set = Settings { screen_off_saver: false, ..s25() };
-        assert_eq!(set.plan(false, PowerMode::Off), set.plan(false, PowerMode::On));
+        assert_eq!(set.plan(false, PowerMode::Off, Effort::Rest), set.plan(false, PowerMode::On, Effort::Rest));
+    }
+
+    /// The CPU's share is the only thing that a touch moves, and a dark screen has none.
+    #[test]
+    fn a_used_screen_gets_more_of_the_cpu() {
+        let cpu = |mode, screen, effort| Settings { mode, ..s25() }.plan(false, screen, effort).cpu_pct;
+        let all = |mode| [Effort::Rest, Effort::Used, Effort::Late].map(|e| cpu(mode, PowerMode::On, e));
+        assert_eq!(all(PerfMode::Cool), [55, 65, 65]);
+        assert_eq!(all(PerfMode::Balanced), [65, 85, 100]);
+        assert_eq!(all(PerfMode::Fast), [100; 3]);
+        assert_eq!(cpu(PerfMode::Balanced, PowerMode::Off, Effort::Late), 50);
+        let plan = |effort| Plan { cpu_pct: 0, ..s25().plan(false, PowerMode::On, effort) };
+        assert_eq!(plan(Effort::Rest), plan(Effort::Late));
     }
 
     #[test]
@@ -572,12 +648,17 @@ mod tests {
             assert_eq!(PerfMode::parse(name).unwrap().as_str(), name);
         }
         assert_eq!(PerfMode::parse("Cool"), None);
-        let plan = s25().plan(false, PowerMode::On);
-        assert_eq!(state_line(&plan, PerfMode::Balanced, false, PowerMode::On, false), "65 100 0 balanced/on\n");
-        let plan = s25().plan(true, PowerMode::Off);
-        assert_eq!(state_line(&plan, PerfMode::Cool, true, PowerMode::Off, true), "45 70 1 cool/low-power/off\n");
-        let low = Plan { cpu_pct: 1, gpu_pct: 400, ..plan };
-        assert!(state_line(&low, PerfMode::Cool, false, PowerMode::On, false).starts_with("25 100 0 "));
+        let line = |low, screen, effort, nap| {
+            let set = s25();
+            state_line(&set.plan(low, screen, effort), set.effective(low), low, screen, effort, nap)
+        };
+        assert_eq!(line(false, PowerMode::On, Effort::Rest, false), "65 100 0 balanced/on\n");
+        assert_eq!(line(false, PowerMode::On, Effort::Used, false), "85 100 0 balanced/on/used\n");
+        assert_eq!(line(false, PowerMode::On, Effort::Late, false), "100 100 0 balanced/on/late\n");
+        assert_eq!(line(true, PowerMode::Off, Effort::Used, true), "45 70 1 cool/low-power/off\n");
+        let low = Plan { cpu_pct: 1, gpu_pct: 400, ..s25().plan(true, PowerMode::Off, Effort::Rest) };
+        let text = state_line(&low, PerfMode::Cool, false, PowerMode::On, Effort::Rest, false);
+        assert!(text.starts_with("25 100 0 "));
     }
 
     /// Reads the state file until it says `want` (the worker writes it on its own thread).
@@ -617,6 +698,25 @@ mod tests {
         control.display_power(PowerMode::On);
         assert!(!rrx.recv_timeout(wait).unwrap());
         expect_line(&d, "65 100 0 balanced/on");
+
+        // A touch, late frames, and the end: not at once, and not at all if the next touch comes before it.
+        control.effort(Effort::Used);
+        expect_line(&d, "85 100 0 balanced/on/used");
+        control.effort(Effort::Late);
+        expect_line(&d, "100 100 0 balanced/on/late");
+        control.effort(Effort::Used);
+        expect_line(&d, "85 100 0 balanced/on/used");
+        control.effort(Effort::Rest);
+        assert!(lock(&control.inner.state).rest_at.is_some());
+        std::thread::park_timeout(Duration::from_millis(50));
+        expect_line(&d, "85 100 0 balanced/on/used");
+        control.effort(Effort::Used);
+        assert!(lock(&control.inner.state).rest_at.is_none());
+        control.effort(Effort::Rest);
+        control.change(|st| st.rest_at = Some(Instant::now() + Duration::from_millis(80)));
+        expect_line(&d, "65 100 0 balanced/on"); // by itself
+        control.effort(Effort::Rest);
+        assert!(lock(&control.inner.state).rest_at.is_none(), "nothing ended");
 
         choose(PerfMode::Fast).unwrap();
         expect_line(&d, "100 100 0 fast/on");
