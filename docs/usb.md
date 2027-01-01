@@ -11,8 +11,9 @@ iKernel in Android takeover only.
 
 **A phone has run its first build (0.1.129.1-s25.4, base Galaxy S25, 2027-01-01): Windows 11 found the iPhone and put Apple's
 driver on it, and Apple's service did not list it.** The service speaks version 1 of the mux, and that build only answered
-version 2. The fix has run on a virtual cable, with the real usbmuxd and with a stand-in for Apple's service, and on no phone
-yet. The Trust prompt, pairing, iTunes, 3uTools and an app's installation are untried.
+version 2. Since s25.5 this side answers both. On a real Windows, Apple's own driver and service list it now and connect, with a
+program in the phone's place ([Tests](#tests)). No phone has run s25.5 yet. The Trust prompt, pairing, iTunes, 3uTools and an
+app's installation are untried.
 
 ## What happens
 
@@ -106,7 +107,9 @@ In `/data/session/usb-mux`, which iOS cannot see, the two programs leave each ot
 
 ## On the PC
 
-- Windows needs Apple's driver and its connection service: iTunes, or Apple Devices from the Microsoft Store.
+- Windows needs Apple's connection service: iTunes, or Apple Devices from the Microsoft Store. Apple's USB driver ("Apple, Inc. -
+  USBDevice") is not in iTunes' installer. Windows Update brings it while the phone is plugged in, sometimes only under Advanced
+  options > Optional updates. Without it Windows takes the phone for a camera: one "MTP USB Device" with code 10.
 - Linux needs usbmuxd. `idevice_id -l` shows the ID, `ideviceinfo -s` what iOS says before it trusts the PC, `idevicepair pair`
   asks for the Trust prompt.
 - Not there: photos (PTP), the phone as a network adapter, Xcode's own pairing, the restore mode.
@@ -175,6 +178,23 @@ command line `dummy_hcd.is_super_speed=1` makes it USB 3, and `dummy_hcd.is_high
 `HOST_FP_SIZE` in `arch/x86/um/user-offsets.c` raised to 12288, with `KERNEL_STACK_ORDER=4`.
 
 Passed on 2027-01-01 with Linux 6.6.60 at all three speeds, and with a usbmuxd made to greet with version 1.
+
+The last one is for a PC with Windows and Apple's software, and needs no phone. The test program runs in WSL 1, which shares the
+loopback interface with Windows, and serves the phone's USB device over [USB/IP](https://docs.kernel.org/usb/usbip_protocol.html).
+[usbip-win2](https://github.com/vadimgrn/usbip-win2) attaches that to Windows like one on a cable. Apple's filter driver then
+chooses the configuration, and programs reach the stand-in services through Apple's own: lockdownd, 48 MB there and back, a
+service that speaks first, a program that closes right after its last bytes, and lockdownd again after the cable was out.
+
+```text
+in WSL 1     xnuhost-* --ignored --nocapture --exact \
+               ikernel_host::usb_mux::windows_tests::a_real_windows_pc_finds_the_iphone_over_usbip
+on Windows   usbip attach -r 127.0.0.1 -b 1-1
+             usbip detach -p 1                        when the test asks for it, then attach again
+```
+
+Passed on 2027-01-01 with Windows Server 2025, the service of Apple Mobile Device Support 20.0.1.47 (iTunes from apple.com) and
+Apple's USB driver 538.0.0.0 from Microsoft's catalog. The service listed the phone 0.5 s after it was attached, and 0.2 s after
+the second time.
 
 ## Credits
 
