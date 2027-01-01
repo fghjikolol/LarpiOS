@@ -122,29 +122,54 @@ fn fallback(cores: &mut [Idle], words: &mut [u32]) {
         row[2] = (cpu.idle / 10_000) as u32;
     }
 }
+impl Sample {
+    /// Every processor's user, system, idle and nice ticks since the phone's start, into `words`.
+    fn load(&mut self, count: usize) {
+        // SAFETY: getpid takes no pointers. A fork needs a fresh baseline.
+        let pid = unsafe { libc::getpid() };
+        if pid != self.pid {
+            self.cores.clear();
+            self.pid = pid;
+        }
+        self.words.clear();
+        self.words.resize(count * 4, 0);
+        if !std::fs::read_to_string("/proc/stat").is_ok_and(|stat| parse_stat(&stat, &mut self.words)) {
+            self.cores.resize(count, Idle::default());
+            fallback(&mut self.cores, &mut self.words);
+        }
+    }
+}
+fn sums(words: &[u32]) -> [u32; 4] {
+    words.chunks_exact(4).fold([0; 4], |sum, cpu| std::array::from_fn(|i| sum[i].wrapping_add(cpu[i])))
+}
+/// HOST_CPU_LOAD_INFO: the same four of all processors together.
+pub(super) fn totals() -> [u32; 4] {
+    SAMPLE.with_borrow_mut(|s| {
+        s.load(ncpu().max(1) as usize);
+        sums(&s.words)
+    })
+}
+/// HOST_LOAD_INFO: the load averages of 1, 5 and 15 minutes and the Mach factors, in thousandths. A Mach factor is the
+/// number of processors left idle, or each waiting thread's share of one once there are none.
+pub(super) fn averages(loads: [u64; 3], cpus: u64) -> [i32; 6] {
+    const SCALE: u64 = 1000;
+    let load = loads.map(|l| (l * SCALE) >> 16); // (sysinfo's SI_LOAD_SHIFT)
+    let factor = load.map(|l| if l <= cpus * SCALE { cpus * SCALE - l } else { cpus * SCALE * SCALE / (l + SCALE) });
+    std::array::from_fn(|i| if i < 3 { load[i] } else { factor[i - 3] } as i32)
+}
 pub(super) fn reply(r: &mut Reply, flavor: i32) -> u32 {
     let count = ncpu();
     if count <= 0 || !matches!(flavor, 1 | 2) {
         return r.simple(KERN_INVALID_ARGUMENT, &[]);
     }
     SAMPLE.with_borrow_mut(|s| {
-        // SAFETY: getpid takes no pointers. A fork needs a fresh baseline.
-        let pid = unsafe { libc::getpid() };
-        if pid != s.pid {
-            s.cores.clear();
-            s.pid = pid;
-        }
-        s.words.clear();
         if flavor == 1 {
+            s.words.clear();
             for i in 0..count {
                 s.words.extend([0x0100000c, 2, 1, i as u32, u32::from(i == 0)]);
             }
         } else {
-            s.words.resize(count as usize * 4, 0);
-            if !std::fs::read_to_string("/proc/stat").is_ok_and(|stat| parse_stat(&stat, &mut s.words)) {
-                s.cores.resize(count as usize, Idle::default());
-                fallback(&mut s.cores, &mut s.words);
-            }
+            s.load(count as usize);
         }
         let mut sp = ReplySpec {
             has_ool: true,
@@ -156,6 +181,15 @@ pub(super) fn reply(r: &mut Reply, flavor: i32) -> u32 {
         sp.u32(s.words.len() as u32);
         r.spec(&sp)
     })
+}
+#[test]
+fn all_processors_together() {
+    let mut words = [0; 8];
+    assert!(parse_stat("cpu0 1 2 3 4 5 6 7\ncpu1 10 20 30 40 50 60 70", &mut words));
+    assert_eq!(sums(&words), [11, 176, 99, 22], "user, system, idle, nice");
+    // 0.5, 3 and 20 threads on eight processors
+    assert_eq!(averages([1 << 15, 3 << 16, 20 << 16], 8), [500, 3000, 20000, 7500, 5000, 380]);
+    assert_eq!(averages([8 << 16, 0, 0], 8)[3..], [0, 8000, 8000]);
 }
 #[test]
 fn cpu_rows_and_deferred_idle() {

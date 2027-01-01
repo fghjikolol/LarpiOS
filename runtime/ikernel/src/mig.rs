@@ -328,7 +328,36 @@ impl<'a> Reply<'a> {
     }
 }
 
-/// host_info / host_statistics flavors, as integer_t arrays.
+/// host_statistics flavors other than the memory ones (iDroid #5325, Xingjian Zhang, GPL-3.0-or-later). Their numbers overlap
+/// host_info's: 1 and 3 are the load averages and the processors' ticks here, basic and scheduling info there. 0: `cap` is
+/// too small for the flavor.
+fn host_statistics(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    let words: &[i32] = match flavor {
+        1 => {
+            // SAFETY: sysinfo fills its own structure.
+            let loads = unsafe {
+                let mut si: libc::sysinfo = core::mem::zeroed();
+                libc::sysinfo(&mut si);
+                si.loads
+            };
+            &processor::averages(loads.map(|l| l as u64), ncpu().max(1) as u64)
+        }
+        3 => &processor::totals().map(|t| t as i32),
+        _ => {
+            let n = cap.min(64).min(out.len() as u32);
+            out[..n as usize].fill(0);
+            ilog!(kMissing, "host_statistics flavor %d: zeroes", flavor);
+            return n;
+        }
+    };
+    if (cap.min(out.len() as u32) as usize) < words.len() {
+        return 0;
+    }
+    out[..words.len()].copy_from_slice(words);
+    words.len() as u32
+}
+
+/// host_info flavors, as integer_t arrays.
 fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
     let cap = cap.min(out.len() as u32);
     match flavor {
@@ -644,10 +673,15 @@ pub fn serve(
                     };
                     got
                 }
-                _ => host_info(flavor, &mut buf, cnt),
+                (MIG_host_info, _) => host_info(flavor, &mut buf, cnt),
+                _ => host_statistics(flavor, &mut buf, cnt),
             };
-            if rq.id == MIG_host_info && got == 0 && matches!(flavor, 3 | 11 | 12) {
+            if got == 0 && rq.id == MIG_host_info && matches!(flavor, 3 | 11 | 12) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            if got == 0 && rq.id != MIG_host_info && matches!(flavor, 1 | 3) {
+                *n = r.simple(KERN_FAILURE, &[]);
                 return 0;
             }
             // reply: NDR, RetCode, count, data
@@ -1971,6 +2005,26 @@ mod tests {
             assert_eq!(call(count)[9], count);
             assert_eq!(host_info(flavor as i32, &mut [], count), 0);
         }
+    }
+
+    /// The statistics share their numbers with host_info: a monitor app that asks for the processors' ticks got the
+    /// scheduler's two constants, and showed a phone that is always or never busy.
+    #[test]
+    fn a_monitor_gets_the_processors_ticks_and_the_load() {
+        for id in [MIG_host_statistics_from_user, MIG_host_statistics64_from_user] {
+            let call = |flavor, cap| wire_reply(id, Kobj::kHost, 0, &[flavor, cap]);
+            let (a, short) = (call(3, 4), call(3, 3));
+            assert_eq!((a[8], a[9], a.len()), (KERN_SUCCESS as u32, 4, 14));
+            assert_eq!((short[8], short.len()), (KERN_FAILURE as u32, 9));
+            let sum = |r: &[u32]| r[10..14].iter().map(|v| u64::from(*v)).sum::<u64>();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(sum(&call(3, 8)) > sum(&a), "they go on");
+            let load = call(1, 6);
+            assert_eq!((load[8], load[9]), (KERN_SUCCESS as u32, 6));
+            assert_ne!(load[13], 0x0100_000C, "not the basic info");
+            assert_eq!(call(1, 5)[8], KERN_FAILURE as u32);
+        }
+        assert_eq!(wire_reply(MIG_host_info, Kobj::kHost, 0, &[3, 2])[9], 2, "host_info's 3 stays the scheduler's");
     }
 
     #[test]
