@@ -280,3 +280,5 @@ fn serve(dir: &Path, wires: Wires, gadget: &Mutex<Gadget>) -> io::Result<()> {
 
 #[cfg(test)]
 mod cable_tests;
+#[cfg(test)]
+mod windows_tests;

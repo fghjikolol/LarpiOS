@@ -9,8 +9,10 @@
 
 iKernel in Android takeover only.
 
-**Tested with Linux's USB stack on a virtual cable and the real usbmuxd. No phone has run it, and no Windows PC has seen it.**
-The Trust prompt, pairing, iTunes, 3uTools and an app's installation are untried.
+**A phone has run its first build (0.1.129.1-s25.4, base Galaxy S25, 2027-01-01): Windows 11 found the iPhone and put Apple's
+driver on it, and Apple's service did not list it.** The service speaks version 1 of the mux, and that build only answered
+version 2. The fix has run on a virtual cable, with the real usbmuxd and with a stand-in for Apple's service, and on no phone
+yet. The Trust prompt, pairing, iTunes, 3uTools and an app's installation are untried.
 
 ## What happens
 
@@ -51,7 +53,25 @@ What Apple's driver for Windows and usbmuxd look for decides the layout (`runtim
 
 ## The mux
 
-[Version 2 of Apple's USB mux](https://github.com/libimobiledevice/usbmuxd/blob/master/src/device.c): frames with a TCP header.
+[Apple's USB mux](https://github.com/libimobiledevice/usbmuxd/blob/master/src/device.c): frames with a TCP header behind a header
+of the mux. The PC says first which version it speaks, and gets the same one back:
+
+| Version | Who | Header | After the greeting |
+|---|---|---|---|
+| 1 | Apple's service for Windows | 8 bytes: protocol, length | connections |
+| 2 | usbmuxd | 16 bytes: those, a magic number, two counters | a frame of protocol 2, then connections |
+
+Apple's service (540.0.0.54, as it comes with iTunes) is the stricter one. What it does and expects:
+
+- It lists a phone that has answered with version 1 once it has asked lockdownd who that is, also when that fails. A phone that
+  answers another version is listed and cannot be connected to, and one that says nothing is not listed.
+- One USB transfer is one frame, so a frame that fills its last packet needs an empty one behind it.
+- It takes `SYN`+`ACK` with nothing else for a connection, then frames with `ACK` and no other flag. It does not hear a `FIN`, so
+  the end of a connection is a `RST`, here as on an iPhone. usbmuxd takes either.
+- It says nothing when a connection is open. A service that speaks first may send what the PC's first frame allowed.
+- It closes with `RST`, right behind the last data. iOS still gets that data, and has 30 s for it.
+
+For both versions:
 
 - A frame may come in pieces. Transfers go through Linux AIO on the endpoints, as adbd's do, up to four of 16 KiB each way, so
   neither a PC that reads nothing nor an idle one holds up anything.
@@ -107,13 +127,16 @@ In `xnuhost.log`:
 usb-mux: ready: a PC finds an iPhone once iOS listens, until then Android's USB stays
 usb-mux: iOS listens: a PC now finds the iPhone 00008150..., adb waits until the return
 usb-mux: a PC uses the iPhone link (512-byte packets)          1024 with USB 3
-usb-mux: the PC's iPhone software is connected (mux v2)
+usb-mux: the PC's iPhone software is connected (mux v1)        v2 with usbmuxd
 usb-mux: iOS accepted the PC's connection to TCP 62078
+usb-mux: TCP 62078: the PC closed it, after 1234 bytes to iOS and 5678 to the PC
 usb-mux: the PC is gone
 usb-mux: Android has its USB back
 ```
 
 - `a PC took configuration 1, which has no iPhone link` and nothing after it: the PC has no iPhone software.
+- `a PC uses the iPhone link` and nothing after it: the driver is there and the PC's service says nothing. Is it running?
+- `20 bytes of protocol N from the PC mean nothing here`: a greeting or a frame of a kind that this side does not know.
 - `no iPhone for a PC this time, Android keeps USB: ...`: the gadget could not be made, and the line says why.
 - `iOS has not accepted the PC's connection to TCP 62078 in 30s`: lockdownd did not come up.
 - `the PC asks for TCP N, where lockdownd does not listen: refused`: when N came from lockdownd, another program of iOS listens
@@ -129,10 +152,15 @@ cargo test --manifest-path runtime/ikernel/Cargo.toml usb_mux
 
 `tools/oneios-tool/tests/phone/usb.sh` has the scripts' part ([how to run it](port-handoff/usb-watcher.md#host-checks-and-phone-proof)).
 
+In them a stand-in for Apple's service (`Apple` in `cable_tests.rs`) goes by the rules above and fails the test for anything
+that the service would not hear or would close a connection for: a question to lockdownd, a large file there and back, a
+service that speaks first, a program that closes right after its last bytes.
+
 One more test needs root, usbmuxd, libimobiledevice's tools and a kernel with Linux's virtual cable, `dummy_hcd`. It is the PC
-and the phone at once: the layout as Windows reads it, the requests, `idevice_id` and `ideviceinfo` through the real usbmuxd to a
-stand-in lockdownd, 48 MB there and back, the cable out in the middle of it, three plug-ins in each of two sessions, and
-Android's gadget back after each while "init" tries to take the port the whole time.
+and the phone at once: the layout as Windows reads it, the requests, the stand-in for Apple's service through Linux's usbfs, then
+`idevice_id` and `ideviceinfo` through the real usbmuxd to a stand-in lockdownd, 48 MB there and back, the cable out in the middle
+of it, three plug-ins in each of two sessions, and Android's gadget back after each while "init" tries to take the port the whole
+time.
 
 ```sh
 runtime/target/debug/deps/xnuhost-* --ignored --nocapture --exact \
@@ -143,9 +171,10 @@ It takes over the machine's usbmuxd and the lockdown folder, so give it a kernel
 (user-mode Linux) runs it as a program, with the machine's own files (`rootfstype=hostfs rootflags=/`) and an init script that
 mounts proc, sysfs, devtmpfs, configfs and an empty `/run`, `/tmp` and `/var/lib/lockdown`. Beside `defconfig` it needs
 `USB`, `USB_GADGET`, `USB_DUMMY_HCD`, `USB_CONFIGFS`, `USB_CONFIGFS_F_FS`, `USB_CONFIGFS_ACM`, `CONFIGFS_FS` and `AIO`. On the kernel's
-command line `dummy_hcd.is_super_speed=1` makes it USB 3, and `dummy_hcd.is_high_speed=0` USB 1.
+command line `dummy_hcd.is_super_speed=1` makes it USB 3, and `dummy_hcd.is_high_speed=0` USB 1. A processor with AMX needs
+`HOST_FP_SIZE` in `arch/x86/um/user-offsets.c` raised to 12288, with `KERNEL_STACK_ORDER=4`.
 
-Passed on 2027-01-01 with Linux 6.6.60 at all three speeds.
+Passed on 2027-01-01 with Linux 6.6.60 at all three speeds, and with a usbmuxd made to greet with version 1.
 
 ## Credits
 

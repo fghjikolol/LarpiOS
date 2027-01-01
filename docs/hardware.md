@@ -30,8 +30,8 @@ their own properties. Host-tested only. Phone touchscreen pacing is unchanged.
 ## 0. State at a glance
 
 With `usb-link=iphone` a PC on the cable finds an iPhone in an iKernel takeover ([usb.md](usb.md)). It is the default of the
-base Galaxy S25 only. Tested with the real usbmuxd on Linux's virtual USB cable. A phone, a Windows PC, Trust and pairing are
-still to be tried.
+base Galaxy S25 only. On that phone Windows 11 found it (2027-01-01), but Apple's service did not list it. The fix for that is
+tested on Linux's virtual USB cable only. Trust and pairing are still to be tried.
 
 | Device | Kernel side | Host side | State |
 |---|---|---|---|

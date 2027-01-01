@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! The iPhone link with something at both ends: iOS's lockdownd is a stand-in, the PC a few frames or, where Linux has
-//! a virtual cable (`dummy_hcd`), the real usbmuxd and the tools of libimobiledevice (docs/usb.md, "Tests").
+//! The iPhone link with something at both ends: iOS's lockdownd is a stand-in, the PC a few frames, [`Apple`] or, where
+//! Linux has a virtual cable (`dummy_hcd`), the real usbmuxd and the tools of libimobiledevice (docs/usb.md, "Tests").
 use super::*;
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-const SERIAL: &str = "00008150000123456789ABCD";
-const UDID: &str = "00008150-000123456789ABCD";
+pub(super) const SERIAL: &str = "00008150000123456789ABCD";
+pub(super) const UDID: &str = "00008150-000123456789ABCD";
 
-fn until<T>(what: &str, seconds: u64, mut test: impl FnMut() -> Option<T>) -> T {
+pub(super) fn until<T>(what: &str, seconds: u64, mut test: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(seconds);
     loop {
         if let Some(value) = test() {
@@ -22,14 +23,16 @@ fn until<T>(what: &str, seconds: u64, mut test: impl FnMut() -> Option<T>) -> T 
     }
 }
 
-/// What ikernel does when iOS listens: the device's ID, then the record of the listener.
-fn ios_listens(dir: &Path, (port, record): &(u16, String)) {
-    fs::write(dir.join("udid"), SERIAL).unwrap();
+/// What ikernel does when iOS listens: the device's ID with lockdownd's port, then the record of the listener.
+pub(super) fn ios_listens(dir: &Path, (port, record): &(u16, String)) {
+    if *port == LOCKDOWN {
+        fs::write(dir.join("udid"), SERIAL).unwrap();
+    }
     fs::write(dir.join(format!("listen-4-{port}")), record).unwrap();
 }
 
 /// A service of iOS on a port, and ikernel's record of it. It says what it accepts in `dir`.
-fn service(dir: &Path, port: u16, serve: fn(TcpStream)) -> (u16, String) {
+pub(super) fn service(dir: &Path, port: u16, serve: fn(TcpStream)) -> (u16, String) {
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let fd = listener.as_raw_fd();
@@ -50,7 +53,7 @@ fn service(dir: &Path, port: u16, serve: fn(TcpStream)) -> (u16, String) {
 }
 
 /// lockdownd for one connection: says what it is, and the device's name.
-fn lockdownd(mut stream: TcpStream) {
+pub(super) fn lockdownd(mut stream: TcpStream) {
     let mut size = [0; 4];
     while stream.read_exact(&mut size).is_ok() {
         let mut request = vec![0; u32::from_be_bytes(size) as usize];
@@ -61,6 +64,7 @@ fn lockdownd(mut stream: TcpStream) {
             Some(rest.split("<string>").nth(1)?.split("</string>").next()?.to_owned())
         };
         let (kind, name) = (field("Request").unwrap(), field("Key").unwrap_or_default());
+        println!("lockdownd: {kind} {name}");
         let answer = match (kind.as_str(), name.as_str()) {
             ("QueryType", _) => "<key>Type</key><string>com.apple.mobile.lockdown</string>",
             (_, "DeviceName") => "<key>Value</key><string>The cable test</string>",
@@ -76,12 +80,12 @@ fn lockdownd(mut stream: TcpStream) {
     }
 }
 
-fn pattern(i: u32) -> u8 {
+pub(super) fn pattern(i: u32) -> u8 {
     (i.wrapping_mul(2_654_435_761) >> 24) as u8
 }
 
 /// A service for files: takes one (its size first), says what it got, and sends one of the same size.
-fn files(mut stream: TcpStream) {
+pub(super) fn files(mut stream: TcpStream) {
     let mut size = [0; 4];
     if stream.read_exact(&mut size).is_err() {
         return;
@@ -104,10 +108,199 @@ fn files(mut stream: TcpStream) {
     let _ = stream.write_all(&(0..size).map(pattern).collect::<Vec<_>>());
 }
 
+/// A service that speaks first, and more than a PC takes at once. Then it closes.
+pub(super) fn speaker(mut stream: TcpStream) {
+    let _ = stream.write_all(&(0..SPEECH).map(pattern).collect::<Vec<_>>());
+}
+pub(super) const SPEECH: u32 = 300_000;
+
+/// A slow service that listens until the PC closes, and says in [`HEARD`] how many bytes that were, all in order.
+pub(super) fn listener(mut stream: TcpStream) {
+    let (mut at, mut buf) = (0u32, vec![0; 5000]);
+    while let Ok(n @ 1..) = stream.read(&mut buf) {
+        assert!(buf[..n].iter().zip(at..).all(|(&b, i)| b == pattern(i)));
+        at += n as u32;
+        thread::sleep(Duration::from_micros(200));
+    }
+    HEARD.fetch_add(at, Ordering::Relaxed);
+}
+pub(super) static HEARD: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
+pub(super) fn word(p: &[u8]) -> u32 {
+    u32::from_be_bytes(p[..4].try_into().unwrap())
+}
+
+/// A PC's end of the two endpoints.
+pub(super) trait Pipe {
+    fn send(&self, transfer: &[u8]);
+    /// One transfer, or none within `timeout`.
+    fn receive(&self, timeout: Duration) -> Option<Vec<u8>>;
+}
+
+/// A connection of a PC with Apple's own software, by the rules that its service for Windows (540.0) goes by. It is
+/// stricter than usbmuxd: version 1 and no other, one frame in each transfer, exactly the flags it expects, and nothing
+/// out of order or beyond what it allowed. What it would not hear, or would close a connection for, fails the test.
+struct Apple<'a> {
+    pipe: &'a dyn Pipe,
+    ports: u32, // the PC's, and iOS's
+    /// The number of the next byte to iOS, and the first one that iOS does not take yet.
+    next: u32,
+    limit: u32,
+    /// The number of the next byte from iOS.
+    expected: u32,
+    /// What the PC's program has not read.
+    unread: Vec<u8>,
+    over: bool,
+}
+
+impl<'a> Apple<'a> {
+    const WINDOW: usize = 0x20000;
+
+    fn greet(pipe: &dyn Pipe) {
+        pipe.send(&words(&[0, 20, 1, 0, 0]));
+        let reply = pipe.receive(Duration::from_secs(10)).expect("no answer: the phone is never listed");
+        assert!(reply.len() >= 16 && reply[..16] == words(&[0, reply.len() as u32, 1, 0]), "{reply:?}");
+    }
+
+    fn connect(pipe: &'a dyn Pipe, ours: u16, port: u16) -> Self {
+        let ports = u32::from(ours) << 16 | u32::from(port);
+        let mut it = Self { pipe, ports, next: 0, limit: 0, expected: 0, unread: Vec::new(), over: false };
+        it.send(0x02, &[]);
+        it.next = 1;
+        let tcp = it.hear(Duration::from_secs(10)).expect("no answer to a connection");
+        assert_eq!((tcp[13], tcp.len()), (0x12, 20), "anything but SYN and ACK is a refusal");
+        it.limit = word(&tcp[8..]) + (u32::from(tcp[14]) << 16 | u32::from(tcp[15]) << 8);
+        it.expected = word(&tcp[4..]) + 1;
+        // Nothing is said to that.
+        it
+    }
+
+    fn send(&mut self, flags: u8, data: &[u8]) {
+        let size = 28 + data.len() as u32;
+        let window = (Self::WINDOW - self.unread.len()) as u32 >> 8;
+        let head = words(&[
+            6,
+            size,
+            self.ports,
+            self.next,
+            self.expected,
+            0x5000_0000 | u32::from(flags) << 16 | window,
+            size,
+        ]);
+        self.pipe.send(&[&head[..], data].concat());
+        self.next = self.next.wrapping_add(data.len() as u32);
+    }
+
+    /// The TCP part of the next frame for this connection. The last words on an earlier one are no matter.
+    fn hear(&self, timeout: Duration) -> Option<Vec<u8>> {
+        loop {
+            let frame = self.pipe.receive(timeout)?;
+            let whole = frame.len() >= 28 && word(&frame) == 6 && word(&frame[4..]) as usize == frame.len();
+            assert!(whole, "a transfer that is not one frame: {} bytes, {:?}", frame.len(), &frame[..8]);
+            if word(&frame[8..]) == self.ports.rotate_left(16) {
+                return Some(frame[8..].to_vec());
+            }
+        }
+    }
+
+    /// Takes what the phone says next. False: nothing within `timeout`.
+    fn take(&mut self, timeout: Duration) -> bool {
+        let Some(tcp) = self.hear(timeout) else { return false };
+        if tcp[13] & 4 != 0 {
+            self.over = true;
+            return true;
+        }
+        assert_eq!(tcp[13], 0x10, "no other flags are heard");
+        assert_eq!(word(&tcp[4..]), self.expected, "out of order");
+        self.limit = word(&tcp[8..]) + (u32::from(tcp[14]) << 16 | u32::from(tcp[15]) << 8);
+        self.unread.extend_from_slice(&tcp[20..]);
+        self.expected = self.expected.wrapping_add(tcp.len() as u32 - 20);
+        assert!(self.unread.len() <= Self::WINDOW, "more than it allowed");
+        true
+    }
+
+    /// What the PC's program writes.
+    fn write(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = (self.limit.wrapping_sub(self.next) as usize).min(0x7ffc - 28).min(data.len());
+            if n == 0 {
+                assert!(self.take(Duration::from_secs(10)) && !self.over, "iOS takes nothing more");
+                continue;
+            }
+            self.send(0x10, &data[..n]);
+            data = &data[n..];
+        }
+    }
+
+    /// What the PC's program reads.
+    fn read(&mut self, size: usize) -> Vec<u8> {
+        let mut all = Vec::with_capacity(size);
+        while all.len() < size {
+            if self.unread.is_empty() {
+                assert!(!self.over && self.take(Duration::from_secs(10)), "only {} of {size} bytes", all.len());
+                continue;
+            }
+            let n = self.unread.len().min(size - all.len());
+            all.extend(self.unread.drain(..n));
+            self.send(0x10, &[]);
+        }
+        all
+    }
+
+    /// The program closes.
+    fn close(mut self) {
+        if !self.over {
+            self.send(0x04, &[]);
+        }
+    }
+}
+
+/// Everything that Apple's service does with a phone: `ports` are lockdownd's and those of [`files`], [`speaker`] and
+/// [`listener`].
+fn apple_works_with_it(pipe: &dyn Pipe, ports: [u16; 4], size: u32) {
+    let data: Vec<u8> = (0..size).map(pattern).collect();
+    Apple::greet(pipe);
+    // It asks lockdownd who the phone is, and lists the phone then.
+    let mut lockdownd = Apple::connect(pipe, 1, ports[0]);
+    for (key, answer) in [("DeviceName", "The cable test"), ("UniqueDeviceID", UDID)] {
+        let ask = format!("<key>Key</key><string>{key}</string><key>Request</key><string>GetValue</string>");
+        lockdownd.write(&[&(ask.len() as u32).to_be_bytes()[..], ask.as_bytes()].concat());
+        let size = word(&lockdownd.read(4));
+        assert!(String::from_utf8(lockdownd.read(size as usize)).unwrap().contains(answer));
+    }
+    lockdownd.close();
+    // A large file goes there and back.
+    let mut service = Apple::connect(pipe, 2, ports[1]);
+    service.write(&size.to_be_bytes());
+    service.write(&data);
+    assert!(service.read(1) == [1] && service.read(size as usize) == data);
+    while !service.over {
+        assert!(service.take(Duration::from_secs(10)), "the service has closed, and the program never hears of it");
+    }
+    // The phone speaks first, and the program does not read at once.
+    let mut service = Apple::connect(pipe, 3, ports[2]);
+    while service.unread.len() < Apple::WINDOW {
+        assert!(service.take(Duration::from_secs(10)), "only {} bytes", service.unread.len());
+    }
+    assert!(!service.take(Duration::from_millis(200)), "nothing more before the program has read something");
+    assert!(service.read(SPEECH as usize) == data[..SPEECH as usize]);
+    service.close();
+    // The program closes behind its last bytes.
+    let (before, mut service) = (HEARD.load(Ordering::Relaxed), Apple::connect(pipe, 4, ports[3]));
+    service.write(&data);
+    service.close();
+    until("iOS has all that the PC sent", 60, || (HEARD.load(Ordering::Relaxed) == before + size).then_some(()));
+    while pipe.receive(Duration::from_millis(100)).is_some() {}
+}
+
 /// The transfers from and to the PC as datagrams.
-struct Sockets {
-    input: UnixDatagram,
-    output: UnixDatagram,
+pub(super) struct Sockets {
+    pub input: UnixDatagram,
+    pub output: UnixDatagram,
 }
 
 impl Link for Sockets {
@@ -124,14 +317,30 @@ impl Link for Sockets {
         true
     }
     fn take(&mut self, sink: &mut dyn FnMut(&[u8])) -> io::Result<()> {
-        let mut bytes = vec![0; transfers::SIZE];
+        let mut bytes = vec![0; 1 << 16];
         let n = self.input.recv(&mut bytes)?;
-        sink(&bytes[..n]);
+        bytes[..n].chunks(transfers::SIZE).for_each(sink);
         Ok(())
     }
 }
 
-fn folder(name: &str) -> PathBuf {
+/// The PC's ends of them: to the phone, and from it.
+pub(super) struct PcSockets(pub UnixDatagram, pub UnixDatagram);
+
+impl Pipe for PcSockets {
+    fn send(&self, transfer: &[u8]) {
+        assert_eq!(self.0.send(transfer).unwrap(), transfer.len());
+    }
+    fn receive(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let mut transfer = vec![0; 1 << 16];
+        self.1.set_read_timeout(Some(timeout)).unwrap();
+        let n = self.1.recv(&mut transfer).ok()?;
+        transfer.truncate(n);
+        Some(transfer)
+    }
+}
+
+pub(super) fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("usb-link-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     dir
@@ -153,9 +362,7 @@ fn a_pc_is_answered_connects_and_comes_back() {
     let ((mut c1, e1), (_c2, e2), (mut c3, e3)) = (pair(), pair(), pair());
     let (pc, input) = UnixDatagram::pair().unwrap();
     let (from_phone, output) = UnixDatagram::pair().unwrap();
-    for pc in [&pc, &from_phone] {
-        pc.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    }
+    let pipe = PcSockets(pc, from_phone);
     for control in [&c1, &c3] {
         control.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     }
@@ -184,41 +391,48 @@ fn a_pc_is_answered_connects_and_comes_back() {
     thread::sleep(Duration::from_millis(50));
     assert_eq!(ours(), "", "that was another port");
     ios_listens(&at.dir, &service(&at.dir, LOCKDOWN, lockdownd));
+    let mut ports = [LOCKDOWN; 4];
+    for (port, serve) in ports[1..].iter_mut().zip([files as fn(TcpStream), speaker, listener]) {
+        let service = service(&at.dir, 0, serve);
+        *port = service.0;
+        ios_listens(&at.dir, &service);
+    }
     until("the controller is ours", 10, || (ours() == "a600000.dwc3").then_some(()));
     assert_eq!(fs::read_to_string(root.join("gadgets/oneios/strings/0x409/serialnumber")).unwrap(), SERIAL);
     assert_eq!(fs::read_to_string(root.join("gadgets/g1/UDC")).unwrap().trim(), "");
 
-    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
-    let receive = |got: &mut [u8]| from_phone.recv(got).unwrap();
-    for turn in 0..2 {
+    let receive = || pipe.receive(Duration::from_secs(10)).unwrap();
+    for turn in 0..3 {
         c3.write_all(&event(2, [0; 8])).unwrap();
         until("iOS hears of the PC", 10, || at.dir.join("active").exists().then_some(()));
-        pc.send(&words(&[0, 20, 2, 0, 0])).unwrap();
-        let n = receive(&mut got);
-        assert_eq!(got[..n], words(&[0, 20, 2, 0, 0]));
-        pc.send(&[words(&[2, 17, 0xfeed_face, 0xffff]), vec![7]].concat()).unwrap();
-        // SYN from the PC's port 5 to lockdownd, its first bytes, and lockdownd's answer to them.
-        let segment = |seq: u32, flags: u8, data: &[u8]| {
-            let ports = 5 << 16 | u32::from(LOCKDOWN);
-            let ack = u32::from(flags & 16 != 0);
-            let head = words(&[6, 36 + data.len() as u32, 0xfeed_face, 0, ports, seq, ack]);
-            [&head[..], &[0x50, flags, 2, 0, 0, 0, 0, 0], data].concat()
-        };
-        pc.send(&segment(0, 2, &[])).unwrap();
-        let n = receive(&mut got);
-        assert_eq!((n, got[29]), (36, 2 | 16), "SYN and ACK");
-        let ask = b"<key>Request</key><string>QueryType</string>";
-        pc.send(&segment(1, 16, &[&(ask.len() as u32).to_be_bytes()[..], ask].concat())).unwrap();
-        let mut large = [0; 4096];
-        let n = receive(&mut large);
-        assert_eq!((n, u32::from_be_bytes(large[24..28].try_into().unwrap())), (36, 5 + ask.len() as u32));
-        // (the length and the text may come in two)
-        let mut said = Vec::new();
-        while !String::from_utf8_lossy(&said).contains("</plist>") {
-            let n = receive(&mut large);
-            said.extend_from_slice(&large[36..n]);
+        // A PC with Apple's software, one with usbmuxd, and Apple's again.
+        if turn != 1 {
+            apple_works_with_it(&pipe, ports, 3_000_000);
+        } else {
+            pipe.send(&words(&[0, 20, 2, 0, 0]));
+            assert_eq!(receive(), words(&[0, 20, 2, 0, 0]));
+            pipe.send(&[words(&[2, 17, 0xfeed_face, 0xffff]), vec![7]].concat());
+            // SYN from the PC's port 5 to lockdownd, its first bytes, and lockdownd's answer to them.
+            let segment = |seq: u32, flags: u8, data: &[u8]| {
+                let ports = 5 << 16 | u32::from(LOCKDOWN);
+                let ack = u32::from(flags & 16 != 0);
+                let head = words(&[6, 36 + data.len() as u32, 0xfeed_face, 0, ports, seq, ack]);
+                [&head[..], &[0x50, flags, 2, 0, 0, 0, 0, 0], data].concat()
+            };
+            pipe.send(&segment(0, 2, &[]));
+            let got = receive();
+            assert_eq!((got.len(), got[29]), (36, 2 | 16), "SYN and ACK");
+            let ask = b"<key>Request</key><string>QueryType</string>";
+            pipe.send(&segment(1, 16, &[&(ask.len() as u32).to_be_bytes()[..], ask].concat()));
+            let got = receive();
+            assert_eq!((got.len(), word(&got[24..])), (36, 5 + ask.len() as u32));
+            // (the length and the text may come in two)
+            let mut said = Vec::new();
+            while !String::from_utf8_lossy(&said).contains("</plist>") {
+                said.extend_from_slice(&receive()[36..]);
+            }
+            assert!(String::from_utf8_lossy(&said).contains("com.apple.mobile.lockdown"));
         }
-        assert!(String::from_utf8_lossy(&said).contains("com.apple.mobile.lockdown"));
         c3.write_all(&event(3, [0; 8])).unwrap();
         until("iOS hears that the PC is gone", 10, || (!at.dir.join("active").exists()).then_some(()));
         let notes =
@@ -233,9 +447,10 @@ fn a_pc_is_answered_connects_and_comes_back() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// A connection through usbmuxd to a port of the phone, as iTunes makes it.
-fn usbmuxd_connect(port: u16) -> Option<UnixStream> {
-    let ask = |stream: &mut UnixStream, body: &str| -> Option<String> {
+/// A connection through usbmuxd or Apple's service, at the other end of `stream`, to a port of the phone, as iTunes makes
+/// it.
+pub(super) fn usbmuxd_connect<S: Read + Write>(mut stream: S, port: u16) -> Option<S> {
+    let ask = |stream: &mut S, body: &str| -> Option<String> {
         let plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>{body}<key>ClientVersionString</key>\
              <string>t</string><key>ProgName</key><string>t</string></dict></plist>"
@@ -252,7 +467,6 @@ fn usbmuxd_connect(port: u16) -> Option<UnixStream> {
         let rest = text.split(&format!("<key>{key}</key>")).nth(1)?;
         rest.split("<integer>").nth(1)?.split("</integer>").next()?.parse::<u32>().ok()
     };
-    let mut stream = UnixStream::connect("/var/run/usbmuxd").ok()?;
     let list = ask(&mut stream, "<key>MessageType</key><string>ListDevices</string>")?;
     let device = integer(&list, "DeviceID")?;
     let connect = format!(
@@ -266,6 +480,63 @@ fn usbmuxd_connect(port: u16) -> Option<UnixStream> {
 fn run(program: &str, arguments: &[&str]) -> String {
     let out = Command::new(program).args(arguments).stderr(Stdio::inherit()).output().unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The mux's endpoints as Linux shows them to a program: one call is one transfer, as for Apple's driver.
+struct Usbfs {
+    device: File,
+    /// From the phone, and to it.
+    endpoints: [u32; 2],
+    packet_size: usize,
+}
+
+impl Usbfs {
+    fn new(port: Port) -> Self {
+        let device = port.device();
+        let interface = 1u32;
+        // SAFETY: USBDEVFS_CLAIMINTERFACE takes the number of an interface.
+        assert_eq!(unsafe { libc::ioctl(device.as_raw_fd(), 0x8004_550fu32 as _, &raw const interface) }, 0);
+        let (mut endpoints, mut packet_size) = ([0; 2], 0);
+        for entry in fs::read_dir(format!("{}/{}-1:3.1", port.path(), port.0)).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("ep_") {
+                let value =
+                    |attribute: &str| fs::read_to_string(entry.path().join(attribute)).unwrap().trim().to_owned();
+                let number = |attribute: &str| u32::from_str_radix(&value(attribute), 16).unwrap();
+                endpoints[usize::from(value("direction") == "out")] = number("bEndpointAddress");
+                packet_size = number("wMaxPacketSize") as usize;
+            }
+        }
+        Self { device, endpoints, packet_size }
+    }
+
+    fn bulk(&self, endpoint: u32, data: *mut u8, size: usize, timeout: Duration) -> Option<usize> {
+        #[repr(C)]
+        struct Bulk(u32, u32, u32, *mut u8);
+        let mut bulk = Bulk(endpoint, size as u32, timeout.as_millis() as u32, data);
+        // SAFETY: USBDEVFS_BULK with a struct usbdevfs_bulktransfer, whose data has the size it says.
+        let n = unsafe { libc::ioctl(self.device.as_raw_fd(), 0xc018_5502u32 as _, &raw mut bulk) };
+        if n < 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ETIMEDOUT), "{error}");
+        }
+        usize::try_from(n).ok()
+    }
+}
+
+impl Pipe for Usbfs {
+    fn send(&self, transfer: &[u8]) {
+        let empty = transfer.len().is_multiple_of(self.packet_size).then_some(&transfer[..0]);
+        for part in [Some(transfer), empty].into_iter().flatten() {
+            let n = self.bulk(self.endpoints[1], part.as_ptr().cast_mut(), part.len(), Duration::from_secs(10));
+            assert_eq!(n, Some(part.len()));
+        }
+    }
+    fn receive(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let mut transfer = vec![0; 0x8000];
+        let n = self.bulk(self.endpoints[0], transfer.as_mut_ptr(), transfer.len(), timeout)?;
+        transfer.truncate(n);
+        Some(transfer)
+    }
 }
 
 struct Usbmuxd(Child);
@@ -306,6 +577,12 @@ impl Port {
     fn is(self, product: &str) {
         until(&format!("05ac:12a8 or Android: {product}"), 10, || (self.seen("idProduct")? == product).then_some(()));
     }
+
+    /// The phone for a program that speaks USB itself.
+    fn device(self) -> File {
+        let path = format!("/dev/bus/usb/{:03}/{:03}", self.0, self.seen("devnum").unwrap().parse::<u32>().unwrap());
+        fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
+    }
 }
 
 #[test]
@@ -325,7 +602,9 @@ fn a_real_usbmuxd_finds_the_iphone_on_a_virtual_cable() {
     let (android, iphone) = (|| port.is("6860"), || port.is("12a8"));
     android();
     println!("== {} Mbit/s", port.seen("speed").unwrap());
-    let services = [service(&places.dir, LOCKDOWN, lockdownd), service(&places.dir, 50_000, files)];
+    let ports = [LOCKDOWN, 50_000, 50_001, 50_002];
+    let serve: [fn(TcpStream); 4] = [lockdownd, files, speaker, listener];
+    let services = std::array::from_fn::<_, 4, _>(|i| service(&places.dir, ports[i], serve[i]));
     for round in 1..=2 {
         println!("== session {round}");
         let session = open(places.clone(), "controller=dummy_udc.0\n").unwrap();
@@ -351,8 +630,7 @@ fn a_real_usbmuxd_finds_the_iphone_on_a_virtual_cable() {
         }
 
         // As Windows does it: the mode, then the third configuration, and the mux on interface 1 of it.
-        let device = format!("/dev/bus/usb/{:03}/{:03}", port.0, port.seen("devnum").unwrap().parse::<u32>().unwrap());
-        let usb = fs::OpenOptions::new().read(true).write(true).open(device).unwrap();
+        let usb = port.device();
         #[repr(C)]
         struct Control(u8, u8, u16, u16, u16, u32, *mut libc::c_void);
         let mut mode = [9u8; 4];
@@ -383,6 +661,9 @@ fn a_real_usbmuxd_finds_the_iphone_on_a_virtual_cable() {
             ("PTP".into(), "Apple USB Multiplexor".into())
         );
         until("iOS hears of the PC", 5, || places.dir.join("active").exists().then_some(()));
+        let began = Instant::now();
+        apple_works_with_it(&Usbfs::new(port), ports, 20_000_000);
+        println!("== all that Apple's service does, in {:.1} s", began.elapsed().as_secs_f64());
 
         for plug in 1..=3 {
             // udev starts it anew with every iPhone.
@@ -392,7 +673,8 @@ fn a_real_usbmuxd_finds_the_iphone_on_a_virtual_cable() {
             // An app goes to the phone and comes back.
             let size = 48_000_000u32;
             let data: Vec<u8> = (0..size).map(pattern).collect();
-            let mut service = until("the service for files", 5, || usbmuxd_connect(50_000));
+            let connect = || usbmuxd_connect(UnixStream::connect("/var/run/usbmuxd").ok()?, 50_000);
+            let mut service = until("the service for files", 5, connect);
             let began = Instant::now();
             service.write_all(&size.to_be_bytes()).unwrap();
             if plug == 2 {
