@@ -20,6 +20,9 @@ pub const AOD_DIM_LEVEL_DEFAULT: u32 = 4096;
 /// a dark room, a lit room, daylight.
 const AOD_LIGHT_FROM: [u32; 3] = [5_000, 100_000, 1_000_000];
 
+/// iOS brightens its display within this time after a wake from AOD.
+const AOD_RISE: Duration = Duration::from_millis(500);
+
 /// The AOD light step (0: dark) for `millilux`, coming from step `was`. A step is left only well
 /// under where it begins, so a reading at its edge does not make the clock flicker.
 fn aod_light_step(was: usize, millilux: u32) -> usize {
@@ -276,6 +279,9 @@ struct State {
     output_cap: Option<u32>,
     /// Always-On Display dim ceiling active while `power == DisplayPower::Aod`.
     aod_cap: Option<u32>,
+    /// AOD has just ended. iOS's fade to its lit level begins at its own AOD level, which may be darker than what the
+    /// light around needed: until this time, or until the fade is above it, the panel stays as bright as it was.
+    rise: Option<Instant>,
     /// The light around the phone ([`aod_light_step`]). Until the first reading: a dim room.
     light: usize,
     /// What the worker does to the IC next.
@@ -327,6 +333,11 @@ struct Panel {
 impl Panel {
     fn at_floor(&self, level: u32, linear: bool) -> bool {
         map(level, linear, self.floor, self.ceiling) == self.floor
+    }
+
+    /// The least that the panel shows in AOD for the light around.
+    fn aod_least(&self, light: usize) -> u32 {
+        light.checked_sub(1).map_or(self.aod_light[0] / 2, |step| self.aod_light[step]).min(self.ceiling)
     }
 
     fn trace(&self, what: &str, value: &str) {
@@ -416,8 +427,15 @@ impl Panel {
                 if let Some(cap) = s.aod_cap {
                     // iOS's level under the ceiling, or what the light around needs. A limit of the host's (heat) is
                     // stronger than either.
-                    let least = s.light.checked_sub(1).map_or(self.aod_light[0] / 2, |step| self.aod_light[step]);
-                    value = value.min(map(cap, false, self.floor, self.ceiling)).max(least.min(self.ceiling));
+                    value = value.min(map(cap, false, self.floor, self.ceiling)).max(self.aod_least(s.light));
+                } else if let Some(until) = s.rise {
+                    let least = self.aod_least(s.light);
+                    if value < least && Instant::now() < until {
+                        value = least;
+                        s.pending = true; // looks again in a step
+                    } else {
+                        s.rise = None;
+                    }
                 }
                 if let Some(cap) = s.output_cap {
                     value = value.min(map(cap, false, self.floor, self.ceiling));
@@ -619,6 +637,7 @@ impl Bright {
                 started: Instant::now(),
                 output_cap: None,
                 aod_cap: None,
+                rise: None,
                 light: 1,
                 touch_request: TouchRequest::None,
                 aod_blocked: false,
@@ -965,6 +984,7 @@ impl Bright {
             DISPLAY_POWER.store(effective as u8, Ordering::Relaxed);
             DISPLAY_ON.store(effective != DisplayPower::Off, Ordering::Relaxed);
             s.batch_until = None;
+            s.rise = None;
             s.power = effective;
             s.aod_blocked = requested_aod_blocked;
             match effective {
@@ -1041,6 +1061,7 @@ impl Bright {
                             s.target = s.lit_level;
                             s.linear = s.lit_linear;
                         }
+                        s.rise = (self.panel.aod_light != [0; 3]).then(|| Instant::now() + AOD_RISE);
                         if had_aod_cap || s.target != s.level {
                             s.from = s.level;
                             s.fade_ms = 0;
@@ -1544,6 +1565,7 @@ mod panel_write_tests {
                 started: Instant::now(),
                 output_cap: None,
                 aod_cap: None,
+                rise: None,
                 light: 1,
                 touch_request: TouchRequest::None,
                 aod_blocked: false,

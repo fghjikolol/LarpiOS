@@ -1224,6 +1224,26 @@ fn aod_follows_the_light_and_leaves_the_double_tap_to_the_firmware() {
     assert_eq!((next(), next()), ("touch 2,0".into(), "touch 2,1".into()));
     b.als_feed(1_000);
     quiet();
+    // Where iOS draws AOD itself, its fade is over before AOD begins, and the one after the wake starts as dark. The
+    // panel waits for that, but not for ever.
+    b.als_feed(2_000_000);
+    for brightens in [true, false] {
+        b.set_native(232, true, 0);
+        assert_eq!(next(), "panel 46");
+        b.display_aod(Some("lock"));
+        assert_eq!((next(), next(), next()), ("touch 1,0".into(), "touch 1,1".into(), "panel 300".into()));
+        b.display(true, Some("SpringBoard"));
+        assert_eq!((next(), next()), ("touch 2,0".into(), "touch 2,1".into()));
+        if brightens {
+            b.set_native(600, true, 0);
+            quiet();
+            b.set_native(FULL / 4, true, 0);
+            assert_eq!(next(), format!("panel {}", map(FULL / 4, true, 1, 12750)));
+        } else {
+            quiet();
+            assert_eq!(next(), "panel 46");
+        }
+    }
     b.close();
     assert_eq!(get(&panel, "brightness"), 500);
 }

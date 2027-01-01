@@ -7202,6 +7202,8 @@ properties of `AppleARMBacklight`, which `ikernel/src/brightness.rs` takes:
 before, and should iOS use the FlipBook after all (`AOTEnable`), everything is as without this. A new SpringBoard begins with
 its display on.
 
+After a wake iOS's fade begins at its own AOD level, which may be darker than what `ONEIOS_AOD_LIGHT` needed. The panel stays as
+bright as it was until the fade is above that, for half a second at most.
 
 Proof lines in `xnuhost.log`: some 20 s after SpringBoard's start `ikernel: iOS's display: state 2, asked for a live Always-On
 Display: ...`, at a lock `state 1, ...` and `ikernel: brightness: SpringBoard -> display power AOD`, at the wake `state 2, ...` and
