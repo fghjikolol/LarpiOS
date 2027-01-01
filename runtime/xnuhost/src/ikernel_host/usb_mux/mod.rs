@@ -162,7 +162,7 @@ struct Wires {
     /// The control endpoints of the functions.
     controls: [File; MUX],
     link: Box<dyn Link>,
-    /// ikernel: lockdownd has accepted a connection.
+    /// ikernel: an iOS program has accepted a connection.
     accepted: UnixDatagram,
     /// ikernel: iOS listens on a port.
     listeners: OwnedFd,

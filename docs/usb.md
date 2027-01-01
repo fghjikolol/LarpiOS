@@ -57,7 +57,10 @@ What Apple's driver for Windows and usbmuxd look for decides the layout (`runtim
   neither a PC that reads nothing nor an idle one holds up anything.
 - The PC may send 128 KiB on a connection before iOS has read it, and hears how much iOS has taken. So a large upload waits for
   a slow service and is not cut.
-- Up to 64 connections. lockdownd has 30 s to accept one, since launchd starts it for the first.
+- Up to 64 connections. iOS has 30 s to accept one, since launchd starts lockdownd for the first.
+- The PC reaches lockdownd and the ports that lockdownd opens for the services that it was asked for. An iPhone lets a PC reach
+  every port. Here some of the project's own helpers listen on the loopback interface too, and take anyone there for a program
+  of iOS. Android's ports are out of reach as well.
 
 ## What iOS is told
 
@@ -105,14 +108,16 @@ usb-mux: ready: a PC finds an iPhone once iOS listens, until then Android's USB 
 usb-mux: iOS listens: a PC now finds the iPhone 00008150..., adb waits until the return
 usb-mux: a PC uses the iPhone link (512-byte packets)          1024 with USB 3
 usb-mux: the PC's iPhone software is connected (mux v2)
-usb-mux: lockdownd accepted TCP 62078
+usb-mux: iOS accepted the PC's connection to TCP 62078
 usb-mux: the PC is gone
 usb-mux: Android has its USB back
 ```
 
 - `a PC took configuration 1, which has no iPhone link` and nothing after it: the PC has no iPhone software.
 - `no iPhone for a PC this time, Android keeps USB: ...`: the gadget could not be made, and the line says why.
-- `no lockdownd accept for TCP 62078`: lockdownd did not come up.
+- `iOS has not accepted the PC's connection to TCP 62078 in 30s`: lockdownd did not come up.
+- `the PC asks for TCP N, where lockdownd does not listen: refused`: when N came from lockdownd, another program of iOS listens
+  there, which `authorized` in `runtime/ikernel/src/usb_mux.rs` would have to know.
 - `control/usb.log`: `a PC finds an iPhone on this port now (usb-link=iphone): adb waits for the return`.
 
 ## Tests

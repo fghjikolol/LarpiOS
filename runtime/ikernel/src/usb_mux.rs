@@ -191,11 +191,14 @@ pub fn after_fork(child: bool) {
     CLIENTS_LOCK.unlock();
 }
 
-fn authorized(exe: &[u8], port: u16, listener: bool) -> bool {
-    (listener && port == 62078 && exe == b"/sbin/launchd") || (port != 0 && exe == b"/usr/libexec/lockdownd")
+/// Whose listener a PC may reach: launchd's for lockdownd, and lockdownd's own, which are the services that the PC has asked
+/// it for. Other programs, the project's helpers among them, take anyone on the loopback interface for a program of iOS.
+fn authorized(exe: &[u8], port: u16) -> bool {
+    (port == 62078 && exe == b"/sbin/launchd") || (port != 0 && exe == b"/usr/libexec/lockdownd")
 }
 
-pub fn publish(fd: RawFd, listener: bool) {
+/// An iOS program listens. Leaves a record of it for xnuhost when a PC may connect.
+pub fn listening(fd: RawFd) {
     // SAFETY: set at exec, immutable under the syscall lock.
     let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
     if !matches!(exe, b"/sbin/launchd" | b"/usr/libexec/lockdownd") || !available() {
@@ -204,36 +207,42 @@ pub fn publish(fd: RawFd, listener: bool) {
     if !matches!(crate::bsd_net::get_socket_int(fd, libc::SO_DOMAIN), Some(libc::AF_INET | libc::AF_INET6)) {
         return;
     }
-    // SAFETY: only borrow the live socket for address queries. The guest retains ownership.
+    // SAFETY: only borrow the live socket for an address query. The guest retains ownership.
     let socket = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) });
     let Ok(addr) = socket.local_addr() else { return };
-    if !authorized(exe, addr.port(), listener) || !(addr.ip().is_loopback() || addr.ip().is_unspecified()) {
+    if !authorized(exe, addr.port()) || !(addr.ip().is_loopback() || addr.ip().is_unspecified()) {
         return;
     }
-    if addr.port() == 62078 && listener {
+    if addr.port() == 62078 {
         // First: xnuhost shows the iPhone to the PC once this port is there, with its ID as the USB serial number.
         if let Some(serial) = crate::iokit::usb_serial() {
             let _ = fs::write(dir().join("udid"), serial);
         }
     }
-    let _ = publish_at(dir(), fd, addr, if listener { None } else { socket.peer_addr().ok() }, listener);
+    let _ = record(fd, addr);
 }
 
-fn publish_at(dir: &Path, fd: RawFd, addr: SocketAddr, peer: Option<SocketAddr>, listener: bool) -> io::Result<()> {
-    let port = addr.port();
-    if listener {
-        let inode = fs::read_link(format!("/proc/self/fd/{fd}"))?;
-        fs::write(
-            dir.join(format!("listen-{}-{port}", family(addr))),
-            format!("{} {fd} {}", std::process::id(), inode.display()),
-        )?;
-    } else if let Some(peer) = peer.filter(|p| p.ip().is_loopback()) {
-        // No forwarded byte until stock lockdownd itself has accepted this exact connection.
-        let confirm = UnixDatagram::unbound()?;
-        confirm.set_nonblocking(true)?;
-        confirm.send_to(&[port.to_be_bytes(), peer.port().to_be_bytes()].concat(), dir.join("accepted"))?;
+fn record(fd: RawFd, addr: SocketAddr) -> io::Result<()> {
+    let inode = fs::read_link(format!("/proc/self/fd/{fd}"))?;
+    fs::write(
+        dir().join(format!("listen-{}-{}", family(addr), addr.port())),
+        format!("{} {fd} {}", std::process::id(), inode.display()),
+    )
+}
+
+/// An iOS program has taken a connection. When a PC is at the other end xnuhost lets its bytes through from now on, and not
+/// before: launchd's socket alone does not mean that lockdownd is there. lockdownd may have a service take it.
+pub fn accepted(fd: RawFd) {
+    // SAFETY: as in `listening`.
+    let socket = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) });
+    let (Ok(ours), Ok(peer)) = (socket.local_addr(), socket.peer_addr()) else { return };
+    if peer.ip().is_loopback() && note(peer).is_file() {
+        let _ = UnixDatagram::unbound().and_then(|confirm| {
+            confirm.set_nonblocking(true)?;
+            let ports = [ours.port().to_be_bytes(), peer.port().to_be_bytes()].concat();
+            confirm.send_to(&ports, dir().join("accepted"))
+        });
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -320,33 +329,39 @@ mod tests {
     }
 
     #[test]
-    fn only_lockdown_can_acknowledge_a_port() {
-        assert!(authorized(b"/sbin/launchd", 62078, true));
-        assert!(!authorized(b"/sbin/launchd", 62078, false));
-        assert!(!authorized(b"/sbin/launchd", 5555, true));
-        assert!(!authorized(b"/tmp/lockdownd", 62078, true));
-        assert!(authorized(b"/usr/libexec/lockdownd", 54291, true));
-        assert!(authorized(b"/usr/libexec/lockdownd", 54291, false));
+    fn a_pc_reaches_lockdownd_and_its_services_only() {
+        assert!(authorized(b"/sbin/launchd", 62078) && authorized(b"/usr/libexec/lockdownd", 54291));
+        for (exe, port) in [
+            (&b"/sbin/launchd"[..], 5555),
+            (b"/usr/libexec/lockdownd", 0),
+            (b"/tmp/lockdownd", 62078),
+            (b"/usr/libexec/oneios-anisetted", 6969),
+        ] {
+            assert!(!authorized(exe, port), "{} {port}", String::from_utf8_lossy(exe));
+        }
     }
+
     #[test]
-    fn publishes_the_real_listener_and_accepted_pair() {
-        let dir = std::env::temp_dir().join(format!("ik-usb-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let ack = UnixDatagram::bind(dir.join("accepted")).unwrap();
-        ack.set_nonblocking(true).unwrap();
+    fn publishes_the_real_listener_and_the_accept_of_a_pc() {
+        fs::create_dir_all(dir()).unwrap();
+        let confirmed = UnixDatagram::bind(dir().join("accepted")).unwrap();
+        confirmed.set_nonblocking(true).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        publish_at(&dir, listener.as_raw_fd(), addr, None, true).unwrap();
-        assert!(fs::read_to_string(dir.join(format!("listen-4-{}", addr.port()))).unwrap().contains("socket:["));
-        let client = TcpStream::connect(addr).unwrap();
+        record(listener.as_raw_fd(), addr).unwrap();
+        let path = dir().join(format!("listen-4-{}", addr.port()));
+        assert!(fs::read_to_string(&path).unwrap().contains("socket:["));
+        let _client = TcpStream::connect(addr).unwrap();
         let (server, peer) = listener.accept().unwrap();
-        publish_at(&dir, server.as_raw_fd(), addr, Some(peer), false).unwrap();
-        let mut buf = [0; 4];
-        assert_eq!(ack.recv(&mut buf).unwrap(), 4);
-        assert_eq!(
-            buf.to_vec(),
-            [addr.port().to_be_bytes(), client.local_addr().unwrap().port().to_be_bytes()].concat()
-        );
-        fs::remove_dir_all(dir).unwrap();
+        let mut ports = [0; 4];
+        accepted(server.as_raw_fd());
+        assert!(confirmed.recv(&mut ports).is_err(), "a program of the phone is no PC");
+        fs::write(note(peer), b"1").unwrap();
+        accepted(server.as_raw_fd());
+        assert_eq!(confirmed.recv(&mut ports).unwrap(), 4);
+        assert_eq!(ports.to_vec(), [addr.port().to_be_bytes(), peer.port().to_be_bytes()].concat());
+        for path in [note(peer), path, dir().join("accepted")] {
+            fs::remove_file(path).unwrap();
+        }
     }
 }

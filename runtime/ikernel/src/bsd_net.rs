@@ -3867,7 +3867,7 @@ fn listen_socket(fd: c_int, backlog: c_int) -> Sys {
     }
     let result = host(unsafe { listen(fd, backlog) });
     if result.err == 0 {
-        crate::usb_mux::publish(fd, true);
+        crate::usb_mux::listening(fd);
     }
     result
 }
@@ -3922,7 +3922,7 @@ fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
             return Sys::fail(d::EFAULT_);
         }
         if loopback(&peer.storage) {
-            crate::usb_mux::publish(conn, false);
+            crate::usb_mux::accepted(conn);
         }
         set_inert_ctl(conn, false);
         cache_socket_kind(conn, SocketKind::new(peer.storage.ss_family as c_int, SOCK_STREAM));

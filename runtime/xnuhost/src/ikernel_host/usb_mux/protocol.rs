@@ -25,8 +25,10 @@ const SYN: u8 = 2;
 const RST: u8 = 4;
 const ACK: u8 = 16;
 const HEADER: usize = 36;
-/// How long lockdownd may take to accept. launchd starts it for the first connection, in a busy boot too.
+/// How long iOS may take to accept. launchd starts lockdownd for the first connection, in a busy boot too.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// So many lines in the log about single connections of one PC. Some programs open hundreds.
+const LINES: u8 = 30;
 pub(super) type Ports = (u16, u16); // guest, desktop
 
 fn word(p: &[u8]) -> u32 {
@@ -38,7 +40,7 @@ fn short(p: &[u8]) -> u16 {
 
 /// Reject stale registrations, including a closed socket whose fd was reused by launchd.
 /// The private session directory is outside the firmware root. Still require a second
-/// confirmation, from the stock daemon's accept on *this* TCP connection.
+/// confirmation, from iOS's accept of *this* TCP connection.
 pub(super) fn registered(dir: &Path, port: u16) -> Option<SocketAddr> {
     [4, 6].into_iter().find_map(|family| {
         let record = fs::read_to_string(dir.join(format!("listen-{family}-{port}"))).ok()?;
@@ -137,7 +139,7 @@ fn connect(dir: &Path, to: SocketAddr) -> io::Result<(TcpStream, PortNote)> {
 struct Flow {
     stream: TcpStream,
     _note: PortNote,
-    /// Until when lockdownd may accept it.
+    /// Until when iOS may accept it.
     pending: Option<Instant>,
     seq: u32,
     /// What iOS has taken, which is what the PC is told.
@@ -163,6 +165,7 @@ pub(super) struct Mux {
     pub active: bool,
     tx: u16,
     rx: u16,
+    lines: u8,
 }
 
 impl Mux {
@@ -173,6 +176,13 @@ impl Mux {
     /// The cable is out, or another PC asks. Every connection ends.
     pub fn reset(&mut self) {
         *self = Self::new(&self.dir);
+    }
+
+    fn say(&mut self, text: std::fmt::Arguments) {
+        if self.lines < LINES {
+            self.lines += 1;
+            logi!("usb-mux: {text}");
+        }
     }
 
     fn push(&mut self, ports: Ports, seq: u32, ack: u32, flags: u8, data: &[u8]) {
@@ -301,7 +311,10 @@ impl Mux {
         if self.flows.len() >= MAX_STREAMS {
             return false;
         }
-        let Some(addr) = registered(&self.dir, ports.0) else { return false };
+        let Some(addr) = registered(&self.dir, ports.0) else {
+            self.say(format_args!("the PC asks for TCP {}, where lockdownd does not listen: refused", ports.0));
+            return false;
+        };
         match connect(&self.dir, addr) {
             Ok((stream, note)) => {
                 let pending = Some(Instant::now() + TIMEOUT);
@@ -316,7 +329,7 @@ impl Mux {
         }
     }
 
-    /// lockdownd has accepted the connection from `msg`'s second port to its first.
+    /// iOS has accepted the connection from `msg`'s second port to its first.
     pub fn accepted(&mut self, msg: [u8; 4]) {
         let (port, local) = (short(&msg), short(&msg[2..]));
         let Some((&ports, flow)) = self.flows.iter_mut().find(|((service, _), f)| {
@@ -325,11 +338,11 @@ impl Mux {
             return;
         };
         flow.pending = None;
-        logi!("usb-mux: lockdownd accepted TCP {port}");
+        self.say(format_args!("iOS accepted the PC's connection to TCP {port}"));
         self.send(ports, SYN | ACK, &[]);
     }
 
-    /// Adds what the connections wait for. Returns the timeout for lockdownd's accept.
+    /// Adds what the connections wait for. Returns the timeout for iOS's accept.
     pub fn interests(&self, fds: &mut Vec<libc::pollfd>, ports: &mut Vec<Ports>) -> i32 {
         let mut timeout = -1;
         for (&key, flow) in &self.flows {
@@ -369,7 +382,7 @@ impl Mux {
         let late: Vec<_> =
             self.flows.iter().filter(|(_, f)| f.pending.is_some_and(|t| t <= now)).map(|(&key, _)| key).collect();
         for ports in late {
-            loge!("usb-mux: no lockdownd accept for TCP {}", ports.0);
+            loge!("usb-mux: iOS has not accepted the PC's connection to TCP {} in {TIMEOUT:?}", ports.0);
             self.end(ports, RST);
         }
     }
