@@ -246,6 +246,9 @@ fn busy(previous: &[(u64, u64)], now: &[(u64, u64)], cpus: impl Iterator<Item = 
 
 impl HostSample {
     fn new(root: &Path) -> Self {
+    let span =
+        previous.iter().zip(now).filter(|((_, a0), _)| *a0 != 0).map(|((_, a0), (_, a1))| a1.saturating_sub(*a0));
+    let span = span.max().unwrap_or(0);
         let mut policies = Vec::new();
         if let Ok(entries) = fs::read_dir(root.join("sys/devices/system/cpu/cpufreq")) {
             for entry in entries.flatten() {
@@ -310,7 +313,7 @@ impl HostSample {
         }
         self.last = Some(now);
         let ticks = fs::read_to_string(root.join("proc/stat")).map_or_else(|_| Vec::new(), |s| cpu_ticks(&s));
-        self.cpu.total_pct = busy(&self.ticks, &ticks, 0..ticks.len());
+        self.cpu.total_pct = busy(&self.ticks, &ticks, 0..self.ticks.len());
         self.cpu.clusters = self
             .policies
             .iter()
@@ -2477,6 +2480,16 @@ mod tests {
             unsafe { libc::inotify_add_watch(parent_events.as_raw_fd(), parent_cpath.as_ptr(), libc::IN_CREATE) };
         assert!(watch >= 0);
 
+
+        // One busy core, one taken offline and one whose counters stand still: a third of the phone, not all of it.
+        fs::write(root.join("proc/stat"), "cpu0 130 0 0 170\ncpu2 9900 0 0 100\n").unwrap();
+        host.refresh(root, start + Duration::from_secs(4), 4);
+        assert_eq!(host.cpu.total_pct.map(|p| p.round()), Some(33.0));
+        assert_eq!(host.cpu.clusters[0].busy_pct, Some(50.0));
+        // Back online, with the counters of its whole life: nothing to say of it yet.
+        fs::write(root.join("proc/stat"), "cpu0 130 0 0 270\ncpu1 30 0 0 5000\ncpu2 9900 0 0 200\n").unwrap();
+        host.refresh(root, start + Duration::from_secs(6), 4);
+        assert_eq!(host.cpu.total_pct, Some(0.0));
         fs::remove_dir_all(&run_dir).unwrap();
 
         // Trigger a report; worker must recreate the directory, republish files with 0644, and re-arm inotify.
