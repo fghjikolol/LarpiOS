@@ -201,6 +201,8 @@ struct Shared {
     aod_keep: bool,
     /// When iOS last left a showing AOD by `AOTEnable=false` alone ([`monotonic_ms`]); 0: not, or it woke since.
     aot_left_ms: u64,
+    /// [`away_word`].
+    away: AtomicU32,
     /// The level when the panel entered AOD, sent again when a hold starts (iOS fades to its floor first).
     aod_entry_level: u16,
     aod_entry_linear: bool,
@@ -243,6 +245,7 @@ impl Shared {
             aod_hold: false,
             aod_keep: false,
             aot_left_ms: 0,
+            away: AtomicU32::new(0),
             aod_entry_level: init_level,
             aod_entry_linear: false,
             level_u16: init_level,
@@ -1831,13 +1834,55 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
     }
 }
 
+/// How often SpringBoard has gone away from its display or come back to it: odd while it is off or in the Always-On
+/// Display, or on its way there. 0 where SpringBoard does not tell. iOS takes no contacts meanwhile
+/// (`iokit/away_touch.rs`).
+pub(crate) fn away_word() -> u32 {
+    // SAFETY: the shared state is never unmapped.
+    unsafe { &(*shared_ptr()).away }.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_away(word: u32) -> bool {
+    word & 1 != 0
+}
+
+fn note_away(away: bool) {
+    // SAFETY: as above. Only SpringBoard's main thread and its start write the word.
+    let word = unsafe { &(*shared_ptr()).away };
+    let now = word.load(Ordering::Acquire);
+    if is_away(now) != away {
+        word.store(now.wrapping_add(1), Ordering::Release);
+        shm::futex_wake_all(word);
+    }
+}
+
+/// False: iOS did not come back in time.
+pub(crate) fn wait_until_back(timeout_ns: u64) -> bool {
+    // SAFETY: as above.
+    let word = unsafe { &(*shared_ptr()).away };
+    let until = monotonic_ms() + timeout_ns / 1_000_000;
+    loop {
+        let now = word.load(Ordering::Acquire);
+        if !is_away(now) {
+            return true;
+        }
+        let left = until.saturating_sub(monotonic_ms());
+        if left == 0 {
+            return false;
+        }
+        shm::wait(word, now, left as i64 * 1_000_000, None);
+    }
+}
+
 /// iOS's display state, as BacklightServices in SpringBoard counts it: 0 off, 1 Always-On Display, 2 on, 3 on and dimmed.
-/// A change to 1 is heard of when its fade is over, the others when they begin.
+/// A change to 1 is heard of when its fade is over, the others when they begin. 4: the fade into 1 begins.
 ///
 /// Off is one of iOS's own reasons to end its Always-On Display: Low Power Mode, a Focus, the heat. The power request that
 /// follows it is a real one then ([`resolve_power`]), and nothing that the hold is for.
 fn on_display_state(state: u64) {
+    note_away(matches!(state, 0 | 1 | 4));
     match state {
+        4 => {}
         0 => {
             let sh = shared_ptr();
             // SAFETY: sh points to valid Shared; guarded by shm::Lock.
@@ -1855,6 +1900,7 @@ fn on_display_state(state: u64) {
 
 /// A new SpringBoard begins with its display on. Whatever the one before it has said is over.
 pub fn on_springboard_start() {
+    note_away(false);
     on_aot_enabled(false, AotSource::Live);
 }
 
@@ -2713,6 +2759,38 @@ mod tests {
             assert_eq!(state(), (DISPLAY_POWER_OFF, false));
         }
         keep(false);
+    }
+
+    /// Contacts are not iOS's from the first step of its way to sleep to the first step back.
+    #[test]
+    fn ios_is_away_from_the_start_of_the_fade_to_the_start_of_the_wake() {
+        let _g = TEST_GUARD.lock().unwrap();
+        reset_test_state();
+        let board = |state: u64| {
+            let words = vec![(b"OneiOSDisplayState".to_vec(), PropVal::Number { value: state, bits: 64 })];
+            assert!(on_set_properties(&encode_bin(&PropVal::Dict(words))));
+        };
+        assert_eq!(away_word(), 0, "a SpringBoard that does not tell");
+        on_springboard_start();
+        board(2);
+        assert_eq!(away_word(), 0);
+        board(4);
+        assert!(is_away(away_word()) && display_power_mode() == DISPLAY_POWER_ON, "the fade is drawn as ever");
+        let first = away_word();
+        board(1);
+        assert!(away_word() == first && display_power_mode() == DISPLAY_POWER_AOD);
+        assert!(!wait_until_back(1));
+        board(2);
+        assert!(!is_away(away_word()) && display_power_mode() == DISPLAY_POWER_ON && wait_until_back(1));
+        // A wake during the fade: the display was never anything but on.
+        board(4);
+        board(3);
+        assert!(!is_away(away_word()) && display_power_mode() == DISPLAY_POWER_ON);
+        board(0);
+        assert!(is_away(away_word()) && away_word() != first, "each sleep is another one");
+        on_springboard_start();
+        assert!(!is_away(away_word()));
+        reset_test_state();
     }
 
     /// iOS goes on drawing its Always-On Display, and SpringBoard says when it is there.

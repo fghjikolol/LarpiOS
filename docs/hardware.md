@@ -5487,7 +5487,8 @@ S25/S25+/S25 Ultra, and Snapdragon S26/S26 Ultra profiles. The host checks the r
 the guest, or enable always-on display. Set `touch-wake-gesture=0` in the saved `xnuhost.conf` to disable it.
 The firmware sends that key only while the touch IC is in its gesture mode, which it enters with the display off. In
 Always-On Display the IC stays active, so nothing wakes there but the side keys, except on the S24 Ultra (xnuhost looks for
-two taps in the contacts) and on the base S25 (`ONEIOS_AOD_TOUCH_SLEEP=1`: the gesture mode in AOD too).
+two taps in the contacts) and on the base S25 (`ONEIOS_AOD_TOUCH_SLEEP=1`: the gesture mode in AOD too, with
+[a swipe up](#a-live-always-on-display)).
 The broader device support is host-tested only; a real double tap from a locked, dark screen is still required
 on each newly eligible hardware family.
 
@@ -7194,6 +7195,7 @@ properties of `AppleARMBacklight`, which `ikernel/src/brightness.rs` takes:
 
 | `OneiOSDisplayState` | When | What ikernel does |
 |---|---|---|
+| 4 | iOS begins its way to AOD | the display goes on as before, but contacts are no longer iOS's (below) |
 | 1 | AOD is up, its fade is over | as `AOTEnable`: dimmed AOD on both power links, VSync at 1 Hz. iOS's compositor draws with every VSync, so that is a picture a second |
 | 2, 3 | iOS begins to light its display, or has | AOD ends at once, before the first picture of the wake |
 | 0 | iOS begins to end AOD by itself: Low Power Mode, a Focus that wants it, heat | the power request that follows is a real Off: no hold and no clock of the host's |
@@ -7205,9 +7207,27 @@ its display on.
 After a wake iOS's fade begins at its own AOD level, which may be darker than what `ONEIOS_AOD_LIGHT` needed. The panel stays as
 bright as it was until the fade is above that, for half a second at most.
 
+**Contacts while iOS sleeps.** SpringBoard sets an iPhone's touch panel to "tap to wake" with the first step of its way to AOD or
+Off, and no contact reaches the Lock Screen until it is back. Here contacts went through for the three seconds of the fade, in
+which the Always-On picture is there already. A swipe up unlocked an iOS that went on falling asleep: then the touch IC slept,
+the Home Screen took no touch, and the display went off. From state 4, 1 or 0 to the next 2 or 3 such a contact is now dropped
+(`ikernel/src/iokit/away_touch.rs`). Two taps, or a swipe up that begins in the lower quarter, press the side button instead,
+once. The swipe is kept and given to iOS at its own pace 200 ms after it begins to wake, so it unlocks as on an iPhone; a finger
+that is still on the glass goes on as that contact. Should iOS not answer the button for 3 s, contacts are its own again until
+it says something new. Without SpringBoard's library nothing of this happens.
+
+Once the touch IC sleeps it reports gestures only. On the base S25 `brightness` also asks it for the swipe up from the lower
+edge (`spay_enable,1` beside `aot_enable,1`; `spay_enable,0` at the end), which One UI uses for Samsung Wallet. The IC names it by
+`KEY_BLACK_UI_GESTURE` and the number 4 in `/sys/class/sec/tsp/scrub_pos`, and `ikernel_host/touch.rs` sends iKernel a finger's
+swipe for it. That command and the number are the ones of Samsung's published touch drivers; whether the base S25's driver
+knows them is not proven. If it does not, AOD wakes by the double tap and the side key as before.
+
 Proof lines in `xnuhost.log`: some 20 s after SpringBoard's start `ikernel: iOS's display: state 2, asked for a live Always-On
 Display: ...`, at a lock `state 1, ...` and `ikernel: brightness: SpringBoard -> display power AOD`, at the wake `state 2, ...` and
 `SpringBoard -> display power ON`. Between them no `display off asked during AOD` and no `aod clock: ... the host shows the time`.
+A swipe during the fade: `state 4, ...`, `ikernel: input: a touch while iOS's display sleeps: its side button pressed`,
+`state 2, ...` and `ikernel: input: the swipe that woke iOS: N points given to it`. In AOD itself before these
+`native touchscreen swipe up in AOD`.
 
 Tried on 2027-01-01 in SpringBoard itself, in Apple's simulators of iOS 26.5 and 27.0, whose display service was told that
 there is a FlipBook, as it is here. Without the library iOS had gone over to the FlipBook some seconds after the lock. With it

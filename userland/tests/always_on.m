@@ -109,9 +109,9 @@ int main(void)
         assert(acquired == 1 && observer);
         expect(@[@(kOn)]);
         OneiOSDisplayWatch *it = observer;
-        // A lock: not before the fade is over.
+        // A lock: the fade, and then its end.
         [it backlight:nil performingEvent:to(kAlwaysOn)];
-        expect(@[]);
+        expect(@[@(kFadingToAlwaysOn)]);
         [it backlight:nil didCompleteUpdateToState:kAlwaysOn forEvents:@[to(kAlwaysOn)] abortedEvents:@[]];
         assert([reason isEqual:@"a reason"]);
         expect(@[@(kAlwaysOn)]);
@@ -124,17 +124,17 @@ int main(void)
         [it backlight:nil performingEvent:to(kAlwaysOn)];
         [it backlight:nil performingEvent:to(kOn)];
         [it backlight:nil didCompleteUpdateToState:kAlwaysOn forEvents:@[] abortedEvents:@[]];
-        expect(@[@(kOn)]);
+        expect(@[@(kFadingToAlwaysOn), @(kOn)]);
         // iOS ends it for a reason of its own.
         [it backlight:nil performingEvent:to(kAlwaysOn)];
         [it backlight:nil didCompleteUpdateToState:kAlwaysOn forEvents:@[] abortedEvents:@[]];
         [it backlight:nil performingEvent:to(kOff)];
-        expect(@[@(kAlwaysOn), @(kOff)]);
+        expect(@[@(kFadingToAlwaysOn), @(kAlwaysOn), @(kOff)]);
         // An iOS that tells of a change in the other way.
         [it backlight:nil deactivatingWithEvent:to(kAlwaysOn)];
         [it backlight:nil didCompleteUpdateToState:kAlwaysOn forEvents:@[] abortedEvents:@[]];
         [it backlight:nil activatingWithEvent:to(kOn)];
-        expect(@[@(kAlwaysOn), @(kOn)]);
+        expect(@[@(kFadingToAlwaysOn), @(kAlwaysOn), @(kOn)]);
     }
     return 0;
 }

@@ -13,6 +13,7 @@ use crate::global::{cbuf, Global};
 use crate::shm;
 
 mod acm;
+mod away_touch;
 mod awdl;
 mod car_touch;
 pub(crate) mod fairplay;
@@ -5595,6 +5596,7 @@ struct HidState {
     hid: Vec<HidService>, // the services with a client
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
+    away: away_touch::Away,
     car: car_touch::ReaderState,
     controls: car_touch::ControlReader,
     stylus: StylusState,
@@ -5619,6 +5621,7 @@ impl HidState {
             hid: Vec::new(),
             ringer_on: true,
             fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
+            away: away_touch::Away::new(),
             car: car_touch::ReaderState::new(),
             controls: car_touch::ControlReader::new(),
             buttons: pointer::Buttons::new(),
@@ -6880,7 +6883,7 @@ fn input_from_host(in_: &hostlink::Input) {
                 }
                 return;
             }
-            if in_.a >= 5 {
+            if in_.a >= 5 || away_touch::taken(&mut st, d_idx, in_) {
                 return;
             }
             let f = st.fingers[in_.a as usize];

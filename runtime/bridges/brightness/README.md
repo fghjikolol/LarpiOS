@@ -106,13 +106,13 @@ xnuhost's evdev reader. The panel's worker writes:
 
 | When | Writes, in order |
 |---|---|
-| the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1` |
+| the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1`; to the IC's `cmd` `aot_enable,1`, and with `ONEIOS_AOD_TOUCH_SLEEP=1` `spay_enable,1` (its swipe up) |
 | a level of 0 (any source), the display on | the backlight's floor only: the IC stays awake |
 | iOS's display off (`Bright::display(false, _)` / `DisplayPower::Off`) | `1,0`, `1,1`, then the backlight's floor; the level is kept (DT2W `aot_enable,1` stays armed) |
 | iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`), or goes to its gesture mode as for `Off` with `ONEIOS_AOD_TOUCH_SLEEP=1`; `ONEIOS_AOD_LIGHT=DIM,ROOM,DAY` raises the level with the light around; non-OLED LCD panels fall back to `Off` |
 | iOS's display on (every time, also a repeat) | the level from before the off/AOD (when nothing set another), then `2,0`, `2,1`. With `ONEIOS_AOD_LIGHT` a wake from AOD stays at that least level until iOS's fade is above it, half a second at most |
 | a power-key press (`Bright::key`) | `2,0`, `2,1`, whatever the IC is believed to be (an off that follows sleeps it again) |
-| the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1` |
+| the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1`, and `spay_enable,0` if it was asked for |
 
 Host-tested (`cargo test -p onebridges brightness::`: 7 tests, the C's 81 checks): nits 0 with the display on (no sleep), a fade to 0 (no sleep), a display off
 and on (sleep, then the level back and the wake), a repeated on (wake again), a power-key press after an off (wake),

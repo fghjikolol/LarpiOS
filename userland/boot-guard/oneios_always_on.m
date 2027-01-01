@@ -9,6 +9,7 @@
 // The kernel hears nothing of a live Always-On Display: to it the display is on, only darker. So this also passes on
 // what iOS's display does, and why, as two properties of the backlight. iKernel (brightness.rs) needs that for what the
 // phone does differently then: a picture a second, the touch panel's own double tap, the light by the room, the clocks.
+// And from the first step of the way an iPhone's touch panel takes no contacts (iokit/away_touch.rs).
 //
 // iKernel loads this library into SpringBoard for it only with "always-on" in ONEIOS_SPRINGBOARD_WATCH
 // (runtime/ikernel/src/proc.rs, image_dylibs). Apple's classes are looked up at run time: where iOS has changed them,
@@ -32,8 +33,8 @@
 - (id)bls_shortLoggingString;                                                         //
 @end
 
-// Its display states.
-enum { kOff, kAlwaysOn, kOn, kDimmed };
+// Its display states, and one more for iKernel: on its way to the Always-On Display.
+enum { kOff, kAlwaysOn, kOn, kDimmed, kFadingToAlwaysOn };
 
 static const int64_t kStartDelay = 20 * (int64_t)NSEC_PER_SEC;
 static const int64_t kRetryDelay = 10 * (int64_t)NSEC_PER_SEC;
@@ -70,9 +71,10 @@ static void tell(NSInteger state, NSString *why)
 - (void)goingTo:(id)event
 {
     _target = [event state];
-    // The fade into Always-On Display is drawn as everything else. Every other change holds from its start.
-    if (_target != kAlwaysOn)
-        tell(_target, [event respondsToSelector:@selector(bls_shortLoggingString)] ? [event bls_shortLoggingString] : nil);
+    // The fade into Always-On Display is drawn as everything else, but iOS takes no touch any more. Every other change
+    // holds from its start.
+    tell(_target == kAlwaysOn ? kFadingToAlwaysOn : _target,
+         [event respondsToSelector:@selector(bls_shortLoggingString)] ? [event bls_shortLoggingString] : nil);
 }
 
 // An observer hears of every change, or only of those that it asks for: which of the two depends on the version of iOS.

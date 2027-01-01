@@ -19,6 +19,9 @@ pub const AOD_DIM_LEVEL_DEFAULT: u32 = 4096;
 /// From how much light around the phone on each of [`Options::aod_light`]'s three values holds, in millilux: more than
 /// a dark room, a lit room, daylight.
 const AOD_LIGHT_FROM: [u32; 3] = [5_000, 100_000, 1_000_000];
+/// The sleeping touch IC also tells of a swipe up from the lower edge, by `KEY_BLACK_UI_GESTURE` (One UI opens Samsung
+/// Wallet with it). `ikernel_host/touch.rs` makes iOS's own swipe of it.
+const SWIPE_UP_ON: &str = "spay_enable,1";
 
 /// iOS brightens its display within this time after a wake from AOD.
 const AOD_RISE: Duration = Duration::from_millis(500);
@@ -542,6 +545,8 @@ pub struct Bright {
     als_thread: Mutex<Option<JoinHandle<()>>>,
     /// The external light source's listener and what was sent last (millilux, when)
     ext: Option<ExtAls>,
+    /// This session asked the touch IC for its swipe up ([`SWIPE_UP_ON`]).
+    swipe_up: bool,
     /// [`Bright::shutdown`] ran (it runs once)
     shut: AtomicBool,
 }
@@ -659,6 +664,7 @@ impl Bright {
             als: None,
             als_thread: Mutex::new(None),
             ext: None,
+            swipe_up: false,
             shut: AtomicBool::new(false),
         };
         let b = &mut bright;
@@ -739,22 +745,10 @@ impl Bright {
             b.panel.touch_power(true);
             if b.info.touch_nodes != 0 {
                 if o.aot_enable {
-                    let nodes: Vec<PathBuf> = lock(&b.panel.touch).nodes[..b.info.touch_nodes].to_vec();
-                    for node in nodes {
-                        if let Some(cmd) = tsp_cmd_for(&node) {
-                            b.panel.trace("tsp_cmd", "aot_enable,1");
-                            match write_text(&cmd, "aot_enable,1\n") {
-                                Ok(()) => br_info!(
-                                    "brightness: touch: hardware double-tap wake enabled (aot_enable,1 -> {})",
-                                    cmd.display()
-                                ),
-                                Err(e) => br_error!(
-                                    "brightness: touch: {} <- aot_enable,1: {}",
-                                    cmd.display(),
-                                    xh_core::sys::error_text(&e)
-                                ),
-                            }
-                        }
+                    b.touch_command("aot_enable,1", "hardware double-tap wake enabled");
+                    if o.aod_touch_sleep {
+                        b.touch_command(SWIPE_UP_ON, "a swipe up in AOD wakes as well");
+                        b.swipe_up = true;
                     }
                 }
                 br_info!(
@@ -1189,6 +1183,20 @@ impl Bright {
         }
     }
 
+    /// One command to each touch IC's driver.
+    fn touch_command(&self, command: &str, what: &str) {
+        let nodes: Vec<PathBuf> = lock(&self.panel.touch).nodes[..self.info.touch_nodes].to_vec();
+        for cmd in nodes.iter().filter_map(|node| tsp_cmd_for(node)) {
+            self.panel.trace("tsp_cmd", command);
+            match write_text(&cmd, &format!("{command}\n")) {
+                Ok(()) => br_info!("brightness: touch: {what} ({command} -> {})", cmd.display()),
+                Err(e) => {
+                    br_error!("brightness: touch: {} <- {command}: {}", cmd.display(), xh_core::sys::error_text(&e))
+                }
+            }
+        }
+    }
+
     /// Writes One UI's value back (the start value when that was 0), wakes the touch IC, turns the sensor off if this
     /// session turned it on. Within 300 ms. (The same as dropping it.)
     pub fn close(self) {}
@@ -1216,6 +1224,10 @@ impl Bright {
         }
         if self.info.touch_nodes != 0 || self.info.pen_nodes != 0 {
             self.panel.touch_power(true); // after the backlight; the return finds the ICs awake
+        }
+        if self.swipe_up {
+            // As after a start of the phone. One UI asks for the gesture itself where it wants it.
+            self.touch_command("spay_enable,0", "its swipe up is off again");
         }
         DISPLAY_POWER.store(DisplayPower::On as u8, Ordering::Relaxed);
         DISPLAY_ON.store(true, Ordering::Relaxed);
@@ -1649,6 +1661,13 @@ mod panel_write_tests {
         let b2 = Bright::open(&o_off).unwrap();
         assert_eq!(fs::read_to_string(tsp.join("cmd")).unwrap(), "untouched");
         b2.close();
+
+        // The base S25: a swipe up as well, and off again at the end.
+        let o_swipe = Options { aot_enable: true, aod_touch_sleep: true, ..o_off };
+        let b3 = Bright::open(&o_swipe).unwrap();
+        assert!(fs::read_to_string(tsp.join("cmd")).unwrap().starts_with("spay_enable,1\n"));
+        b3.close();
+        assert!(fs::read_to_string(tsp.join("cmd")).unwrap().starts_with("spay_enable,0\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }

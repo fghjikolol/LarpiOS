@@ -183,12 +183,40 @@ pub fn rotate_unit_xy(x: f32, y: f32, rotate_deg: u32) -> (f32, f32) {
 pub const KEY_WAKEUP: u16 = 143;
 /// Share one debounce window across firmware and finger reports of the same wake.
 pub const WAKE_REPEAT_NS: i64 = 800_000_000;
+/// Samsung's key for the other gestures of a sleeping touch IC; its driver's `scrub_pos` says which one it was.
+pub const KEY_BLACK_UI_GESTURE: u16 = 0x1c7;
+const GESTURE_NODE: &str = "/sys/class/sec/tsp/scrub_pos";
+
+/// Whether `scrub_pos` ("ID X Y") names a swipe up from the lower edge (`SPONGE_EVENT_TYPE_SPAY` of Samsung's drivers).
+fn is_swipe_up(scrub_pos: &str) -> bool {
+    scrub_pos.split_ascii_whitespace().next().and_then(|id| id.parse::<u32>().ok()) == Some(4)
+}
+
+/// A finger's swipe up that ends at `end_ns`, for a gesture of which only the name is known. iOS is still asleep:
+/// iKernel wakes it and gives it the swipe then (`iokit/away_touch.rs`), which unlocks it as on an iPhone.
+fn swipe_up(end_ns: u64) -> Vec<u8> {
+    const STEPS: u32 = 14;
+    const STEP_NS: u64 = 12_000_000;
+    let mut out = Vec::with_capacity(40 * (STEPS as usize + 1));
+    for i in 0..=STEPS {
+        let phase = match i {
+            0 => wire::Phase::Down,
+            STEPS => wire::Phase::Up,
+            _ => wire::Phase::Move,
+        };
+        out.extend_from_slice(&wire::time(end_ns.saturating_sub(u64::from(STEPS - i) * STEP_NS)));
+        out.extend_from_slice(&wire::touch(0, phase, 0.5, 0.998 - 0.55 * i as f32 / STEPS as f32));
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WakePolicy {
     #[default]
     Disabled,
     Firmware,
+    /// The firmware's swipe up as well, in AOD (the base S25: `ONEIOS_AOD_TOUCH_SLEEP=1` asks the touch IC for it).
+    FirmwareAndSwipeUp,
     FirmwareAndAodTaps,
 }
 
@@ -198,6 +226,8 @@ impl WakePolicy {
             Self::Disabled
         } else if model.starts_with("SM-S928") {
             Self::FirmwareAndAodTaps
+        } else if model.starts_with("SM-S931") {
+            Self::FirmwareAndSwipeUp
         } else {
             Self::Firmware
         }
@@ -1365,6 +1395,18 @@ fn read_main(
                         }
                     } else if e.code == KEY_WAKEUP && (!d.native_wake || d.touch.as_ref().is_some_and(|t| t.dropping)) {
                         continue;
+                    } else if e.code == KEY_BLACK_UI_GESTURE {
+                        if policy == WakePolicy::FirmwareAndSwipeUp
+                            && d.native_wake
+                            && e.value == 1
+                            && power(&panel) == DisplayPower::Aod
+                            && std::fs::read_to_string(GESTURE_NODE).is_ok_and(|s| is_swipe_up(&s))
+                        {
+                            let sent = panel.send(&swipe_up(xh_core::time::monotonic_ns()));
+                            on_power_key();
+                            logi!("ikernel: input: native touchscreen swipe up in AOD -> iOS's own (linked={})", sent);
+                        }
+                        continue;
                     }
                     // Recheck after delivering the last lift: iOS may already have
                     // accepted the contact. A power pair on an active phone locks it.
@@ -1667,6 +1709,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_swipe_up_of_the_sleeping_touch_ic_becomes_a_finger_from_the_lower_edge() {
+        assert!(is_swipe_up("4 540 2300\n") && !is_swipe_up("8 540 1200") && !is_swipe_up("") && !is_swipe_up("x"));
+        let frames = records(&swipe_up(1_000_000_000));
+        let times: Vec<u64> =
+            frames.iter().filter_map(|m| if let wire::ClientMsg::Time(ns) = m { Some(*ns) } else { None }).collect();
+        let path: Vec<(u32, u32, f32)> = frames
+            .iter()
+            .filter_map(|m| match m {
+                wire::ClientMsg::Touch { finger, phase, y, .. } => Some((*finger, *phase, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((times.len(), path.len(), times[14], times[0]), (15, 15, 1_000_000_000, 832_000_000));
+        assert!(path.iter().all(|p| p.0 == 0) && path.windows(2).all(|w| w[1].2 < w[0].2));
+        assert_eq!((path[0].1, path[1].1, path[13].1, path[14].1), (0, 1, 1, 2));
+        assert!(path[0].2 > 0.99 && path[14].2 < 0.5);
+    }
+
+    #[test]
     fn dt2w_requires_native_sec_touchscreen_with_key_wakeup_capability() {
         let mut keys = [0u8; 96];
         keys[usize::from(KEY_WAKEUP) / 8] = 1 << (KEY_WAKEUP % 8);
@@ -1734,6 +1795,8 @@ pub(crate) mod tests {
     #[test]
     fn aod_recognition_requires_the_native_s24_and_respects_off_in_both_orders() {
         use DisplayPower::*;
+        assert_eq!(WakePolicy::for_host(true, "SM-S931B"), WakePolicy::FirmwareAndSwipeUp);
+        assert!(!WakePolicy::for_host(true, "SM-S931B").raw_taps(true, Aod));
         let policy = WakePolicy::for_host(true, "SM-S928B");
         assert!(!WakePolicy::for_host(false, "SM-S928B").raw_taps(true, Aod));
         assert!(!WakePolicy::for_host(true, "SM-S938B").raw_taps(true, Aod));
