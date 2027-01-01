@@ -15,7 +15,7 @@ env:
   BASE: 0.1.129
   BASE_SHA256: e286b19a0fc352b8f1c39ddc6ca165861d5f5e77998c22fb2f9b40f0e550b0b0
   # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.129.
-  VERSION: 0.1.129.1-s25.4
+  VERSION: 0.1.129.1-s25.5
   CARGO_INCREMENTAL: '0'
 defaults:
   run:
@@ -36,8 +36,11 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/Xcode_26.6.app
           xcrun --sdk iphoneos --show-sdk-version
-      - name: Test SpringBoard's Low Power Mode watch on this Mac
+      - name: Test SpringBoard's library on this Mac
         run: |
+          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -Iuserland/tests/mock-darwin \
+            userland/tests/always_on.m -framework Foundation -o "$RUNNER_TEMP/always-on"
+          "$RUNNER_TEMP/always-on"
           t="$RUNNER_TEMP/watch" run=/private/var/oneios/run
           mkdir -p "$t"
           sudo mkdir -p "$run"
@@ -54,11 +57,12 @@ jobs:
             userland/boot-guard/oneios_low_power.m -framework Foundation -o "$t/SpringBoard"
           cp "$t/SpringBoard" "$t/other"
           # Another program, and a SpringBoard that was not asked, say nothing.
-          ONEIOS_LOW_POWER_WATCH=only "$t/other" &
+          ONEIOS_SPRINGBOARD_WATCH=low-power "$t/other" &
           "$t/SpringBoard" &
+          ONEIOS_SPRINGBOARD_WATCH=always-on,guard "$t/SpringBoard" &
           wait
           test ! -e "$run/low_power.request"
-          ONEIOS_LOW_POWER_WATCH=only "$t/SpringBoard"
+          ONEIOS_SPRINGBOARD_WATCH=low-power,always-on "$t/SpringBoard"
           grep -Fx '{"action":"low_power","enable":false}' "$run/low_power.request"
           rm "$run/low_power.request"
       - name: Build oneios-tool for this Mac
@@ -134,7 +138,7 @@ jobs:
             bsd_net::ntstat bsd_net::netsrc bt:: features:: start_order home_cores threads:: qos:: a_process_can_wait_at \
             an_entry_is_kept each_handoff_of macos_block_storage usb_mux at_the_other_end_of_the_cable a_pc_on_the_cable \
             so_nosigpipe
-          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool -- tuned resolve_parts source_stamp
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool -- tuned resolve_parts source_stamp boot_guard
       - name: Unpack the official package
         run: .github/scripts/s25-official.sh "$RUNNER_TEMP/official"
       - name: Set up the folders of the official build
@@ -321,9 +325,9 @@ jobs:
             'gpu library: the tuned one' ikernel-gpu-library=auto usb-link=iphone 'a PC now finds the iPhone'; do
             word bin/xnuhost "$w"
           done
-          for w in 'no Low Power Mode watch in this session' ONEIOS_AOD_KEEP 'the network statistics of every program are kept' \
-            'bluetoothd called a callback that is not there' ONEIOS_START_ORDER AppleDiagnosticDataAccessReadOnly \
-            'iOS hears of no PC on the cable'; do
+          for w in 'no watch in it for the rest of this session' ONEIOS_AOD_KEEP OneiOSDisplayState \
+            'the network statistics of every program are kept' 'bluetoothd called a callback that is not there' \
+            ONEIOS_START_ORDER AppleDiagnosticDataAccessReadOnly 'iOS hears of no PC on the cable'; do
             word bin/ikernel "$w"
           done
           for w in charge-heat-limit perf-mode preferapn oneios_sileo_placed s25-cell-on; do word bin/oneios-tool "$w"; done
@@ -332,7 +336,9 @@ jobs:
           done
           for w in charge_restore 'Android has its USB port back'; do word scripts/oneios_return.sh "$w"; done
           word "$guest/Applications/OneiOS.app/OneiOS" 'Naps with Screen Off'
-          word "$guest/usr/local/lib/liboneios-boot-guard.dylib" ONEIOS_LOW_POWER_WATCH
+          for w in ONEIOS_SPRINGBOARD_WATCH OneiOSDisplayState BLSDisableFlipbookAttribute; do
+            word "$guest/usr/local/lib/liboneios-boot-guard.dylib" "$w"
+          done
           # No setting of the official catalog may be gone.
           names() { sed 's/{"name":/\n&/g' "$1" | sed -n 's/^{"name":"\([^"]*\)".*/\1/p' | LC_ALL=C sort; }
           names "$old/lib/switches.json" > "$RUNNER_TEMP/settings-was"
