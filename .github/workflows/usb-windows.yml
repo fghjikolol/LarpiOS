@@ -100,29 +100,28 @@ jobs:
           wsl -d phone -- uname -a
           wsl -d phone -- cp "$here/phone/phone" /usr/local/bin/phone
           wsl -d phone -- /usr/local/bin/phone usb_mux::protocol
-          $test = 'ikernel_host::usb_mux::windows_tests::a_real_windows_pc_finds_the_iphone_over_usbip'
-          Start-Process wsl -RedirectStandardOutput phone.log -RedirectStandardError phone.err -ArgumentList '-d', 'phone', '--', 'env', 'STAY=120', '/usr/local/bin/phone', '--ignored', '--nocapture', '--exact', $test
-          Start-Sleep 5
-          Get-Content phone.log, phone.err
       - name: Plug it in
         run: |
+          # All in one step: what a step has started ends with it.
           cd $env:RUNNER_TEMP
+          $test = 'ikernel_host::usb_mux::windows_tests::a_real_windows_pc_finds_the_iphone_over_usbip'
+          $phone = Start-Process wsl -PassThru -RedirectStandardOutput phone.log -RedirectStandardError phone.err -ArgumentList '-d', 'phone', '--', 'env', 'STAY=60', '/usr/local/bin/phone', '--ignored', '--nocapture', '--exact', $test
+          Start-Sleep 5
+          Get-NetTCPConnection -LocalPort 3240, 27015 -ErrorAction SilentlyContinue | Format-Table LocalAddress, LocalPort, State, OwningProcess
           & 'C:\Program Files\USBip\usbip.exe' attach -r 127.0.0.1 -b 1-1
-          Start-Sleep 45
-          Get-Content phone.log, phone.err
+          "attach: $LASTEXITCODE"
+          Start-Sleep 40
+          '--- the devices'
           Get-PnpDevice -PresentOnly | Where-Object InstanceId -Match 'VID_05AC' | Format-List FriendlyName, InstanceId, Status, Problem, Service, Class
-      - name: The check for the user's PC
-        if: always()
-        run: |
-          cmd /c "look\check.bat < NUL"
-      - name: How it went
-        if: always()
-        run: |
-          cd $env:RUNNER_TEMP
-          Wait-Process -Name wsl -Timeout 400 -ErrorAction SilentlyContinue
+          '--- the check for the PC'
+          cmd /c "$env:GITHUB_WORKSPACE\look\check.bat < NUL"
+          '--- the phone'
+          if (-not $phone.WaitForExit(600000)) { 'the phone is still there' }
           Get-Content phone.log, phone.err
-          Get-PnpDevice -PresentOnly | Where-Object Status -NE OK | Format-Table Status, Problem, Class, FriendlyName, InstanceId
           if (-not (Select-String -Quiet '== passed' phone.log)) {
-            Get-Content C:\Windows\INF\setupapi.dev.log -Tail 150
+            '--- not passed'
+            Get-PnpDevice -PresentOnly | Where-Object Status -NE OK | Format-List Status, Problem, Class, FriendlyName, InstanceId
+            Select-String -Path C:\Windows\INF\setupapi.dev.log -Pattern 'VID_05AC' -Context 0, 60 | Select-Object -Last 3
+            Get-ChildItem -Recurse -ErrorAction SilentlyContinue 'C:\ProgramData\Apple Computer', 'C:\ProgramData\Apple', 'C:\Windows\System32\config\systemprofile\AppData\Roaming\Apple Computer' | Select-Object -First 40 FullName, Length
             throw 'it did not pass'
           }
