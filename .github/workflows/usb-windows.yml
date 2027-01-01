@@ -93,7 +93,7 @@ jobs:
             }
           }
           $n = 0
-          foreach ($update in $found | Sort-Object Date -Descending | Select-Object -Unique -First 6 -Property Id, Date, Title) {
+          foreach ($update in $found | Where-Object Title -Match '552\.|538\.' | Sort-Object Date, Id -Unique) {
             $ask = @{ updateIDs = '[{"size":0,"languages":"","uidInfo":"' + $update.Id + '","updateID":"' + $update.Id + '"}]' }
             $answer = (Invoke-WebRequest -UseBasicParsing -Method Post -Body $ask "$site/DownloadDialog.aspx").Content
             $urls = [regex]::Matches($answer, "https?://[a-z0-9.]*windowsupdate\.com/[^'""]+\.cab") | ForEach-Object Value | Select-Object -Unique
@@ -104,6 +104,8 @@ jobs:
               New-Item -ItemType Directory "driver$n" | Out-Null
               expand.exe "driver$n.cab" -F:* "driver$n" | Out-Null
               Get-ChildItem -Recurse "driver$n" -Filter *.inf | ForEach-Object { "  $($_.Name): $((Select-String -Path $_.FullName -Pattern '^\s*DriverVer').Line)" }
+              Get-ChildItem -Recurse "driver$n" -Filter *.inf | ForEach-Object { Select-String -Path $_.FullName -Pattern 'PID_12A8|^\[.*(NT|Manufacturer)|,\s*NT' | ForEach-Object { "    $($_.Line)" } }
+              Get-ChildItem -Recurse "driver$n" | ForEach-Object { "  $($_.Name) $($_.Length)" }
               Get-ChildItem -Recurse "driver$n" -Filter *.cat | ForEach-Object { "  $($_.Name): $((Get-AuthenticodeSignature $_.FullName).Status)" }
               pnputil /add-driver "driver$n\*.inf" /subdirs /install
             }
@@ -144,6 +146,7 @@ jobs:
           Start-Sleep 40
           '--- the devices'
           Get-PnpDevice -PresentOnly | Where-Object InstanceId -Match 'VID_05AC' | Format-List FriendlyName, InstanceId, Status, Problem, Service, Class
+          pnputil /enum-devices /instanceid 'USB\VID_05AC&PID_12A8\00008150000123456789ABCD' /drivers
           '--- the check for the PC'
           cmd /c "$env:GITHUB_WORKSPACE\look\check.bat < NUL"
           '--- the phone'
