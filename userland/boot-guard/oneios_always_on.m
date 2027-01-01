@@ -15,6 +15,7 @@
 // nothing happens here. Tried in the SpringBoard of the iOS 26.5 and 27.0 simulators; not booted on a phone.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 
 #include "oneios_watch.h"
 
@@ -37,13 +38,18 @@ enum { kOff, kAlwaysOn, kOn, kDimmed };
 static const int64_t kStartDelay = 20 * (int64_t)NSEC_PER_SEC;
 static const int64_t kRetryDelay = 10 * (int64_t)NSEC_PER_SEC;
 
+// The SDK keeps this function of IOKit from apps for iOS. Apple's own display service calls it all the time.
+typedef kern_return_t (*SetProperties)(io_object_t entry, CFTypeRef properties);
+
 static void tell(NSInteger state, NSString *why)
 {
+    SetProperties set = (SetProperties)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperties");
     io_service_t backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
     if (!backlight)
         return;
     NSDictionary *words = @{@"OneiOSDisplayState" : @(state), @"OneiOSDisplayReason" : why ?: @""};
-    IORegistryEntrySetCFProperties(backlight, (__bridge CFDictionaryRef)words);
+    if (set)
+        set(backlight, (__bridge CFDictionaryRef)words);
     IOObjectRelease(backlight);
 }
 
