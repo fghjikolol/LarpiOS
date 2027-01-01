@@ -159,6 +159,39 @@ next START `started on the running stream in 0 ms (it ran N s since the last STO
 at the end `kept running N s after the guest's STOP with no START: stopped and parked for reuse`. The helper's
 `ready:` line gives the value. Tests: `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_native_`.
 
+### The first start, before iOS needs it
+
+**Host-tested only, not booted.** `ONEIOS_AUDIO_MIC_REHEARSE=1`, set for the base Galaxy S25
+([host row](../../docs/hardware.md)). Code: `runtime/bridges/audio/mic_rehearsal.rs`.
+
+The linger leaves the first recording of a session without sound, and every one after a minute's pause. Siri never waits
+that long. 5.0 to 5.2 s are what libbinder's
+[`getService`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/libs/binder/IServiceManager.cpp)
+takes to give up on a service that is not there: a look a second, five times. With system_server stopped its services are
+gone. AOSP's audio policy asks none of them for a program that runs as root, so it must be an addition of Samsung's. Which
+one is not known [I].
+
+The helper therefore starts the prepared input once while iOS boots, and drops what it hears:
+
+1. Was the start quick, nothing else happens: the input is stopped and ready.
+2. Was it slow, Android's log of those seconds names the services that a sound process waited for (audioserver, the audio
+   HAL, this helper). A stand-in takes the place of each: a process of its own, `oneios-audio stand-in NAME ANSWER`, that
+   ends with the helper. It knows no question, which is to the caller as if the service were missing, only at once.
+3. Does the input hear nothing any more that heard something before, the stand-in answers 1 to every question, then 0, and
+   then goes. Android's own verdict without the service stays the measure: a stand-in never allows more.
+4. Is there no name, or no stand-in helps, the started input runs on, its periods dropped, and a STOP keeps it running for
+   ten minutes instead of one.
+
+If iOS asks meanwhile, it gets the input as soon as the start returns, and the rest of the rehearsal waits for its next
+pause. `ONEIOS_AUDIO_MIC_REHEARSE=0` in xnuhost's environment turns it off. One UI's return starts audioserver anew, so
+nothing remembers a stand-in.
+
+Lines: `microphone: rehearsal: started in 5021 ms, it hears (peak 41/32768)`, `rehearsal: Android's audio waited for
+'NAME', which went with One UI`, `rehearsal: a stand-in for 'NAME' answers now (Unknown)`, `rehearsal: started in 24 ms, it
+hears ...`. Then, at iOS's first recording, `opened and started in N ms` with N far below 1000. Without a name:
+`microphone: kept running for up to 600 s: its next start would take as long`.
+Tests: `cargo test --locked -p onebridges --lib -- rehears`.
+
 ## Takeover speaker: the open off the helper's loop and its retries (#551; host-tested only)
 
 On Android 13-17 takeover hosts other than the S928B (#517, #486, #503, #524), the native speaker's AAudio open

@@ -46,6 +46,8 @@
 //! dropped; a START within it only turns sending back on (#483, #484: `requestStart` of the stopped AudioRecord took
 //! 5.0-5.2 s each time on the Fold5 and the S26 Ultra with system_server stopped). A start that returns after the
 //! guest's STOP is kept running the same way. Then it is stopped and parked as before.
+//! ONEIOS_AUDIO_MIC_REHEARSE=1 starts the prepared input once at boot and does something about such a wait
+//! (mic_rehearsal.rs).
 //!
 //! Host speaker volume (fix-audio-volume, 2026-11-22; native iKernel takeover, 2026-12-21): both hosted virtio-snd
 //! (Speaker hardware volume control in guest) and native iKernel stereo PCM (IDVL gain applied once in xnuhost or on
@@ -123,6 +125,7 @@ mod speaker_handoff;
 
 use super::backend::{RejectSummary, RejectTally};
 use super::idle::NativeIdle;
+use super::mic_rehearsal::{rehearse, Answer, Rehearsed};
 use super::proto::{
     AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PREPARE_INPUT, AU_PROBE, AU_START,
     AU_START_PASSTHROUGH, AU_STATE, AU_STOP, AU_TOLD,
@@ -133,7 +136,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use xh_core::sys::{errno, strerror};
 use xh_core::time;
 
@@ -326,6 +329,14 @@ pub trait AAudio: Send + Sync {
     fn audio_services(&self) -> Option<AudioServices> {
         None
     }
+    /// The services that Android's audio waited for since then, by Android's log.
+    fn services_waited_for(&self, _since: SystemTime) -> Vec<String> {
+        Vec::new()
+    }
+    /// Puts a stand-in in the place of a service that is not there, or (None) takes it away.
+    fn stand_in(&self, _service: &str, _answer: Option<Answer>) -> Result<(), String> {
+        Err("not on this system".to_owned())
+    }
 }
 
 /// One AAudio stream; every call may come from any thread (AAudio's own rules).
@@ -400,6 +411,8 @@ enum SpeakerResume {
 struct MicOpen {
     generation: u64,
     prepared: Option<Arc<dyn AStream>>,
+    /// `prepared` runs already.
+    started: bool,
     keep_on_cancel: bool,
     parked: Option<Arc<dyn AStream>>,
     open_ms: u64,
@@ -577,6 +590,8 @@ pub struct Settings {
     /// the S26 Ultra (#483, #484, 0.1.114) `requestStart` of the prepared, stopped AudioRecord took 5.0-5.2 s each
     /// time with system_server stopped: a 3.9 s clip got no sound and every video lost its first 5 s.
     pub mic_linger_s: u32,
+    /// ONEIOS_AUDIO_MIC_REHEARSE=1: the prepared native microphone is started once at boot (mic_rehearsal.rs).
+    pub mic_rehearse: bool,
     /// ONEIOS_AUDIO_PROBE_PREFILL=1: the AU_PROBE speaker stream is filled with silence (non-blocking writes, its
     /// whole buffer) before requestStart. Off by default (the S24 Ultra's probe is unchanged); the S26 Ultra's row of
     /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
@@ -618,6 +633,7 @@ impl Settings {
             },
             native_mic: std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel"),
             mic_linger_s: env_ms("ONEIOS_AUDIO_MIC_LINGER_S", 60, 0, 600),
+            mic_rehearse: env_ms("ONEIOS_AUDIO_MIC_REHEARSE", 0, 0, 1) == 1,
             probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
             open_wait_ms: env_ms("ONEIOS_AUDIO_OPEN_WAIT_MS", 500, 0, 5000),
         }
@@ -1068,6 +1084,12 @@ pub struct Helper {
     in_native: AtomicBool,
     in_recording: AtomicU8,
     in_ready: Mutex<Option<Arc<dyn AStream>>>,
+    /// `in_ready`'s stream runs already: for the START that waits for it (changed under `in_ready`'s lock).
+    in_ready_runs: AtomicBool,
+    /// Its start takes seconds, and the rehearsal found no way around that.
+    in_slow: AtomicBool,
+    /// iOS took the microphone before its rehearsal was over: the rest is for the next pause.
+    in_rehearse: AtomicBool,
     /// Between the guest's START and STOP of the native microphone (changed under `inp`'s lock).
     in_wanted: AtomicBool,
     /// The native microphone's stream runs after the guest's STOP (`Settings::mic_linger_s`): the reader drops its
@@ -1396,6 +1418,9 @@ impl Helper {
             in_native: AtomicBool::new(false),
             in_recording: AtomicU8::new(0),
             in_ready: Mutex::new(None),
+            in_ready_runs: AtomicBool::new(false),
+            in_slow: AtomicBool::new(false),
+            in_rehearse: AtomicBool::new(false),
             in_wanted: AtomicBool::new(false),
             in_linger: AtomicBool::new(false),
             in_linger_since: Mutex::new(0.0),
@@ -1671,9 +1696,81 @@ impl Helper {
             let ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
             let state = if ready.is_some() { "prepared, capture stopped" } else { "unavailable" };
             eprintln!("oneios-audio: microphone: shared AudioRecord {state} in {ms} ms");
+            if me.settings.mic_rehearse {
+                me.rehearse_input(&mut ready);
+            }
         }) {
             eprintln!("oneios-audio: microphone: prepare worker unavailable: {e:?}");
         }
+    }
+
+    /// Starts the stopped microphone before iOS needs it, and sees to it that the next start is quick. `ready` is
+    /// `in_ready`, whose lock a START waits for.
+    fn rehearse_input(self: &Arc<Self>, ready: &mut Option<Arc<dyn AStream>>) {
+        let Some(stream) = ready.clone() else { return };
+        let wanted = || self.in_wanted.load(Ordering::Acquire);
+        let slow = match rehearse(&*self.aaudio, &*stream, &wanted) {
+            Rehearsed::Ready => return self.in_slow.store(false, Ordering::Release),
+            Rehearsed::Running { slow } => slow,
+            Rehearsed::Broken => {
+                stream.close();
+                *ready = None;
+                return;
+            }
+        };
+        self.in_slow.store(slow, Ordering::Release);
+        let mut inp = locked(&self.inp);
+        if wanted() {
+            self.in_ready_runs.store(true, Ordering::Release);
+            self.in_rehearse.store(slow, Ordering::Release);
+            return;
+        }
+        if inp.is_none() && self.mic_linger_on() {
+            let d = Self::input_dir(stream.clone());
+            *locked(&self.in_linger_since) = time::monotonic_s();
+            self.in_linger.store(true, Ordering::Release);
+            let (me, dir) = (self.clone(), d.clone());
+            if let Ok(t) = xh_core::thread::spawn("audio-reader", move || me.reader(dir)) {
+                *locked(&self.in_thread) = Some(t);
+                *inp = Some(d);
+                *ready = None;
+                eprintln!(
+                    "oneios-audio: microphone: kept running for up to {} s: its next start would take as long",
+                    self.linger_s()
+                );
+                return;
+            }
+            self.in_linger.store(false, Ordering::Release);
+        }
+        drop(inp);
+        if stream.request_stop() != AAUDIO_OK || !stream.input_stopped() {
+            stream.close();
+            *ready = None;
+        }
+    }
+
+    /// The rest of a rehearsal that iOS's START cut short, now that iOS has done without the microphone for a while.
+    fn rehearse_again(self: &Arc<Self>) {
+        let me = self.clone();
+        let _ = xh_core::thread::spawn("audio-prepare", move || {
+            let mut ready = locked(&me.in_ready);
+            if me.in_wanted.load(Ordering::Acquire) {
+                me.in_rehearse.store(true, Ordering::Release);
+            } else {
+                me.rehearse_input(&mut ready);
+            }
+        });
+    }
+
+    fn input_dir(stream: Arc<dyn AStream>) -> Arc<Dir> {
+        Arc::new(Dir {
+            burst: usable_burst(stream.frames_per_burst()),
+            channels: stream.channel_count() as u32,
+            stream,
+            run: AtomicBool::new(true),
+            frames: AtomicU64::new(0),
+            started: Mutex::new(time::monotonic_s()),
+        })
     }
 
     fn open_mic(&self, rate: u32, channels: u32, mic: &mut MicOpen) -> (Option<Arc<dyn AStream>>, i32, String) {
@@ -1884,7 +1981,8 @@ impl Helper {
             }
         }
         let start_t0 = time::monotonic_s();
-        let rc = stream.request_start();
+        let runs = mic.as_deref_mut().is_some_and(|m| std::mem::take(&mut m.started));
+        let rc = if runs { AAUDIO_OK } else { stream.request_start() };
         let start_ms = ((time::monotonic_s() - start_t0) * 1000.0) as u64;
         if let Some(m) = mic.as_deref_mut() {
             m.start_ms += start_ms;
@@ -2807,6 +2905,15 @@ impl Helper {
         self.settings.mic_linger_s != 0 && self.native_input()
     }
 
+    /// How long a STOP keeps the microphone running. Ten minutes where a start takes seconds for good.
+    fn linger_s(&self) -> u32 {
+        if self.in_slow.load(Ordering::Acquire) && !self.in_rehearse.load(Ordering::Acquire) {
+            600
+        } else {
+            self.settings.mic_linger_s
+        }
+    }
+
     /// The guest's STOP of the native microphone with mic_linger_s set (#483, #484): the started stream keeps running
     /// and the reader drops its periods, so the next START needs neither an open nor a `requestStart` (5 s each on the
     /// Fold5 and the S26 Ultra with system_server stopped). False when there is no healthy running stream (an open or
@@ -2826,7 +2933,7 @@ impl Helper {
         self.in_report("stopped by the guest", &d);
         eprintln!(
             "oneios-audio: microphone: kept running for up to {} s for the next START (periods dropped meanwhile)",
-            self.settings.mic_linger_s
+            self.linger_s()
         );
         true
     }
@@ -2859,12 +2966,15 @@ impl Helper {
     }
 
     /// The receive loop's check: a lingering microphone past mic_linger_s is stopped and parked as a plain STOP does.
-    fn expire_input_linger(&self) {
+    fn expire_input_linger(self: &Arc<Self>) {
         if !self.in_linger.load(Ordering::Acquire) {
             return;
         }
-        if time::monotonic_s() - self.linger_since() >= f64::from(self.settings.mic_linger_s) {
+        if time::monotonic_s() - self.linger_since() >= f64::from(self.linger_s()) {
             self.end_dir(false, true);
+            if self.in_rehearse.swap(false, Ordering::AcqRel) {
+                self.rehearse_again();
+            }
         }
     }
 
@@ -3302,12 +3412,24 @@ impl Helper {
         // STOP is accepted on the control thread without waiting for this lock.
         let keep_on_cancel = self.in_native.load(Ordering::Acquire);
         let mut slot = keep_on_cancel.then(|| locked(&self.in_ready));
+        let started = self.in_ready_runs.load(Ordering::Acquire);
         if self.in_gen.load(Ordering::Acquire) != mine {
+            // Nobody waits for the rehearsal's running stream any more.
+            if let Some(ready) =
+                slot.as_mut().filter(|s| started && s.is_some() && !self.in_wanted.load(Ordering::Acquire))
+            {
+                self.in_ready_runs.store(false, Ordering::Release);
+                if let Some(stream) = ready.take_if(|s| s.request_stop() != AAUDIO_OK || !s.input_stopped()) {
+                    stream.close();
+                }
+            }
             return;
         }
+        self.in_ready_runs.store(false, Ordering::Release);
         let mut mic = MicOpen {
             generation: mine,
             prepared: slot.as_mut().and_then(|s| s.take()),
+            started,
             keep_on_cancel,
             parked: None,
             open_ms: 0,
@@ -3317,11 +3439,12 @@ impl Helper {
         let took_ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
         let (open_ms, start_ms) = (mic.open_ms, mic.start_ms);
         let Some(stream) = stream else {
-            if let Some(parked) = mic.parked {
-                if let Some(ready) = slot.as_mut() {
-                    **ready = Some(parked);
-                } else {
-                    parked.close();
+            // `prepared` is still there when the STOP came before its open.
+            if let Some(parked) = mic.parked.or(mic.prepared) {
+                let stopped = !mic.started || parked.request_stop() == AAUDIO_OK && parked.input_stopped();
+                match slot.as_mut() {
+                    Some(ready) if stopped => **ready = Some(parked),
+                    _ => parked.close(),
                 }
                 return;
             }
@@ -3331,14 +3454,7 @@ impl Helper {
             }
             return;
         };
-        let d = Arc::new(Dir {
-            burst: usable_burst(stream.frames_per_burst()),
-            channels: stream.channel_count() as u32,
-            stream,
-            run: AtomicBool::new(true),
-            frames: AtomicU64::new(0),
-            started: Mutex::new(time::monotonic_s()),
-        });
+        let d = Self::input_dir(stream);
         {
             let mut inp = locked(&self.inp);
             // Exactly one STOP since this thread's START (a later START or STOP moves the number again, and its
@@ -3359,7 +3475,7 @@ impl Helper {
                 eprintln!(
                     "oneios-audio: microphone: opened and started in {took_ms} ms (open {open_ms} ms, start \
                      {start_ms} ms), after the guest's STOP: kept running for up to {} s for the next START",
-                    self.settings.mic_linger_s
+                    self.linger_s()
                 );
                 self.reader(d);
                 return;

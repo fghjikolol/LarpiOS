@@ -11,9 +11,14 @@ mod ndk {
     use onebridges::audio::aaudio_helper::{
         AAudio, AStream, AudioServices, StreamRequest, VolumeCalls, AAUDIO_ERROR_DISCONNECTED, AUDIO_SERVICE_NAMES,
     };
-    use std::ffi::{c_char, c_void, CStr};
+    use onebridges::audio::{services_waited_for, Answer};
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[repr(C)]
     struct AAudioStreamBuilder(c_void);
@@ -111,23 +116,159 @@ mod ndk {
     /// libaudioclient uses: no second binder descriptor). None on a system without them (before Android 11).
     fn service_check() -> Option<(CheckService, DecStrong)> {
         static F: OnceLock<(usize, usize)> = OnceLock::new();
-        let (c, d) = *F.get_or_init(|| {
-            // SAFETY: dlopen/dlsym with NUL-terminated names; the library stays loaded for the process.
-            unsafe {
-                let h = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
-                if h.is_null() {
-                    return (0, 0);
-                }
-                (
-                    libc::dlsym(h, c"AServiceManager_checkService".as_ptr()) as usize,
-                    libc::dlsym(h, c"AIBinder_decStrong".as_ptr()) as usize,
-                )
-            }
-        });
+        let (c, d) =
+            *F.get_or_init(|| (binder_ndk(c"AServiceManager_checkService"), binder_ndk(c"AIBinder_decStrong")));
         // SAFETY: the NDK's signatures of these two functions (android/binder_manager.h, binder_ibinder.h).
         (c != 0 && d != 0).then(|| unsafe {
             (std::mem::transmute::<usize, CheckService>(c), std::mem::transmute::<usize, DecStrong>(d))
         })
+    }
+
+    /// A function of libbinder_ndk, 0 when this Android has none of that name.
+    fn binder_ndk(name: &CStr) -> usize {
+        // SAFETY: dlopen/dlsym with NUL-terminated names; the library stays loaded for the process.
+        unsafe {
+            let h = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
+            if h.is_null() {
+                0
+            } else {
+                libc::dlsym(h, name.as_ptr()) as usize
+            }
+        }
+    }
+
+    // ---- stand-ins for services that went with One UI (mic_rehearsal.rs) ----------------------------------------
+    /// Each is this program again, `oneios-audio stand-in NAME ANSWER`, until its standard input ends: servicemanager
+    /// forgets a service only when its process is gone, and a stand-in that does harm has to go.
+    static STAND_INS: Mutex<Vec<(String, Child)>> = Mutex::new(Vec::new());
+
+    fn put_stand_in(service: &str, answer: Option<Answer>) -> Result<(), String> {
+        let mut all = STAND_INS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = all.iter().position(|(name, _)| name == service) {
+            end(all.swap_remove(at).1);
+        }
+        let Some(answer) = answer else { return Ok(()) };
+        let word = match answer {
+            Answer::Unknown => "unknown".to_owned(),
+            Answer::Number(n) => n.to_string(),
+        };
+        let mut child = Command::new("/proc/self/exe")
+            .arg0("oneios-audio")
+            .args(["stand-in", service, &word])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut said = String::new();
+        if let Some(out) = child.stdout.take() {
+            let _ = BufReader::new(out).read_line(&mut said);
+        }
+        if said.trim_end() == "ok" {
+            all.push((service.to_owned(), child));
+            Ok(())
+        } else {
+            end(child);
+            Err(if said.is_empty() { "its process ended".to_owned() } else { said.trim_end().to_owned() })
+        }
+    }
+
+    fn end(mut child: Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// The process of a stand-in: `args` are its service and its answer.
+    pub fn stand_in(args: &[String]) -> i32 {
+        // SAFETY: closes what the helper's process left open (its socket): nothing of this one is above 2 yet.
+        unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) };
+        let served = match args {
+            [service, answer] => serve(service, answer.parse().ok()),
+            _ => Err("stand-in NAME unknown|NUMBER".to_owned()),
+        };
+        match served {
+            Ok(()) => println!("ok"),
+            Err(ref e) => println!("{e}"),
+        }
+        if served.is_err() {
+            return 1;
+        }
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        0
+    }
+
+    /// `says`: the number for every question, None: STATUS_UNKNOWN_TRANSACTION.
+    fn serve(service: &str, says: Option<i32>) -> Result<(), String> {
+        type OnCreate = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+        type OnDestroy = unsafe extern "C" fn(*mut c_void);
+        type OnTransact = unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void) -> i32;
+        type ClassDefine = unsafe extern "C" fn(*const c_char, OnCreate, OnDestroy, OnTransact) -> *mut c_void;
+        type NoHeader = unsafe extern "C" fn(*mut c_void);
+        type BinderNew = unsafe extern "C" fn(*const c_void, *mut c_void) -> *mut c_void;
+        type AddService = unsafe extern "C" fn(*mut c_void, *const c_char) -> i32;
+        type WriteInt32 = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+        const UNKNOWN_TRANSACTION: i32 = -libc::EBADMSG;
+        /// AParcel_writeInt32 and the number.
+        static SAYS: OnceLock<(WriteInt32, i32)> = OnceLock::new();
+
+        unsafe extern "C" fn on_create(args: *mut c_void) -> *mut c_void {
+            args
+        }
+        unsafe extern "C" fn on_destroy(_: *mut c_void) {}
+        unsafe extern "C" fn on_transact(_: *mut c_void, _: u32, _: *const c_void, out: *mut c_void) -> i32 {
+            let Some(&(write, number)) = SAYS.get() else { return UNKNOWN_TRANSACTION };
+            // SAFETY: the reply that binder gave us. First the header of a call without an exception.
+            unsafe {
+                if write(out, 0) != 0 || write(out, number) != 0 {
+                    return UNKNOWN_TRANSACTION;
+                }
+            }
+            0
+        }
+
+        let name = CString::new(service).map_err(|e| e.to_string())?;
+        let (check, _) = service_check().ok_or("no service manager")?;
+        let need = |symbol: &CStr| match binder_ndk(symbol) {
+            0 => Err(format!("this Android has no {}", symbol.to_string_lossy())),
+            f => Ok(f),
+        };
+        let (define, new, add) =
+            (need(c"AIBinder_Class_define")?, need(c"AIBinder_new")?, need(c"AServiceManager_addService")?);
+        let (pool_max, pool_start) =
+            (need(c"ABinderProcess_setThreadPoolMaxThreadCount")?, need(c"ABinderProcess_startThreadPool")?);
+        // SAFETY: libbinder_ndk's functions by their signatures in binder_ibinder.h, binder_manager.h,
+        // binder_parcel.h and binder_process.h; valid C strings; the binder lives as long as this process.
+        unsafe {
+            if !check(name.as_ptr()).is_null() {
+                return Err("the service is there".to_owned());
+            }
+            let class =
+                std::mem::transmute::<usize, ClassDefine>(define)(name.as_ptr(), on_create, on_destroy, on_transact);
+            if class.is_null() {
+                return Err("no binder class".to_owned());
+            }
+            if let Some(number) = says {
+                // Without the name of its interface a question is refused before it gets here, unless this is off.
+                let no_header = need(c"AIBinder_Class_disableInterfaceTokenHeader")?;
+                std::mem::transmute::<usize, NoHeader>(no_header)(class);
+                let write = std::mem::transmute::<usize, WriteInt32>(need(c"AParcel_writeInt32")?);
+                let _ = SAYS.set((write, number));
+            }
+            let binder = std::mem::transmute::<usize, BinderNew>(new)(class, std::ptr::null_mut());
+            if binder.is_null() {
+                return Err("no binder".to_owned());
+            }
+            std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> bool>(pool_max)(1);
+            std::mem::transmute::<usize, unsafe extern "C" fn()>(pool_start)();
+            match std::mem::transmute::<usize, AddService>(add)(binder, name.as_ptr()) {
+                0 => Ok(()),
+                rc => Err(format!("servicemanager says {rc}")),
+            }
+        }
+    }
+
+    /// Whether a process has to do with sound: Android's audio service, the audio HAL or this helper.
+    fn of_sound(pid: u32) -> bool {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.windows(5).any(|w| w == b"audio"))
     }
 
     // ---- libaudioclient's AudioSystem (fix-audio-volume) -------------------------------------------------------
@@ -407,6 +548,24 @@ mod ndk {
             }
             Some(AudioServices { flinger: there[0], policy: there[1], aaudio: there[2] })
         }
+        fn services_waited_for(&self, since: SystemTime) -> Vec<String> {
+            let since = since.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let since = format!("{}.{:03}", since.as_secs(), since.subsec_millis());
+            let log = Command::new("/system/bin/timeout")
+                .args(["3", "/system/bin/logcat", "-d", "-b", "main,system", "-v", "threadtime", "-T", &since])
+                .stdin(Stdio::null())
+                .output();
+            match log {
+                Ok(log) => services_waited_for(&String::from_utf8_lossy(&log.stdout), of_sound),
+                Err(e) => {
+                    eprintln!("oneios-audio: no logcat: {e}");
+                    Vec::new()
+                }
+            }
+        }
+        fn stand_in(&self, service: &str, answer: Option<Answer>) -> Result<(), String> {
+            put_stand_in(service, answer)
+        }
         fn set_speaker_index_only(&self, index: i32) -> i32 {
             let v = volume();
             // No live mute getter once One UI stops. Even a compatibility overload on
@@ -434,7 +593,10 @@ mod ndk {
 #[cfg(target_os = "android")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    std::process::exit(onebridges::audio::aaudio_helper::main_with(&args, std::sync::Arc::new(ndk::Ndk)));
+    std::process::exit(match args.get(1).map(String::as_str) {
+        Some("stand-in") => ndk::stand_in(&args[2..]),
+        _ => onebridges::audio::aaudio_helper::main_with(&args, std::sync::Arc::new(ndk::Ndk)),
+    });
 }
 
 #[cfg(not(target_os = "android"))]

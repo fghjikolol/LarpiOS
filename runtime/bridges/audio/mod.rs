@@ -6,9 +6,11 @@
 pub mod agm;
 pub mod backend; // audio/backend.c
 mod idle;
+mod mic_rehearsal;
 pub mod proto; // audio/audio_proto.h
 
 pub use backend::{AudioBackend, AudioHelper, NativeSpeaker, NullAudio, RejectSummary, RejectTally};
+pub use mic_rehearsal::{services_waited_for, Answer};
 pub mod aaudio_helper; // audio/aaudio_helper.c: the helper's logic, AAudio behind a trait (the bin: oneios_audio.rs)
 
 #[cfg(test)]

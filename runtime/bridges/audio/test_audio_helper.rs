@@ -3153,3 +3153,89 @@ fn a_slow_open_is_taken_when_it_returns_and_a_final_failure_only_counts_periods(
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }
+
+/// ONEIOS_AUDIO_MIC_REHEARSE=1: a microphone whose start takes seconds, for a reason that Android's log does not name,
+/// is started before iOS asks and runs on. iOS's START then needs no requestStart.
+#[test]
+fn mic_native_rehearsal_pays_a_slow_start_before_ios_asks() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::{Duration, Instant};
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_MIC_REHEARSE", "1");
+    for early in [false, true] {
+        let (starting, start_reached) = mpsc::channel();
+        let (release_start, start_gate) = mpsc::channel();
+        let knobs = Knobs {
+            hal: Hal::MmapExclusive,
+            mic_starting: Some(starting),
+            mic_start_gate: Some(start_gate),
+            ..Knobs::base()
+        };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up_mic_linger(&fake, "0", "60");
+        let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+        start_reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        if early {
+            backend.start(false, RATE, 1).unwrap(); // iOS asks while the start is still on its way
+        }
+        nap_s(1.1);
+        release_start.send(()).unwrap();
+        if !early {
+            assert!(wait_for(2.0, || run.helper.mic_lingering()), "the slow start is kept");
+            assert!(no_mic_pcm_for(run.guest.as_raw_fd(), 0.1), "nothing reaches iOS before its START");
+            backend.start(false, RATE, 1).unwrap();
+        }
+        let started = Instant::now();
+        assert_eq!(backend.read(&mut [0; 240]), 240);
+        assert!(started.elapsed() < Duration::from_millis(600), "first period after {:?}", started.elapsed());
+        {
+            let k = fake.k();
+            assert_eq!((k.in_opens, k.mic_starts), (1, 1), "early {early}");
+        }
+        backend.stop(false).unwrap();
+        assert!(wait_for(2.0, || run.helper.mic_lingering()));
+        let stream = fake.k().first_in.clone().unwrap();
+        drop(backend);
+        run.down();
+        assert!(stream.closed.load(Ordering::Acquire));
+    }
+    for name in ["ONEIOS_AUDIO_MIC_REHEARSE", "ONEIOS_AUDIO_LINGER_S", "ONEIOS_AUDIO_MIC_LINGER_S"] {
+        std::env::remove_var(name);
+    }
+}
+
+/// iOS's short START and STOP inside the rehearsal's slow start: the stream that nobody waits for any more is stopped
+/// or kept for the next START, never left running unread.
+#[test]
+fn mic_native_rehearsal_outlives_a_start_and_stop_of_ios() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::Duration;
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_MIC_REHEARSE", "1");
+    let (starting, start_reached) = mpsc::channel();
+    let (release_start, start_gate) = mpsc::channel();
+    let knobs = Knobs {
+        hal: Hal::MmapExclusive,
+        mic_starting: Some(starting),
+        mic_start_gate: Some(start_gate),
+        ..Knobs::base()
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up_mic_linger(&fake, "0", "60");
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+    start_reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    backend.start(false, RATE, 1).unwrap();
+    nap_s(1.1);
+    backend.stop(false).unwrap();
+    nap_s(0.1);
+    release_start.send(()).unwrap();
+    assert!(wait_for(2.0, || run.helper.mic_lingering()));
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(backend.read(&mut [0; 240]), 240);
+    assert_eq!(fake.k().mic_starts, 1);
+    drop(backend);
+    run.down();
+    for name in ["ONEIOS_AUDIO_MIC_REHEARSE", "ONEIOS_AUDIO_LINGER_S", "ONEIOS_AUDIO_MIC_LINGER_S"] {
+        std::env::remove_var(name);
+    }
+}
