@@ -12,6 +12,12 @@ const DEFER_ALWAYS: u32 = 16;
 const SECOND: i64 = 1_000_000_000;
 const CONTROL_BUFFER_MAX: u64 = 65_536;
 pub(crate) const GET_PRIORITY_LIST: u32 = 1;
+const SET_HIGH_WATER_MARK: u32 = 5;
+const SET_TASK_LIMIT: u32 = 6;
+const SET_MEMLIMIT: u32 = 7;
+const GET_MEMLIMIT: u32 = 8;
+/// The commands about a process's memory limit.
+pub(crate) const MEMLIMIT: core::ops::RangeInclusive<u32> = SET_HIGH_WATER_MARK..=GET_MEMLIMIT;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -102,9 +108,40 @@ pub(crate) fn dirty_control(pid: i32, flavor: c_int, value: u32) -> Sys {
     }
 }
 
+/// A process's memory limits as RunningBoard set them, active and inactive: MiB (0 or less: the system-wide one) and
+/// whether passing it is fatal. They are kept for those who ask; iKernel ends nobody for passing one.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Limits {
+    active: (i32, bool),
+    inactive: (i32, bool),
+}
+
+impl Limits {
+    const FATAL: u32 = 1;
+
+    /// XNU's memorystatus_memlimit_properties_t: two limits, each with its attributes.
+    fn from_properties(blob: &[u8; 16]) -> Self {
+        let limit = |at: usize| (i32_at(blob, at), i32_at(blob, at + 4) as u32 & Self::FATAL != 0);
+        Self { active: limit(0), inactive: limit(8) }
+    }
+
+    /// The same for an answer. Nobody is without a limit: XNU names the system-wide one, which is always fatal.
+    fn properties(self, system: i32) -> [u8; 16] {
+        let mut blob = [0; 16];
+        for (at, (mb, fatal)) in [(0, self.active), (8, self.inactive)] {
+            let shown = if mb > 0 { mb } else { system };
+            blob[at..at + 4].copy_from_slice(&shown.to_ne_bytes());
+            blob[at + 4..at + 8].copy_from_slice(&u32::from(fatal || shown == system).to_ne_bytes());
+        }
+        blob
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
 pub(super) struct Status {
+    limits: Limits,
     user_data: u64,
     idle_since: i64,
     priority_started: u64,
@@ -279,7 +316,7 @@ impl PriorityEntry {
             pid: p.pid,
             priority,
             user_data: status.user_data,
-            limit,
+            limit: if status.limits.active.0 > 0 { status.limits.active.0 } else { limit },
             state,
             started: status.priority_started,
             idle_head: status.head && priority == 0,
@@ -361,6 +398,56 @@ fn priority_list(t: *mut Table, pid: i32, addr: u64, len: u64) -> Sys {
     Sys::ok(size as u64)
 }
 
+/// JavaScriptCore sizes its heap, WebKit its caches and WebAssembly its memories by GET_MEMLIMIT's answer. Told "done"
+/// without one, they took what was in their buffer, zero or so, and every web page collected garbage as if the phone
+/// had 128 MB (iDroid #5436).
+fn memory_limit(t: *mut Table, cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sys {
+    if cmd != GET_MEMLIMIT && pid == 1 {
+        return Sys::fail(d::EPERM_);
+    }
+    let mut blob = [0; 16];
+    let sized = match cmd {
+        // The second form adds what a debug kernel gives on top.
+        GET_MEMLIMIT => addr != 0 && matches!(len, 16 | 24),
+        SET_MEMLIMIT => addr != 0 && len == 16,
+        _ => addr == 0 && len == 0,
+    };
+    if pid == 0 || !sized {
+        return Sys::fail(d::EINVAL_);
+    }
+    if cmd == SET_MEMLIMIT && !trap::copy_in(blob.as_mut_ptr().cast(), addr, blob.len()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let limits = {
+        // SAFETY: the lock covers the lookup and the update.
+        unsafe {
+            let _hold = shm::Hold::new(&(*t).lock);
+            let p = by_pid(t, pid);
+            if p.is_null() || (*p).exited {
+                return Sys::fail(d::ESRCH_);
+            }
+            let limits = &mut (*p).memstat.limits;
+            match cmd {
+                SET_MEMLIMIT => *limits = Limits::from_properties(&blob),
+                SET_HIGH_WATER_MARK | SET_TASK_LIMIT => {
+                    let one = (flags as i32, cmd == SET_TASK_LIMIT);
+                    *limits = Limits { active: one, inactive: one };
+                }
+                _ => {}
+            }
+            *limits
+        }
+    };
+    if cmd == GET_MEMLIMIT {
+        let mut answer = [0; 24];
+        answer[..16].copy_from_slice(&limits.properties(crate::mig::default_task_limit_mb() as i32));
+        if !trap::copy_out(addr, answer.as_ptr().cast(), len as usize) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }
+    Sys::ok(0)
+}
+
 pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sys {
     let t = table_ptr();
     // SAFETY: inspect the caller under the process lock, copy guest buffers outside it.
@@ -372,6 +459,9 @@ pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sy
     }
     if cmd == GET_PRIORITY_LIST {
         return priority_list(t, pid, addr, len);
+    }
+    if MEMLIMIT.contains(&cmd) {
+        return memory_limit(t, cmd, pid, flags, addr, len);
     }
     let mut single = [0; 16];
     let mut group = Vec::new();
@@ -711,6 +801,66 @@ mod tests {
             assert_eq!(request(0, 0, 0), Sys::fail(d::EPERM_));
             (*self_ptr()).memorystatus_entitled = true;
             assert_eq!(request(30, addr, 24), Sys::ok(24));
+            libc::munmap(page as *mut c_void, vm::kPage as usize);
+        }
+    }
+
+    #[test]
+    fn a_process_is_told_its_memory_limit() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(27);
+        let page = vm::test_guest_page();
+        let buffer = page as *mut [i32; 7];
+        let call = |cmd: u32, pid: i32, flags: i32, addr, len| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            let args = [u64::from(cmd), pid as u64, flags as u64, addr, len];
+            crate::bsd::bsd(&mut ctx, crate::gen::B_memorystatus_control, &args)
+        };
+        let system = crate::mig::default_task_limit_mb() as i32;
+        // SAFETY: this test owns the guest page and the process table.
+        unsafe {
+            let get = |len| {
+                *buffer = [-7; 7];
+                (call(8, 27, 0, page, len), *buffer)
+            };
+            let set = |limits: [i32; 4]| {
+                *buffer.cast() = limits;
+                call(7, 27, 0, page, 16)
+            };
+            // JavaScriptCore asks with its own pid. Nothing was set: the system-wide limit, which is fatal.
+            assert_eq!(get(16), (Sys::ok(0), [system, 1, system, 1, -7, -7, -7]));
+            assert_eq!(get(24), (Sys::ok(0), [system, 1, system, 1, 0, 0, -7]));
+            assert_eq!(get(12), (Sys::fail(d::EINVAL_), [-7; 7]));
+            // RunningBoard's for the process.
+            assert_eq!(set([500, 0, 200, 1]), Sys::ok(0));
+            assert_eq!(get(16).1[..4], [500, 0, 200, 1]);
+            assert_eq!(call(1, 27, 0, page, 24), Sys::ok(24));
+            assert_eq!((*buffer)[4], 500, "the priority list names it too");
+            assert_eq!(set([system, 0, -1, 0]), Sys::ok(0));
+            assert_eq!(get(16).1[..4], [system, 1, system, 1]);
+            for (cmd, fatal) in [(5, 0), (6, 1)] {
+                assert_eq!(call(cmd, 27, 300, 0, 0), Sys::ok(0));
+                assert_eq!(get(16).1[..4], [300, fatal, 300, fatal]);
+            }
+            for (cmd, pid, addr, len, error) in [
+                (8, 0, page, 16, d::EINVAL_),
+                (8, 99, page, 16, d::ESRCH_),
+                (8, 27, u64::MAX, 16, d::EFAULT_),
+                (8, 27, 0, 16, d::EINVAL_),
+                (7, 27, page, 24, d::EINVAL_),
+                (7, 27, u64::MAX, 16, d::EFAULT_),
+                (7, 1, page, 16, d::EPERM_),
+                (6, 27, page, 16, d::EINVAL_),
+            ] {
+                assert_eq!(call(cmd, pid, 0, addr, len), Sys::fail(error), "{cmd} of {pid}, {len} bytes");
+            }
+            assert_eq!(get(16).1[..4], [300, 1, 300, 1]);
+            // A program without the entitlement is refused, as on an iPhone: JavaScriptCore then takes 840 MB.
+            (*self_ptr()).cred.euid = 501;
+            assert_eq!(get(16), (Sys::fail(d::EPERM_), [-7; 7]));
+            (*self_ptr()).memorystatus_entitled = true;
+            assert_eq!(get(16).0, Sys::ok(0));
             libc::munmap(page as *mut c_void, vm::kPage as usize);
         }
     }

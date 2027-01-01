@@ -925,7 +925,10 @@ const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
 pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
-        B_memorystatus_control if matches!(a[0] as u32, proc::MEMORYSTATUS_GET_PRIORITY_LIST | 2 | 14..=17 | 100) => {
+        B_memorystatus_control
+            if matches!(a[0] as u32, proc::MEMORYSTATUS_GET_PRIORITY_LIST | 2 | 14..=17 | 100)
+                || proc::MEMORYSTATUS_MEMLIMIT.contains(&(a[0] as u32)) =>
+        {
             proc::memorystatus_control(a[0] as u32, a[1] as i32, a[2] as u32, a[3], a[4])
         }
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {

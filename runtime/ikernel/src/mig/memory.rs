@@ -13,7 +13,24 @@ struct Usage {
     virtual_size: u64,
     rss: u64,
     peak: u64,
+    /// The task's own (anonymous) resident pages, and those of the files it maps: the shared cache is resident in
+    /// every process.
+    own: u64,
+    file: u64,
+    /// Its own pages, resident or in swap.
+    footprint: u64,
     remaining: u64,
+}
+
+impl Usage {
+    /// The resident set taken apart as Darwin does (iDroid #5575). A kernel that does not split it: all its own.
+    fn split(mut self, anon: Option<u64>, file: Option<u64>, swap: Option<u64>) -> Self {
+        (self.own, self.file, self.footprint) = match anon {
+            Some(own) => (own, file.unwrap_or(0), own.saturating_add(swap.unwrap_or(0))),
+            None => (self.rss, 0, self.rss),
+        };
+        self
+    }
 }
 
 fn task_limit_bytes(total: u64) -> u64 {
@@ -138,7 +155,8 @@ fn available_bytes() -> u64 {
     }
 }
 
-fn sample(host_pid: i32) -> Option<Usage> {
+/// What procfs says about a process, without its budget.
+fn counts(host_pid: i32) -> Option<Usage> {
     let mut path = [0u8; 48];
     let mut buf = [0; 2048];
     let mut read = |file: &CStr, buf: &mut [u8]| {
@@ -152,6 +170,8 @@ fn sample(host_pid: i32) -> Option<Usage> {
     let status = &buf[..n];
     let mut size = kb_field(status, b"VmSize:").unwrap_or(0);
     let peak = kb_field(status, b"VmHWM:").unwrap_or(0);
+    let field = |key: &[u8]| kb_field(status, key);
+    let (anon, file, swap) = (field(b"RssAnon:"), field(b"RssFile:"), field(b"VmSwap:"));
     let rss = if let Some(bytes) = kb_field(status, b"VmRSS:") {
         bytes
     } else {
@@ -163,12 +183,27 @@ fn sample(host_pid: i32) -> Option<Usage> {
         fields.next()?.parse::<u64>().ok()?.checked_mul(page)?
     };
     // Remote host VmSize includes the full PROT_NONE guest reservation.
-    Some(Usage {
-        virtual_size: size.saturating_sub(vm::kGuestHi - vm::kGuestLo).max(rss),
-        rss,
-        peak: peak.max(rss),
-        remaining: remaining(bsd_sysctl::memsize().max(0) as u64, rss, available_bytes(), vm::return_reserve()),
-    })
+    Some(
+        Usage {
+            virtual_size: size.saturating_sub(vm::kGuestHi - vm::kGuestLo).max(rss),
+            rss,
+            peak: peak.max(rss),
+            ..Usage::default()
+        }
+        .split(anon, file, swap),
+    )
+}
+
+fn sample(host_pid: i32) -> Option<Usage> {
+    let mut usage = counts(host_pid)?;
+    let total = bsd_sysctl::memsize().max(0) as u64;
+    usage.remaining = remaining(total, usage.rss, available_bytes(), vm::return_reserve());
+    Some(usage)
+}
+
+/// What Darwin calls the footprint of the process with this host pid.
+pub(crate) fn footprint_of(host_pid: i32) -> u64 {
+    counts(host_pid).map_or(0, |usage| usage.footprint)
 }
 
 thread_local! {
@@ -273,12 +308,15 @@ fn pack(flavor: i32, usage: Usage, times: [i32; 4], out: &mut [i32]) -> u32 {
             w[3] = vm::kPage as i32;
             put(&mut w, 4, usage.rss);
             put(&mut w, 6, usage.peak);
-            put(&mut w, 12, usage.rss); // internal
-            put(&mut w, 14, usage.peak);
-            put(&mut w, 36, usage.rss); // phys_footprint
+            // Only the resident peak is known over time. No peak is below the value it is of.
+            put(&mut w, 12, usage.own); // internal
+            put(&mut w, 14, usage.peak.max(usage.own));
+            put(&mut w, 16, usage.file); // external
+            put(&mut w, 18, usage.file);
+            put(&mut w, 36, usage.footprint); // phys_footprint
             put(&mut w, 38, vm::kGuestLo);
             put(&mut w, 40, vm::kGuestHi);
-            put(&mut w, 42, usage.peak); // ledger_phys_footprint_peak
+            put(&mut w, 42, usage.peak.max(usage.footprint)); // ledger_phys_footprint_peak
             put(&mut w, 84, usage.remaining);
             93
         }
@@ -327,7 +365,14 @@ mod tests {
 
     #[test]
     fn basic_and_vm_info_respect_packed_offsets_and_short_counts() {
-        let u = Usage { virtual_size: 10 << 30, rss: (5 << 30) + 42, peak: 6 << 30, remaining: (4 << 30) + 3 };
+        let u = Usage {
+            virtual_size: 10 << 30,
+            rss: (5 << 30) + 42,
+            peak: 6 << 30,
+            remaining: (4 << 30) + 3,
+            ..Usage::default()
+        }
+        .split(Some((1 << 30) + 7), Some(4 << 30), Some(6 << 30));
         for (flavor, len) in [(4, 8), (5, 10), (18, 10), (20, 12), (22, 93), (23, 93)] {
             let mut out = [-1; 96];
             assert_eq!(pack(flavor, u, [1, 2, 3, 4], &mut out), len);
@@ -338,7 +383,10 @@ mod tests {
                 20 => assert_eq!((value(&out, 0), value(&out, 2), value(&out, 4)), (u.virtual_size, u.rss, u.peak)),
                 _ => {
                     assert_eq!(out[3], vm::kPage as i32);
-                    assert_eq!((value(&out, 36), value(&out, 42), value(&out, 84)), (u.rss, u.peak, u.remaining));
+                    assert_eq!((value(&out, 4), value(&out, 6), value(&out, 84)), (u.rss, u.peak, u.remaining));
+                    assert_eq!([12, 14, 16, 18].map(|i| value(&out, i)), [u.own, u.peak, u.file, u.file]);
+                    // Its own pages, resident and swapped. No peak is below its value.
+                    assert_eq!([36, 42].map(|i| value(&out, i)), [(7 << 30) + 7; 2]);
                     assert_eq!((value(&out, 38), value(&out, 40)), (vm::kGuestLo, vm::kGuestHi));
                 }
             }
@@ -356,6 +404,20 @@ mod tests {
         assert!(usage.rss > 0 && usage.peak >= usage.rss && usage.virtual_size >= usage.rss);
         assert_eq!(super::super::task_info(ipc::current_task(), 22, &mut out, 128), 93);
         assert_eq!(value(&out, 84), self_limit_bytes_remaining());
-        assert_eq!(value(&out, 36), value(&out, 4));
+        let [resident, own, file, footprint] = [4, 12, 16, 36].map(|i| value(&out, i));
+        assert!(own > 0 && own + file <= resident && footprint >= own, "{own} + {file} of {resident}, {footprint}");
+        // SAFETY: getpid has no precondition.
+        assert!(footprint_of(unsafe { libc::getpid() }) > 0);
+    }
+
+    #[test]
+    fn a_footprint_is_the_tasks_own_pages_and_not_the_shared_cache() {
+        let usage = Usage { rss: 812, peak: 812, ..Usage::default() };
+        let app = usage.split(Some(12), Some(800), Some(2));
+        assert_eq!((app.own, app.file, app.footprint), (12, 800, 14));
+        // No swap line, and a kernel that does not say which pages are whose.
+        assert_eq!(usage.split(Some(12), None, None).footprint, 12);
+        let whole = usage.split(None, Some(800), Some(2));
+        assert_eq!((whole.own, whole.file, whole.footprint), (812, 0, 812));
     }
 }

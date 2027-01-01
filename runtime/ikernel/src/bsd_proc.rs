@@ -761,6 +761,7 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                 usage[3] = stat.system;
                 usage[6] = u64::from(stat.pageins);
                 usage[8] = stat.resident;
+                usage[9] = crate::mig::footprint_of(host);
                 if flavor >= 3 {
                     usage[20] = stat.user.saturating_add(stat.system);
                 }

@@ -25,6 +25,17 @@ uses: #5366, #5372, #5381, #5382, #5402, #5443, #5478, #5504, #5522, #5787, #578
 is which, what had to be adapted and the test results are in
 [its README](../../userland/metal/ikernel-patches/tuned/README.md).
 
+## Taken over later: faults that a phone showed
+
+The owner of a base Galaxy S25 reported on 2027-01-01 that the processor is busy and the memory full while iOS does
+little, that videos in Safari and Reddit hang, and more ([s25.md](../s25.md#base-s25-what-was-reported-on-2027-01-01)). These
+changes of iDroid answer faults that iKernel had as well. Every phone gets them.
+
+| Upstream | Change | OneiOS |
+|---|---|---|
+| [`33f6a01d`](https://github.com/tiann/iDroid/commit/33f6a01d93d4b65697fae8eb4c17a75246f80217) [#5436](https://github.com/tiann/iDroid/pull/5436) | answer how much memory a process may use | `proc/memory.rs`, `memory_limit`. `memorystatus_control`'s question for a process's limit was answered with success and an untouched buffer. JavaScriptCore took what was in it, 128 MB in iDroid's tries, and collected garbage all the time. Now the limit RunningBoard set, else the system-wide one |
+| [`da0407b6`](https://github.com/tiann/iDroid/commit/da0407b694b9131b84bc3bf3307aeb3324310d93) [#5575](https://github.com/tiann/iDroid/pull/5575) | a task's footprint is its own pages, not the pages it shares | `mig/memory.rs`, `Usage::split`. `TASK_VM_INFO` counted the shared cache, resident in every process, as the program's own. WebKit weighs its garbage by that number too. `proc_pid_rusage` now has the same footprint; it was zero |
+
 ## Already here, or no gain on this phone
 
 | Upstream | Change | OneiOS |

@@ -32,6 +32,7 @@ mod retention;
 mod spawn;
 pub(crate) use memory::{
     control as memorystatus_control, dirty_control, GET_PRIORITY_LIST as MEMORYSTATUS_GET_PRIORITY_LIST,
+    MEMLIMIT as MEMORYSTATUS_MEMLIMIT,
 };
 
 const kMaxProcs: usize = 512;
