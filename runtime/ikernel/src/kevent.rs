@@ -1033,6 +1033,18 @@ fn unwatch_edge(i: c_int) {
     k.watch_token = 0;
 }
 
+/// Whether a pending error means that the socket is done. Not for a datagram socket: a port found closed, or a moment
+/// without a route, is an error that the next call takes (XNU's filt_soread_common, "temporary udp error"), and the
+/// next datagram arrives as ever. Network.framework was told of a disconnect and gave a QUIC connection up for good
+/// (iDroid #5546).
+fn error_is_the_end(fd: c_int) -> bool {
+    let mut ty: c_int = 0;
+    let mut len = core::mem::size_of::<c_int>() as libc::socklen_t;
+    // SAFETY: the option and its length are writable locals.
+    let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut ty).cast(), &mut len) };
+    rc != 0 || matches!(ty, libc::SOCK_STREAM | libc::SOCK_SEQPACKET)
+}
+
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 const kNetworkEvent: u64 = 1u64 << 62;
 
@@ -1084,7 +1096,9 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                     // A FIN can arrive with unread response data. Keep the connection usable in the
                     // reverse direction and leave any pending SO_ERROR for the guest to consume.
                     let previous = k.sock_state;
-                    if events & errhup != 0 {
+                    if events & libc::EPOLLHUP as u32 != 0
+                        || (events & libc::EPOLLERR as u32 != 0 && error_is_the_end(fd))
+                    {
                         k.sock_state = NOTE_DISCONNECTED | NOTE_READCLOSED | NOTE_WRITECLOSED;
                     } else {
                         k.sock_state |= NOTE_CONNECTED;
@@ -1093,7 +1107,9 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                         }
                     }
                     if k.sock_state & !previous & k.kev.fflags == 0 {
-                        let mask = epoll_events(k);
+                        // epoll repeats a datagram socket's error until the guest takes it: not armed again before the
+                        // guest changes the filter.
+                        let mask = if events & libc::EPOLLERR as u32 != 0 { 0 } else { epoll_events(k) };
                         k.in_epoll = mask != 0;
                         remaining |= mask;
                         continue;
@@ -5382,6 +5398,59 @@ pub(crate) mod tests {
         client.shutdown(std::net::Shutdown::Write).unwrap();
         sock_event(kq, &[], Some((0x1006, 2)));
         sock_event(kq, &[], None);
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn sock_error_of_a_datagram_is_no_disconnect_and_keeps_nobody_busy() {
+        use std::net::UdpSocket;
+        use std::os::fd::AsRawFd;
+        test_ensure_epoll();
+        let kq = kqueue_create().v0 as c_int;
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        drop(peer); // the port is closed now
+        let fd = socket.as_raw_fd();
+        socket_connecting(fd);
+        const ALL: u32 = NOTE_CONNECTED | NOTE_DISCONNECTED | NOTE_READCLOSED | NOTE_WRITECLOSED;
+        sock_event(kq, &[sock_watch(fd, ALL)], Some((NOTE_CONNECTED, 1)));
+        socket.send(b"a").unwrap();
+        let r = kevent_call(kq, &[], &mut [Kev::ZERO], 300);
+        assert_eq!((r.err, r.v0), (0, 0), "a closed port does not disconnect it");
+        {
+            kev_hold!();
+            let mut watches = (0..st().knote_end).map(kn).filter(|k| k.used && k.kev.ident == fd as u64);
+            assert!(watches.all(|k| !k.in_epoll), "epoll would tell of the pending error again and again");
+        }
+        assert_eq!(socket.recv(&mut [0; 8]).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        // Set anew, the filter still tells of an end that comes later.
+        sock_event(kq, &[sock_watch(fd, ALL)], None);
+        // SAFETY: our own socket.
+        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+        sock_event(kq, &[], Some((ALL & !NOTE_CONNECTED, 2)));
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn sock_reset_of_a_stream_is_a_disconnect() {
+        use std::os::fd::AsRawFd;
+        let (kq, client, server) = sock_pair();
+        let fd = client.as_raw_fd();
+        socket_connecting(fd);
+        sock_event(kq, &[sock_watch(fd, NOTE_DISCONNECTED)], None);
+        let reset = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: a local option.
+        unsafe {
+            let size = core::mem::size_of_val(&reset) as u32;
+            libc::setsockopt(server.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const reset).cast(), size);
+        }
+        drop(server);
+        sock_event(kq, &[], Some((NOTE_DISCONNECTED, 2)));
         assert_eq!(fd_closed(fd), 0);
         assert_eq!(fd_closed(kq), 0);
         unsafe { libc::close(kq) };
