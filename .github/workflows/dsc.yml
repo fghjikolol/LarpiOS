@@ -1,0 +1,42 @@
+# How iOS 27 treats an assertion that names no display: three functions of its display service are read. Nothing is kept.
+name: dsc look
+on:
+  push:
+    branches: ['look-dsc*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  read:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - name: Get the tool
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
+          df -h / | tail -1
+          brew install blacktop/tap/ipsw 2>&1 | tail -3
+          ipsw version
+      - name: Get iOS 27.1's shared cache
+        run: |
+          cd "$RUNNER_TEMP"
+          ipsw download ipsw --device iPhone18,2 --build 24B156 --dyld --dyld-arch arm64e --confirm --flat 2>&1 | tail -15 ||
+            ipsw download appledb --os iOS --device iPhone18,2 --build 24B156 --urls 2>&1 | tail -5
+          find . -name 'dyld_shared_cache*' -maxdepth 4 | head -5
+          df -h / | tail -1
+      - name: Read
+        run: |
+          cd "$RUNNER_TEMP"
+          dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
+          for f in '-[BLSAssertionDescriptor canAcquireForDisplay:]' \
+            '-[BLSHBacklightTransitionStateMachine lock_displayModeForBacklightState:]'; do
+            echo "===== $f"
+            ipsw dyld disass "$dsc" --symbol "$f" --quiet --no-color 2>&1 | cut -c1-170 | head -130
+          done
+          echo "===== who asks"
+          ipsw dyld xref "$dsc" --image BacklightServicesHost "$(ipsw dyld symaddr "$dsc" --image BacklightServicesHost '_objc_msgSend$canAcquireForDisplay:' 2>/dev/null | grep -oE '0x[0-9a-fA-F]+' | head -1)" 2>&1 | cut -c1-200 | head
