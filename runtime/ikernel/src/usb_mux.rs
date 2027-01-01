@@ -214,9 +214,11 @@ pub fn listening(fd: RawFd) {
         return;
     }
     if addr.port() == 62078 {
-        // First: xnuhost shows the iPhone to the PC once this port is there, with its ID as the USB serial number.
+        // First: xnuhost shows the iPhone to the PC once this port is there, with its ID as the USB serial number. In one
+        // step: launchd may listen on two addresses, and xnuhost be reading it since the first.
         if let Some(serial) = crate::iokit::usb_serial() {
-            let _ = fs::write(dir().join("udid"), serial);
+            let new = dir().join("udid.new");
+            let _ = fs::write(&new, serial).and_then(|()| fs::rename(new, dir().join("udid")));
         }
     }
     let _ = record(fd, addr);
