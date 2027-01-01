@@ -2693,8 +2693,8 @@ fn release_task(status: c_int) {
 /// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 /// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
 /// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-/// and non-core system daemons below 6%. WebKit helpers follow other extensions
-/// when the One UI reserve is at risk or pressure is severe. Core daemons (including iDroid's own installer and
+/// and non-core system daemons below 6%. WebKit helpers go last, when the One UI reserve is at risk or
+/// pressure is severe, and one whose page is in use only then. Core daemons (including iDroid's own installer and
 /// DNS daemons), active camera capture, and foreground apps are never shed.
 pub fn memorystatus_level() -> i32 {
     let t = table_ptr();
@@ -2928,17 +2928,37 @@ thread_local! {
 }
 
 // WebKit's WebContent, Network and GPU extensions can own a live page.
-// Prefer restartable extensions, but keep these helpers eligible whenever
-// available memory has fallen into the One UI return reserve (iDroid #1862).
+// Everything that launchd starts again unseen goes first, idle daemons
+// included, but keep these helpers eligible whenever available memory has
+// fallen into the One UI return reserve (iDroid #1862, #5781).
 fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
     pressure_tier_for(path, severe, reserve_at_risk, loader::is_macos())
+}
+
+const LAST_TIER: c_int = 2;
+
+fn webkit_helper(name: &[u8]) -> bool {
+    matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU")
+}
+
+/// A page that is looked at, or plays sound, keeps its helpers until memory is severely short: ended, the page loads
+/// anew and its video stops, and it takes the same memory again. RunningBoard gives the helpers the page's own place.
+fn page_in_use(path: &[u8], band: i16, severe: bool) -> bool {
+    const FOREGROUND_SUPPORT: i16 = 90;
+    !severe && band >= FOREGROUND_SUPPORT && path.rsplit(|&b| b == b'/').next().is_some_and(webkit_helper)
+}
+
+/// One look at the memory for each step: what the lower tiers gave back shows in the next second only. Not with
+/// almost nothing left.
+fn look_again_before(tier: c_int, killed: i32, pct: c_long) -> bool {
+    tier == LAST_TIER && killed > 0 && pct >= 3
 }
 
 fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool) -> Option<c_int> {
     if let Some(end) = find(path, b".appex/") {
         let name = path.rsplit(|b| *b == b'/').next()?;
-        if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
-            return (severe || reserve_at_risk).then_some(1);
+        if webkit_helper(name) {
+            return (severe || reserve_at_risk).then_some(LAST_TIER);
         }
         if !severe {
             let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
@@ -3051,6 +3071,9 @@ fn shed_under_pressure() {
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
                 let Some(tier) = pressure_tier(gp, severe, reserve_at_risk) else { continue };
+                if page_in_use(gp, reclaim_band(&*p), severe) {
+                    continue;
+                }
                 let mut v = Victim {
                     pid: (*p).pid,
                     host: (*p).host_pid,
@@ -3071,7 +3094,7 @@ fn shed_under_pressure() {
         order_victims(&mut victims);
         let mut history = SHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (tier, fallback) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
-            if killed >= budget {
+            if killed >= budget || look_again_before(tier, killed, pct) {
                 break;
             }
             if fallback && (!reserve_at_risk || severe) {
@@ -5738,9 +5761,16 @@ pub(crate) mod tests {
                 "/System/Library/ExtensionKit/Extensions/com.apple.WebKit.{helper}.appex/com.apple.WebKit.{helper}"
             );
             assert_eq!(pressure_tier(path.as_bytes(), false, false), None);
-            assert_eq!(pressure_tier(path.as_bytes(), false, true), Some(1));
-            assert_eq!(pressure_tier(path.as_bytes(), true, false), Some(1));
+            assert_eq!(pressure_tier(path.as_bytes(), false, true), Some(2));
+            assert_eq!(pressure_tier(path.as_bytes(), true, false), Some(2));
+            // The page on the screen, or one that plays sound, is not loaded anew for a little memory.
+            assert!(page_in_use(path.as_bytes(), 100, false) && page_in_use(path.as_bytes(), 120, false));
+            assert!(!page_in_use(path.as_bytes(), 30, false) && !page_in_use(path.as_bytes(), 100, true));
         }
+        assert!(!page_in_use(b"/Applications/Widget.appex/Widget", 100, false));
+        // The daemons' memory counts before a page goes, unless hardly any is left.
+        assert!(look_again_before(2, 1, 5) && !look_again_before(2, 0, 5) && !look_again_before(2, 1, 2));
+        assert!(!look_again_before(1, 8, 5) && !look_again_before(0, 8, 5));
         assert_eq!(pressure_tier(b"/Applications/Widget.appex/Widget", false, false), Some(0));
         assert_eq!(pressure_tier(b"/usr/libexec/cameracaptured", true, true), None);
         assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
