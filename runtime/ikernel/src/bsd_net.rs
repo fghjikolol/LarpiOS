@@ -34,6 +34,26 @@ pub(crate) fn policy_check_connected(fd: c_int) -> Result<(), c_int> {
     policy_session::check_connected(fd)
 }
 
+/// This process has asked for no signal from a socket (SO_NOSIGPIPE), as lockdownd and its services do: a PC ends a
+/// connection whenever it likes.
+static NO_SIGPIPE: AtomicBool = AtomicBool::new(false);
+
+/// write(2) and writev(2) on a socket of such a process: EPIPE, and nothing more. Linux has no such option, only a flag
+/// of its send calls. None: not such a process, or no socket.
+pub(crate) fn send_quietly(fd: c_int, vectors: &[iovec]) -> Option<ssize_t> {
+    if !NO_SIGPIPE.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the vectors were checked by the caller and live through the call.
+    unsafe {
+        let mut msg: msghdr = zeroed();
+        msg.msg_iov = vectors.as_ptr().cast_mut();
+        msg.msg_iovlen = vectors.len() as _;
+        let sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        (sent >= 0 || errno() != ENOTSOCK).then_some(sent)
+    }
+}
+
 const INTERFACE_INDEX: u32 = bsd_if::IFINDEX_WIFI;
 const CELL_INTERFACE_INDEX: u32 = bsd_if::IFINDEX_CELL;
 const IP_OUT_IF: c_int = 0x25e0;
@@ -4779,6 +4799,10 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
             return advisory_option(a, get);
         }
+        // SO_NOSIGPIPE: the send calls use MSG_NOSIGNAL always, write(2) from here on.
+        if !get && level == 0xffff && opt == 0x1022 && read_guest::<c_int>(a[3]).is_some_and(|on| on != 0) {
+            NO_SIGPIPE.store(true, Ordering::Relaxed);
+        }
         if domain == AF_UNIX && level == 0 && matches!(opt, 2 | 3) {
             return unix_peer::option(fd, a[3], a[4], get);
         }
@@ -4856,7 +4880,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 0x1024 if get => ioctl_query = Some(TIOCOUTQ as u32), // SO_NWRITE
                 0x1022 => {
                     if !get {
-                        return Sys::ok(0); // send uses MSG_NOSIGNAL
+                        return Sys::ok(0); // as noted above
                     }
                     nosigpipe = true;
                 }

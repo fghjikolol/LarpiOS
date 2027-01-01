@@ -2887,7 +2887,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 t[m] = 0;
                 logf!("  write fd %d: %s", fd, t.as_ptr().cast::<c_char>());
             }
-            let mut r = write(fd, gp(a[1]), a[2] as usize);
+            let mut r = bsd_net::send_quietly(fd, &[vector]).unwrap_or_else(|| write(fd, gp(a[1]), a[2] as usize));
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
                 r = write(fd, gp(a[1]), a[2] as usize);
             }
@@ -3006,7 +3006,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     logf!("  writev fd %d: %s", fd, t.as_ptr().cast::<c_char>());
                 }
             }
-            let mut r = writev(fd, vectors.as_ptr(), cnt);
+            let mut r = bsd_net::send_quietly(fd, &vectors).unwrap_or_else(|| writev(fd, vectors.as_ptr(), cnt));
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
                 r = writev(fd, vectors.as_ptr(), cnt);
             }
@@ -4568,6 +4568,57 @@ mod tests {
         }
         set(u64::MAX, 0);
         assert_eq!(bsd(&mut ctx, B_readv, &[fd, addr, 1]), Sys::ok(0));
+    }
+
+    #[test]
+    fn so_nosigpipe_holds_for_write_as_well() {
+        // The signal would end this process, and the option stays on in it: both in a child.
+        const CHILD: &str = "IKERNEL_NOSIGPIPE_CHILD";
+        let Some(asked) = std::env::var_os(CHILD) else {
+            for (asked, signal) in [("0", Some(SIGPIPE)), ("1", None)] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, asked)
+                    .status()
+                    .unwrap();
+                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), signal, "asked: {asked}");
+                assert!(signal.is_some() || status.success());
+            }
+            return;
+        };
+        let asked = asked == "1";
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        let mut pair = [0; 2];
+        // SAFETY: this process's own descriptors and a mapped page.
+        unsafe {
+            libc::signal(SIGPIPE, libc::SIG_DFL);
+            assert_eq!(libc::socketpair(AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()), 0);
+            if asked {
+                let (value, op) = (page + 64, [pair[0] as u64, 0xffff, 0x1022, page + 64, 4]);
+                assert!(bsd_sysctl::copy_out(value, ptr::from_ref(&1i32).cast(), 4));
+                assert_eq!(bsd(&mut ctx, B_setsockopt, &op), Sys::ok(0));
+            }
+            let vector = iovec { iov_base: (page as *mut c_void), iov_len: 3 };
+            assert!(bsd_sysctl::copy_out(page + 128, ptr::from_ref(&vector).cast(), size_of::<iovec>()));
+            let calls = [(B_write, [pair[0] as u64, page, 3]), (B_writev, [pair[0] as u64, page + 128, 1])];
+            for (call, arguments) in calls {
+                assert_eq!(bsd(&mut ctx, call, &arguments), Sys::ok(3), "a PC that listens");
+            }
+            let mut got = [0u8; 8];
+            assert_eq!(read(pair[1], got.as_mut_ptr().cast(), 8), 6);
+            close(pair[1]);
+            for (call, arguments) in calls {
+                assert_eq!(bsd(&mut ctx, call, &arguments), Sys::fail(d::EPIPE_), "a PC that is gone");
+            }
+            // A pipe and a file are written as ever.
+            let mut pipe = [0; 2];
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            for (call, arguments) in calls {
+                let arguments = [pipe[1] as u64, arguments[1], arguments[2]];
+                assert_eq!(bsd(&mut ctx, call, &arguments), Sys::ok(3));
+            }
+        }
     }
 
     #[test]
