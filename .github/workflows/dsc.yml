@@ -1,4 +1,5 @@
-# How iOS 27 treats an assertion that names no display: three functions of its display service are read. Nothing is kept.
+# Who decides in iOS 27.2.1 that Voice Memos records with four microphones. Names, addresses and a few lines of code
+# are read. Nothing is kept.
 name: dsc look
 on:
   push:
@@ -8,35 +9,77 @@ permissions:
 defaults:
   run:
     shell: bash
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
 jobs:
-  read:
+  cache:
     runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - name: Get the tool
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          df -h / | tail -1
           sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
-          df -h / | tail -1
           brew install blacktop/tap/ipsw 2>&1 | tail -3
-          ipsw version
-      - name: Get iOS 27.1's shared cache
+          df -h / | tail -1
+      - name: Get iOS 27.2.1's shared cache
         run: |
           cd "$RUNNER_TEMP"
-          ipsw download ipsw --device iPhone18,2 --build 24B156 --dyld --dyld-arch arm64e --confirm --flat 2>&1 | tail -15 ||
-            ipsw download appledb --os iOS --device iPhone18,2 --build 24B156 --urls 2>&1 | tail -5
-          find . -name 'dyld_shared_cache*' -maxdepth 4 | head -5
+          ipsw download ipsw --device iPhone18,2 --build 24B156 --dyld --dyld-arch arm64e --confirm --flat 2>&1 | tail -5
           df -h / | tail -1
       - name: Read
         run: |
           cd "$RUNNER_TEMP"
           dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
-          for f in '-[BLSAssertionDescriptor canAcquireForDisplay:]' \
-            '-[BLSHBacklightTransitionStateMachine lock_displayModeForBacklightState:]'; do
-            echo "===== $f"
-            ipsw dyld disass "$dsc" --symbol "$f" --quiet --no-color 2>&1 | cut -c1-170 | head -130
-          done
+          echo "===== the function"
+          ipsw dyld symaddr "$dsc" _RCSpatialAudioCaptureIsAvailable 2>&1 | head -5
+          echo "===== its code"
+          ipsw dyld disass "$dsc" --symbol _RCSpatialAudioCaptureIsAvailable --quiet --no-color 2>&1 | cut -c1-170 | head -60
+          echo "===== the key"
+          ipsw dyld str "$dsc" 'DeviceSupportsSpatialAudioCapture' 2>&1 | head -20
+  app:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - name: Get the tool
+        run: |
+          sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
+          brew install blacktop/tap/ipsw 2>&1 | tail -3
+          df -h / | tail -1
+      - name: Get the system volume
+        run: |
+          cd "$RUNNER_TEMP"
+          url=$(ipsw download ipsw --device iPhone18,2 --build 24B156 --urls 2>/dev/null | grep -Eo 'https://[^ ]+\.ipsw' | head -1)
+          echo "$url"
+          ipsw extract --dmg fs --remote "$url" --output fs 2>&1 | tail -5
+          find fs -type f | head; df -h / | tail -1
+      - name: Mount it
+        run: |
+          cd "$RUNNER_TEMP"
+          f=$(find fs -name '*.dmg*' -type f | head -1)
+          case "$f" in
+            *.aea) ipsw fw aea --output plain "$f" 2>&1 | tail -3; rm "$f"; f=$(find plain -name '*.dmg' -type f | head -1) ;;
+          esac
+          mkdir -p vol
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" "$f" 2>&1 | tail -3
+          ls vol | head -20
+          cp vol/Applications/VoiceMemos.app/VoiceMemos VoiceMemos
+          ls -l VoiceMemos
+      - name: Read
+        run: |
+          cd "$RUNNER_TEMP"
+          lipo -info VoiceMemos
+          shasum -a 256 VoiceMemos
+          echo "===== sections"
+          otool -l VoiceMemos | grep -A4 'sectname __\(text\|auth_stubs\|stubs\|auth_got\)' | grep -v segname
           echo "===== who asks"
-          ipsw dyld xref "$dsc" --image BacklightServicesHost "$(ipsw dyld symaddr "$dsc" --image BacklightServicesHost '_objc_msgSend$canAcquireForDisplay:' 2>/dev/null | grep -oE '0x[0-9a-fA-F]+' | head -1)" 2>&1 | cut -c1-200 | head
+          otool -tV VoiceMemos > text
+          grep -n 'RCSpatialAudioCaptureIsAvailable' text | head
+          grep -B4 -A3 'RCSpatialAudioCaptureIsAvailable' text | cut -c1-110 | head -60
+          echo "===== the words there"
+          for a in $(grep 'RCSpatialAudioCaptureIsAvailable' text | awk '{ print $1 }'); do
+            off=$(( 16#$a - 16#100000000 ))
+            echo "$a file $off"
+            xxd -e -g4 -c 32 -s $((off - 12)) -l 32 VoiceMemos
+          done
+          echo "===== other questions of the kind"
+          nm -u VoiceMemos 2>/dev/null | grep -i 'spatial\|RCIs\|MGGet\|Available' | head -20
