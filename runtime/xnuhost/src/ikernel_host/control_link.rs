@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde_json::json;
 use xh_core::{loge, logi};
 
+use super::awdl_link::{self, AirDrop};
 use super::pen_link::{self, PenButtonAction};
 use super::perf_mode::{self, PerfMode};
 
@@ -184,6 +185,7 @@ struct Snapshot<'a> {
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
+    airdrop: AirDrop,
     privacy_display: PrivacyDisplay,
     pen_button: PenButton,
     touch_rotate: TouchRotate,
@@ -200,6 +202,7 @@ struct SnapshotBody<'a> {
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
+    airdrop: AirDrop,
     privacy_display: &'a PrivacyDisplay,
     pen_button: &'a PenButton,
     touch_rotate: &'a TouchRotate,
@@ -1609,6 +1612,7 @@ fn monitor(
                     let pen_button = pen_button();
                     let touch_rotate = touch_rotate();
                     let perf_mode = perf_mode::report();
+                    let airdrop = awdl_link::airdrop();
                     let body = serde_json::to_vec(&SnapshotBody {
                         display: &reports.display,
                         thermal: &thermal,
@@ -1617,6 +1621,7 @@ fn monitor(
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
+                        airdrop,
                         privacy_display: &privacy_display,
                         pen_button: &pen_button,
                         touch_rotate: &touch_rotate,
@@ -1637,6 +1642,7 @@ fn monitor(
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
+                        airdrop,
                         privacy_display,
                         pen_button,
                         touch_rotate,
@@ -2326,6 +2332,7 @@ mod tests {
         );
         assert_eq!(saved["cpu"], serde_json::json!({"total_pct": null, "clusters": []}));
         assert_eq!(saved["busiest"], serde_json::json!([{"name": "backboardd", "core_pct": 62}]));
+        assert_eq!(saved["airdrop"], serde_json::json!({"radio": "unknown", "near": 0}));
         assert_eq!(saved["gpu"], serde_json::json!({"freq_mhz": null, "max_mhz": null, "busy_pct": null}));
         assert_eq!(saved["memory"], serde_json::json!({"used_mib": null, "total_mib": null, "swap_out_kib_s": null}));
         assert_eq!(

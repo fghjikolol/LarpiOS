@@ -2934,7 +2934,8 @@ false) is iOS's own Low Power Mode as its guest helper reports it: Cool while it
 `telemetry.json` publishes `perf_mode` (`available`, `mode`, `effective`, `low_power`, `nap_available`, `nap_minutes`).
 It publishes `busiest` too, a list of `name` and `core_pct` (percent of one core over the last half minute), on a phone whose
 row sets `ONEIOS_LOAD_DETAIL=1` ([load accounting](../runtime/bridges/thermal/README.md#load-accounting)). In `cpu`, a core
-that is offline counts as idle.
+that is offline counts as idle. `airdrop` has the state of [AirDrop's radio](airdrop.md#the-radios-state-in-ios) (`radio`:
+`unknown`, `none`, `off` or `on`; `near`: the devices in reach).
 The native control link also accepts `pen_button.request` (`action: pen_button`, required `mapping`
 one of `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`,
 `volume_down`, `mute`, optional `request_id`) and writes `pen_button.response.json` (`ok`, `mapping`,

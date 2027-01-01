@@ -116,6 +116,21 @@ firmware shows only as an `rx act` count that stays near zero.
 Host-tested only. It needs a new `xnuhost` and no image or settings change. On a phone, look for
 `awdl: the radio follows the whole sequence: N of 16 slots AWDL`, then a growing `rx act` in the `awdl: 60 s` line.
 
+### The radio's state in iOS
+
+Without the log nobody could tell a phone without the radio from one that hears nothing. The OneiOS app in iOS shows it under
+Hardware Bridges, "AirDrop Radio" (`airdrop` in `telemetry.json`: `radio`, `near`; `awdl_link.rs`):
+
+| It says | Meaning |
+|---|---|
+| Not in this phone's Android | no Wonder radio was found at the start: One UI before 8.5, or a build without it |
+| Off | iOS does not use AirDrop now, or Wi-Fi is off |
+| On, no device heard | the radio is open, and no Apple device's AWDL was heard in the last seconds |
+| On, 2 devices near | iOS has them as neighbors on `awdl0` |
+
+Open the share sheet of an iPhone, or a Mac's AirDrop window, beside the phone while looking: a device sends AWDL only while
+it looks for others or is looked for. The app reads the state every 15 s. Host-tested only.
+
 ### Listening on the station channel
 
 In [report 467](https://github.com/akshaynexus/OneiOS/issues/467), the S24 Ultra used Wi-Fi channel 44.

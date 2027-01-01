@@ -208,6 +208,17 @@ static NSString *oneios_pretty_bridge_state(NSString *key, NSString *raw) {
     return oneios_pretty_state(raw);
 }
 
+/* AirDrop needs a raw Wi-Fi radio of Android's beside the ordinary one; iOS turns it on while it looks for devices. */
+static NSString *oneios_airdrop_text(NSDictionary *airdrop) {
+    NSString *radio = as_string(airdrop[@"radio"]);
+    if ([radio isEqualToString:@"none"]) return @"Not in this phone's Android";
+    if ([radio isEqualToString:@"off"]) return @"Off";
+    if (![radio isEqualToString:@"on"]) return @"Unknown";
+    NSInteger near = as_number(airdrop[@"near"]).integerValue;
+    if (near <= 0) return @"On, no device heard";
+    return near == 1 ? @"On, 1 device near" : [NSString stringWithFormat:@"On, %ld devices near", (long)near];
+}
+
 /* -------------------------------------------------------------------------- */
 /* Host Control IPC: /private/var/oneios/run (fallback /private/var/run/oneios) */
 /* -------------------------------------------------------------------------- */
@@ -738,6 +749,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
             @[ @"baseband", @"Baseband", @"antenna.radiowaves.left.and.right.circle" ],
             @[ @"brightness", @"Brightness", @"sun.max.fill" ],
             @[ @"haptics", @"Haptics", @"waveform" ],
+            @[ @"airdrop", @"AirDrop Radio", @"dot.radiowaves.left.and.right" ],
         ];
     }
     return self;
@@ -1163,10 +1175,15 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         NSString *sym = def[2];
         NSDictionary *bridges = as_dict(snap[@"bridges"]);
         NSString *state = connected ? (as_string(bridges[key]) ?: @"unknown") : @"unknown";
+        NSString *stText = oneios_pretty_bridge_state(key, state);
         UIColor *stColor = oneios_color_for_bridge_state(state);
+        if ([key isEqualToString:@"airdrop"]) {
+            stText = oneios_airdrop_text(connected ? as_dict(snap[@"airdrop"]) : nil);
+            stColor = [stText hasPrefix:@"On"] ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
+        }
 
         cell.textLabel.text = name;
-        cell.detailTextLabel.text = oneios_pretty_bridge_state(key, state);
+        cell.detailTextLabel.text = stText;
         cell.detailTextLabel.textColor = stColor;
         cell.imageView.image = oneios_symbol(sym, UIImageSymbolScaleMedium);
         cell.imageView.tintColor = stColor;

@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -23,6 +23,30 @@ use super::awdl_tap::{AwdlTap, FRAME_MAX};
 use super::bt_link::RadioCoex;
 use super::net_uplink::{listen_seqpacket, CTL_REPLY};
 use xh_core::{loge, logi};
+
+/// AirDrop's radio as the OneiOS app shows it (`telemetry.json`, `airdrop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct AirDrop {
+    /// `none`: this phone's Android has no raw Wi-Fi radio of the kind (Wonder). `off`: iOS does not use it now.
+    radio: &'static str,
+    /// Devices whose AWDL is heard and reachable now.
+    near: u32,
+}
+
+const RADIO_STATES: [&str; 4] = ["unknown", "none", "off", "on"];
+static RADIO: AtomicU32 = AtomicU32::new(0);
+static NEAR: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn airdrop() -> AirDrop {
+    let radio = RADIO_STATES[RADIO.load(Ordering::Relaxed) as usize % RADIO_STATES.len()];
+    AirDrop { radio, near: if radio == "on" { NEAR.load(Ordering::Relaxed) } else { 0 } }
+}
+
+fn say_radio(state: &str, near: usize) {
+    let at = RADIO_STATES.iter().position(|s| *s == state).unwrap_or(0);
+    NEAR.store(near as u32, Ordering::Relaxed);
+    RADIO.store(at as u32, Ordering::Relaxed);
+}
 
 const OP: u16 = 17;
 const SUBSCRIBE: u16 = 18;
@@ -585,6 +609,7 @@ impl AwdlLink {
         coex: Arc<RadioCoex>,
         s24_ultra: bool,
     ) -> io::Result<Option<Self>> {
+        say_radio("none", 0);
         let Some(ops) = PhoneWonder::open() else { return Ok(None) };
         let mut wonder = AwdlSession::new(ops, station, mac);
         let caps = wonder.probe();
@@ -633,6 +658,7 @@ impl AwdlLink {
         });
         match thread {
             Ok(thread) => {
+                say_radio("off", 0);
                 logi!("ikernel: native awdl: awdl0 TAP and {path} ready");
                 Ok(Some(Self { wake, stop, thread: Some(thread), path }))
             }
@@ -657,6 +683,7 @@ impl Drop for AwdlLink {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        say_radio("unknown", 0);
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -787,6 +814,7 @@ fn serve(
         worker.station(powered, freq);
         let timeout = worker.timer();
         send_events(&mut subscribers, worker);
+        say_radio(if worker.radio.wonder.rx_handle().is_some() { "on" } else { "off" }, worker.routes.published.len());
         let timeout = clients
             .iter()
             .map(|(_, expires)| expires)
