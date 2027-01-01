@@ -77,6 +77,37 @@ jobs:
           Get-Service 'Apple Mobile Device Service' | Format-List Name, Status, StartType
           Get-ChildItem 'C:\Program Files\Common Files\Apple\Mobile Device Support' -Filter *.exe | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
           pnputil /enum-drivers | Select-String -Context 2, 6 'apple'
+      - name: Install Apple's USB driver, as Windows Update does
+        run: |
+          cd $env:RUNNER_TEMP
+          $site = 'https://www.catalog.update.microsoft.com'
+          $found = @()
+          foreach ($words in 'USB\VID_05AC&PID_12A8', 'Apple USBDevice 538', 'Apple, Inc. - USBDevice') {
+            $page = (Invoke-WebRequest -UseBasicParsing "$site/Search.aspx?q=$([uri]::EscapeDataString($words))").Content
+            $rows = [regex]::Matches($page, '(?s)<tr id="([0-9a-f-]{36})_R\d+".*?</tr>')
+            "'$words': $($rows.Count) found"
+            foreach ($row in $rows) {
+              $cells = [regex]::Matches($row.Value, '(?s)<td.*?</td>') | ForEach-Object { ($_.Value -replace '<[^>]+>', ' ' -replace '\s+', ' ').Trim() }
+              "  $($row.Groups[1].Value) | $($cells -join ' | ')"
+              if ($cells -match 'Apple' -and $cells -match 'USB') { $found += [pscustomobject]@{ Id = $row.Groups[1].Value; Date = [datetime]($cells | Where-Object { $_ -match '^\d+/\d+/\d{4}$' } | Select-Object -First 1); Title = $cells[1] } }
+            }
+          }
+          $n = 0
+          foreach ($update in $found | Sort-Object Date -Descending | Select-Object -Unique -First 6 -Property Id, Date, Title) {
+            $ask = @{ updateIDs = '[{"size":0,"languages":"","uidInfo":"' + $update.Id + '","updateID":"' + $update.Id + '"}]' }
+            $answer = (Invoke-WebRequest -UseBasicParsing -Method Post -Body $ask "$site/DownloadDialog.aspx").Content
+            $urls = [regex]::Matches($answer, "https?://[a-z0-9.]*windowsupdate\.com/[^'""]+\.cab") | ForEach-Object Value | Select-Object -Unique
+            "$($update.Title) $($update.Date.ToString('yyyy-MM-dd')): $urls"
+            foreach ($url in $urls) {
+              $n++
+              Invoke-WebRequest -UseBasicParsing $url -OutFile "driver$n.cab"
+              New-Item -ItemType Directory "driver$n" | Out-Null
+              expand.exe "driver$n.cab" -F:* "driver$n" | Out-Null
+              Get-ChildItem -Recurse "driver$n" -Filter *.inf | ForEach-Object { "  $($_.Name): $((Select-String -Path $_.FullName -Pattern '^\s*DriverVer').Line)" }
+              Get-ChildItem -Recurse "driver$n" -Filter *.cat | ForEach-Object { "  $($_.Name): $((Get-AuthenticodeSignature $_.FullName).Status)" }
+              pnputil /add-driver "driver$n\*.inf" /subdirs /install
+            }
+          }
       - name: Install a USB/IP client
         env:
           GH_TOKEN: ${{ github.token }}
