@@ -2201,37 +2201,59 @@ fn guard_smart_routing_support(text: &mut [u32]) -> bool {
 }
 
 // Voice Memos still selects its spatial recorder after the device-tree fix on
-// V54/24C69. Its four-mic mode fails with CaptureSessionRecorderError Code=5
+// V54. Its four-mic mode fails with CaptureSessionRecorderError Code=5
 // on the duplicated mono DigitalMic input. Keep the fallback local to this app.
-fn voice_memos_capture_target(path: &CStr, id: &identity::Identity) -> bool {
-    path == c"/Applications/VoiceMemos.app/VoiceMemos" && id.machine() == c"iPhone18,2" && id.os_build() == c"24C69"
+struct VoiceMemosCapture {
+    build: &'static CStr,
+    /// _RCSpatialAudioCaptureIsAvailable's calls in VMAudioService's preference and session setup methods.
+    calls: [usize; 2],
+    /// The SHA-256 of five words around each: the first has three before it, the second two.
+    words: [u8; 32],
 }
 
-const VOICE_MEMOS_CAPTURE_24C69: [u8; 32] = [
-    0x13, 0x57, 0xa6, 0xbc, 0x8c, 0xc7, 0xfe, 0xec, 0x07, 0xe4, 0xc0, 0x42, 0xbe, 0x47, 0x0d, 0x2b, 0x0c, 0x26, 0x4b,
-    0x5f, 0x97, 0xb4, 0x3e, 0x3d, 0x13, 0x43, 0x62, 0x50, 0x7f, 0xc1, 0xb4, 0x5e,
+const VOICE_MEMOS_CAPTURE: [VoiceMemosCapture; 2] = [
+    VoiceMemosCapture {
+        build: c"24B156",
+        calls: [0x884a4, 0x88e70],
+        words: [
+            0x57, 0x2c, 0xd4, 0xce, 0x25, 0xeb, 0xb1, 0x25, 0xe0, 0xbc, 0x9f, 0x50, 0xc2, 0xb1, 0xaf, 0x1f, 0x38, 0x31,
+            0x5a, 0xa8, 0x41, 0x8d, 0x21, 0xb4, 0xd6, 0x35, 0x82, 0x04, 0x1e, 0x6d, 0x8c, 0x3f,
+        ],
+    },
+    VoiceMemosCapture {
+        build: c"24C69",
+        calls: [0x8918c, 0x89b58],
+        words: [
+            0x13, 0x57, 0xa6, 0xbc, 0x8c, 0xc7, 0xfe, 0xec, 0x07, 0xe4, 0xc0, 0x42, 0xbe, 0x47, 0x0d, 0x2b, 0x0c, 0x26,
+            0x4b, 0x5f, 0x97, 0xb4, 0x3e, 0x3d, 0x13, 0x43, 0x62, 0x50, 0x7f, 0xc1, 0xb4, 0x5e,
+        ],
+    },
 ];
 
-fn guard_voice_memos_spatial_capture(text: &mut [u32], expected: &[u8; 32]) -> bool {
+fn voice_memos_capture(path: &CStr, id: &identity::Identity) -> Option<&'static VoiceMemosCapture> {
+    if path != c"/Applications/VoiceMemos.app/VoiceMemos" || id.machine() != c"iPhone18,2" {
+        return None;
+    }
+    VOICE_MEMOS_CAPTURE.iter().find(|c| c.build == id.os_build())
+}
+
+fn guard_voice_memos_spatial_capture(text: &mut [u32], capture: &VoiceMemosCapture) -> bool {
     use sha2::{Digest, Sha256};
-    // _RCSpatialAudioCaptureIsAvailable in VMAudioService's preference and
-    // session setup methods. Each pair gives the call and preceding word count.
-    const SITES: [(usize, usize); 2] = [(0x8918c / 4, 3), (0x89b58 / 4, 2)];
     let mut hash = Sha256::new();
-    for (call, preceding) in SITES {
-        let start = call - preceding;
+    for (call, preceding) in capture.calls.into_iter().zip([3, 2]) {
+        let start = call / 4 - preceding;
         let Some(window) = text.get(start..start + 5) else { return false };
         for word in window {
             hash.update(word.to_le_bytes());
         }
     }
     // Validate both windows before changing either decision in the private mapping.
-    if &hash.finalize()[..] != expected {
+    if hash.finalize()[..] != capture.words {
         return false;
     }
-    for (call, _) in SITES {
-        text[call] = 0x52800000; // mov w0, #0
-        let site = text.as_ptr() as u64 + (call * 4) as u64;
+    for call in capture.calls {
+        text[call / 4] = 0x52800000; // mov w0, #0
+        let site = text.as_ptr() as u64 + call as u64;
         clear_cache(site, site + 4);
     }
     true
@@ -2479,13 +2501,16 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                                 );
                             }
                         }
-                        if filetype == 2
-                            && fileoff == 0
-                            && vmaddr == 0x100000000
-                            && voice_memos_capture_target(guest_path, identity::get())
-                            && guard_voice_memos_spatial_capture(text, &VOICE_MEMOS_CAPTURE_24C69)
+                        if let Some(capture) = (filetype == 2 && fileoff == 0 && vmaddr == 0x100000000)
+                            .then(|| voice_memos_capture(guest_path, identity::get()))
+                            .flatten()
                         {
-                            logf!("ikernel: audio: VoiceMemos spatial capture unavailable (24C69)");
+                            let build = capture.build.as_ptr();
+                            if guard_voice_memos_spatial_capture(text, capture) {
+                                logf!("ikernel: audio: VoiceMemos spatial capture unavailable (%s)", build);
+                            } else {
+                                logf!("ikernel: audio: VoiceMemos of %s is not the one known: as it is", build);
+                            }
                         }
                         let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
@@ -2962,55 +2987,64 @@ mod tests {
         let app = c"/Applications/VoiceMemos.app/VoiceMemos";
         let mut id = identity::Identity::new();
         copy_cstr(&mut id.machine, b"iPhone18,2");
-        assert!(!voice_memos_capture_target(app, &id));
-        copy_cstr(&mut id.os_build, b"24C69");
-        assert!(voice_memos_capture_target(app, &id));
-        assert!(!voice_memos_capture_target(c"/tmp/VoiceMemos.app/VoiceMemos", &id));
-        assert!(!voice_memos_capture_target(c"/Applications/VoiceMemos.app/VoiceMemosHelper", &id));
+        copy_cstr(&mut id.os_build, b"24A446");
+        assert!(voice_memos_capture(app, &id).is_none());
+        for (build, first) in [(c"24C69", 0x8918c), (c"24B156", 0x884a4)] {
+            copy_cstr(&mut id.os_build, build.to_bytes());
+            assert_eq!(voice_memos_capture(app, &id).unwrap().calls[0], first);
+            assert!(voice_memos_capture(c"/tmp/VoiceMemos.app/VoiceMemos", &id).is_none());
+            assert!(voice_memos_capture(c"/Applications/VoiceMemos.app/VoiceMemosHelper", &id).is_none());
+        }
         copy_cstr(&mut id.machine, b"iPhone14,7");
-        assert!(!voice_memos_capture_target(app, &id));
+        assert!(voice_memos_capture(app, &id).is_none());
     }
 
     #[test]
     fn voice_memos_spatial_capture_requires_exact_sites() {
         use sha2::{Digest, Sha256};
-        fn check(mut text: Vec<u32>, digest: &[u8; 32]) {
+        fn check(mut text: Vec<u32>, capture: &VoiceMemosCapture) {
+            let (first, second) = (capture.calls[0] / 4, capture.calls[1] / 4);
             let mut expected = text.clone();
             // The first window alone, or any single changed word, must leave both calls alone.
-            assert!(!guard_voice_memos_spatial_capture(&mut text[..0x89b60 / 4], digest));
+            assert!(!guard_voice_memos_spatial_capture(&mut text[..second + 2], capture));
             assert_eq!(text, expected);
-            for start in [0x89180 / 4, 0x89b50 / 4] {
+            for start in [first - 3, second - 2] {
                 for i in start..start + 5 {
                     text[i] ^= 1;
-                    assert!(!guard_voice_memos_spatial_capture(&mut text, digest));
+                    assert!(!guard_voice_memos_spatial_capture(&mut text, capture));
                     text[i] ^= 1;
                     assert_eq!(text, expected);
                 }
             }
-            expected[0x8918c / 4] = 0x52800000;
-            expected[0x89b58 / 4] = 0x52800000;
-            assert!(guard_voice_memos_spatial_capture(&mut text, digest));
+            expected[first] = 0x52800000;
+            expected[second] = 0x52800000;
+            assert!(guard_voice_memos_spatial_capture(&mut text, capture));
             assert_eq!(text, expected);
-            assert!(!guard_voice_memos_spatial_capture(&mut text, digest));
+            assert!(!guard_voice_memos_spatial_capture(&mut text, capture));
             assert_eq!(text, expected);
         }
 
-        // Distinct synthetic words also catch reversed windows or byte order in CI.
-        assert!(!guard_voice_memos_spatial_capture(&mut [], &VOICE_MEMOS_CAPTURE_24C69));
-        let mut words = vec![0; 0x89b70 / 4];
-        assert!(!guard_voice_memos_spatial_capture(&mut words, &VOICE_MEMOS_CAPTURE_24C69));
-        assert!(words.iter().all(|&w| w == 0));
-        let bytes: [u8; 40] = std::array::from_fn(|i| i as u8);
-        let windows = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>();
-        words[0x89180 / 4..0x89194 / 4].copy_from_slice(&windows[..5]);
-        words[0x89b50 / 4..0x89b64 / 4].copy_from_slice(&windows[5..]);
-        check(words, &Sha256::digest(bytes).into());
-        if let Some(path) = std::env::var_os("ONEIOS_TEST_VOICEMEMOS_24C69") {
-            let file = File::open(path).unwrap();
-            let mut bytes = vec![0u8; 0x89b70];
-            file.read_exact_at(&mut bytes, 0).unwrap();
-            let text = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
-            check(text, &VOICE_MEMOS_CAPTURE_24C69);
+        for (capture, app) in
+            VOICE_MEMOS_CAPTURE.iter().zip(["ONEIOS_TEST_VOICEMEMOS_24B156", "ONEIOS_TEST_VOICEMEMOS_24C69"])
+        {
+            // Distinct synthetic words also catch reversed windows or byte order in CI.
+            assert!(!guard_voice_memos_spatial_capture(&mut [], capture));
+            let (first, second) = (capture.calls[0] / 4 - 3, capture.calls[1] / 4 - 2);
+            let mut words = vec![0; second + 8];
+            assert!(!guard_voice_memos_spatial_capture(&mut words, capture));
+            assert!(words.iter().all(|&w| w == 0));
+            let bytes: [u8; 40] = std::array::from_fn(|i| i as u8);
+            let windows = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>();
+            words[first..first + 5].copy_from_slice(&windows[..5]);
+            words[second..second + 5].copy_from_slice(&windows[5..]);
+            check(words, &VoiceMemosCapture { words: Sha256::digest(bytes).into(), ..*capture });
+            if let Some(path) = std::env::var_os(app) {
+                let file = File::open(path).unwrap();
+                let mut bytes = vec![0u8; capture.calls[1] + 0x18];
+                file.read_exact_at(&mut bytes, 0).unwrap();
+                let text = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+                check(text, capture);
+            }
         }
     }
 

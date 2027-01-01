@@ -4493,7 +4493,7 @@ and `cargo test --locked -p xnuhost --lib audio`. **Phone proof (not booted; sta
 audio services` then `opening again` and `speaker open:` once they appear; `audio link ended` with few or no
 rejected frames. On the S24 Ultra the speaker's lines should be unchanged (its open returns within 500 ms).
 
-### iKernel Voice Memos stops immediately on 24C69
+### iKernel Voice Memos stops immediately on 24B156 and 24C69
 
 On the Galaxy S24 Ultra (SM-S928B, 2026-12-30), Voice Memos still reported
 `CaptureSessionRecorderError Code=5` less than a second after the recording UI started.
@@ -4503,7 +4503,7 @@ the four microphones required for first-order ambisonics. Firmware preparation d
 graph from crashing `cameracaptured`. Removing `/product/supports-spatial-audio-capture`
 and invalidating the MobileGestalt cache alone left Voice Memos selecting spatial capture.
 
-For `/Applications/VoiceMemos.app/VoiceMemos` on `iPhone18,2` build `24C69` only, the
+For `/Applications/VoiceMemos.app/VoiceMemos` on `iPhone18,2`, builds `24B156` and `24C69` only, the
 [iKernel loader](../runtime/ikernel/src/loader.rs) makes both calls to
 `_RCSpatialAudioCaptureIsAvailable` report false so the app can use standard capture.
 It checks the SHA-256 of both five-instruction sequences at the preference and session
@@ -4513,8 +4513,9 @@ The installed executable, other apps and spatial playback stay unchanged.
 **Host-tested, not booted.** `runtime/ikernel/test-host.sh --bin ikernel -- voice_memos_spatial_capture sanitize_audio_capture`
 checks the app, model and build. It verifies that only the two calls change and that
 truncated, modified or already patched sequences stay untouched.
-The same tests passed with `ONEIOS_TEST_VOICEMEMOS_24C69` set to a local copy of the stock executable.
-Stage the updated `bin/ikernel` and look for `ikernel: audio: VoiceMemos spatial capture unavailable (24C69)`,
+The same tests passed with `ONEIOS_TEST_VOICEMEMOS_24C69` set to a local copy of the stock executable, and the places in
+`24B156` were read from the app in Apple's own image on a Mac (2027-01-02; `ONEIOS_TEST_VOICEMEMOS_24B156` takes a copy).
+Stage the updated `bin/ikernel` and look for `ikernel: audio: VoiceMemos spatial capture unavailable (24B156)`,
 `ikernel: mic: iOS started recording` and a positive `frames to iOS` count. Verify that a short
 memo saves and plays back audibly without `CaptureSessionRecorderError Code=5`.
 
