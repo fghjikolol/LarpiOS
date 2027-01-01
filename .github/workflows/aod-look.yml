@@ -45,9 +45,6 @@ jobs:
             xcrun simctl spawn "$id" log show --last 3m --info --debug --style compact --predicate 'subsystem == "com.apple.BacklightServices" OR subsystem == "com.apple.BacklightServicesHost" OR category CONTAINS[c] "backlight"' | cut -c1-420 | tail -150
             xcrun simctl shutdown "$id"
           }
-          r=com.apple.CoreSimulator.SimRuntime.iOS-27-0
-          look with-27-0 "$r" always-on 1
-          look without-27-0 "$r" "" 1
           look with-27-2 com.apple.CoreSimulator.SimRuntime.iOS-27-2 always-on 1
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head
           for f in "$RUNNER_TEMP"/*-aod.png; do
