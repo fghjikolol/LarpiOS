@@ -644,6 +644,8 @@ static TABLE: [HostDevice; 27] = [
             "aod-clock=auto",
             // docs/gpu.md, "The tuned library": [I], tested on a software driver.
             "ikernel-gpu-library=auto",
+            // docs/usb.md: [I], tested on Linux's virtual USB cable.
+            "usb-link=iphone",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

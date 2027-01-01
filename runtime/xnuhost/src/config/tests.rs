@@ -2101,6 +2101,10 @@ fn host_device() {
     let stock = native(&["ikernel-gpu-library=stock"]);
     assert_eq!((native(&[]).ikernel.gpu_library, stock.ikernel.gpu_library), (GpuLibrary::Auto, GpuLibrary::Stock));
     assert!(stock.host_line.contains("ikernel-gpu-library=auto not taken"), "{}", stock.host_line);
+    use crate::ikernel_host::usb_mux::UsbLink;
+    let android = native(&["usb-link=android"]);
+    assert_eq!((native(&[]).usb_link, android.usb_link), (UsbLink::Iphone, UsbLink::Android));
+    assert_eq!(android.switch_value("usb-link").as_deref(), Some("android"));
     let user =
         rig.finish_sets(Some(&props), None, &["perf-mode=fast", "still-screen-fps=0", "aod-clock=always"]).unwrap();
     assert_eq!((user.perf_mode, user.still_screen_fps, user.screen_off_saver), (PerfMode::Fast, 0, true));
@@ -2114,7 +2118,7 @@ fn host_device() {
                 "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
             )
             && c.host_line
-                .contains("screen-off-saver=1, charge-heat-limit=1, aod-clock=auto, ikernel-gpu-library=auto, ONEIOS_THERMAL_SOC_TRIPS=1")
+                .contains("aod-clock=auto, ikernel-gpu-library=auto, usb-link=iphone, ONEIOS_THERMAL_SOC_TRIPS=1")
             && c.host_line.contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
@@ -2163,7 +2167,7 @@ fn host_device() {
     c.decoder_av1_seq = false;
     (c.perf_mode, c.still_screen_fps) = (off.perf_mode, off.still_screen_fps);
     (c.screen_off_saver, c.charge_heat_limit) = (off.screen_off_saver, off.charge_heat_limit);
-    c.aod_clock = off.aod_clock;
+    (c.aod_clock, c.usb_link) = (off.aod_clock, off.usb_link);
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
@@ -4534,6 +4538,7 @@ fn heat_and_battery_settings_default_to_nothing_and_the_users_choice_wins_over_t
         ("screen-off-nap", "241"),
         ("screen-off-saver", "maybe"),
         ("aod-clock", "1"),
+        ("usb-link", "1"),
         ("charge-heat-limit", "40"),
     ] {
         assert!(c.set(key, bad).is_err(), "{key}={bad}");

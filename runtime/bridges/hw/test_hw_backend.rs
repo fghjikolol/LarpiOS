@@ -114,6 +114,7 @@ fn host_device() {
                     | "charge-heat-limit"
                     | "aod-clock"
                     | "ikernel-gpu-library"
+                    | "usb-link"
                     | "cell-iradio"
                     | "native-cellular"
                     | "ipsw-profile"

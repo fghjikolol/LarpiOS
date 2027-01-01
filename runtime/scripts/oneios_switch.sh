@@ -1923,15 +1923,6 @@ usb_save() {
             _rep=0
         fi
         echo "repair=$_rep"
-        # The native mux is opt-in. Keep rollback IDs outside the writable session,
-        # and refuse to assume ownership of pre-existing links/functions.
-        _g="$T/config/usb_gadget/g1"
-        if [ -f "$STAGE/usb-mux.on" ] && [ "$_rep" = 1 ] && [ "$_adb" = 1 ] &&
-            [ ! -e "$_g/functions/ffs.oneios" ] && [ ! -L "$_g/configs/b.1/oneios_mux" ] &&
-            [ "$(getprop init.svc.adbd)" = running ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
-            echo "mux_vid=$(usb_read "$_g/idVendor")"
-            echo "mux_pid=$(usb_read "$_g/idProduct")"
-        fi
     } > "$CTL/base/usb"
     usb_cable; usb_now
     echo "USB of One UI: $now; USB debugging $([ $_adb = 1 ] && echo on || echo off)"
@@ -2481,7 +2472,8 @@ case "$MODE" in
         # "attached" or "powered", or configfs ffs.ready != 1 (sys.usb.config none,
         # then the session config: init or the HAL binds it again; twice per debounced
         # plug-in at most, so a charger that never enumerates is left alone). Not
-        # with USB debugging off at the switch. Ends on control/usb-watch.off, or
+        # with USB debugging off at the switch, and nothing at all while iOS has the
+        # port (usb-link=iphone, docs/usb.md). Ends on control/usb-watch.off, or
         # when the session is over. Not the way back: nothing of the return waits
         # for it.
         echo $$ > "$CTL/usb-watch.pid"
@@ -2536,9 +2528,7 @@ case "$MODE" in
                 [ "$BOUND" = "$CTRL" ] && [ "$(conf "$U" config)" = "$CFG" ] || return 1
             case "$(getprop ro.product.model)" in SM-S928*) ;; *) return 1 ;; esac
             _g="$T/config/usb_gadget/g1"; _d="$_g/configs/b.1"
-            [ ! -e "$STAGE/usb-mux.on" ] && [ ! -e "$SESSION/usb-mux/changed" ] &&
-                [ ! -e "$_g/functions/ffs.oneios" ] && [ ! -L "$_d/oneios_mux" ] &&
-                [ "$_d/f1" -ef "$_g/functions/ffs.mtp" ] && [ "$_d/f2" -ef "$_g/functions/ss_acm.0" ] &&
+            [ "$_d/f1" -ef "$_g/functions/ffs.mtp" ] && [ "$_d/f2" -ef "$_g/functions/ss_acm.0" ] &&
                 [ "$_d/f3" -ef "$_g/functions/ffs.adb" ] && [ "$_d/f4" -ef "$_g/functions/ss_mon.mtp" ] &&
                 [ ! -L "$_d/f5" ] || return 1
             [ "$(getprop init.svc.zygote)" = stopped ] && [ "$(getprop sys.usb.controller)" = "$CTRL" ] &&
@@ -2595,10 +2585,18 @@ case "$MODE" in
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
         last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
-        unplugged=0; reconnect_adbd=0; last_udc=""
+        unplugged=0; reconnect_adbd=0; last_udc=""; iphone=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
+            # Written by xnuhost before it takes the port, and gone once Android has it back.
+            if [ -e "$SESSION/usb-mux/port" ]; then
+                [ "$iphone" = 1 ] || usay "a PC finds an iPhone on this port now (usb-link=iphone): adb waits for the return"
+                iphone=1; sleep $EVERY; n=$((n + 1)); continue
+            elif [ "$iphone" = 1 ]; then
+                usay "Android has its USB port back"
+                iphone=0; was_cable=-; offline=1; online_samples=0; unplugged=0; reconnect_adbd=0; last_udc=""
+            fi
             usb_cable
             full=0
             if [ "$cable" != "$was_cable" ] || [ $((n % 10)) = 0 ]; then

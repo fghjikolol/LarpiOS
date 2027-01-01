@@ -394,45 +394,31 @@ usb_cable_online() {
     case "$_a" in ''|0|*[!0-9]*) ;; *) echo 1; return 0 ;; esac
     echo 0
 }
-# Crash recovery. The private FunctionFS mount dies with xnuhost's namespace,
-# but its configfs link and IDs belong to the global composite gadget.
+# usb-link=iphone (docs/usb.md): xnuhost gives Android the USB port back when it ends. After a crash this does, with USB
+# debugging off as well: Android's gadget has its other functions. The gadget in which a PC found an iPhone stays
+# without a port: its folder cannot go (runtime/xnuhost/src/ikernel_host/usb_mux/gadget.rs says why).
 usb_mux_restore() {
-    _g="$T/config/usb_gadget/g1"
-    _link="$_g/configs/b.1/oneios_mux"
-    _fn="$_g/functions/ffs.oneios"
-    [ -d "$_fn" ] || [ -f "$S/session/usb-mux/changed" ] || return 0
-    _vid=$(sed -n 's/^mux_vid=//p' "$U" | head -n 1)
-    _pid=$(sed -n 's/^mux_pid=//p' "$U" | head -n 1)
-    case "$_vid$_pid" in
-        0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]) ;;
-        *) return 0 ;;
+    _link="$S/session/usb-mux"
+    [ -f "$_link/port" ] || return 0
+    _ours="$T/config/usb_gadget/oneios/UDC"
+    case "$(usb_read "$_ours")" in
+        ''|none) ;;
+        *) echo "" 2>/dev/null > "$_ours" || say "usb-mux: $_ours could not be cleared (logged only)" ;;
     esac
-    if [ -L "$_link" ]; then
-        case "$(readlink "$_link")" in */functions/ffs.oneios) ;; *) return 0 ;; esac
-    fi
-    if [ -L "$_link" ] || [ -f "$S/session/usb-mux/changed" ]; then
-        _bound=$(usb_read "$UDC_FILE")
-        _ctrl=$(usb_name "$(sed -n 's/^controller=//p' "$U" | head -n 1)")
-        case "$_bound" in
-            ''|none) ;;
-            "$_ctrl") echo "" > "$UDC_FILE" || { say "usb-mux: unbind failed"; return 0; } ;;
-            *) say "usb-mux: controller changed, left alone"; return 0 ;;
+    _ctrl=$(usb_name "$(usb_read "$_link/port")")
+    if [ -f "$_link/was-bound" ] && [ -n "$_ctrl" ]; then
+        case "$(usb_read "$UDC_FILE")" in
+            ''|none)
+                if echo "$_ctrl" 2>/dev/null > "$UDC_FILE"; then say "usb-mux: Android has its USB port back ($_ctrl)"
+                else say "usb-mux: UDC $_ctrl could not be written back (logged only)"; fi ;;
         esac
-        if rm -f "$_link" && echo "$_vid" > "$_g/idVendor" && echo "$_pid" > "$_g/idProduct"; then
-            say "usb-mux: Android gadget IDs and links restored"
-        else
-            say "usb-mux: gadget restore incomplete"
-        fi
-        if [ -n "$_ctrl" ] && [ "$_bound" = "$_ctrl" ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
-            echo "$_ctrl" > "$UDC_FILE" || say "usb-mux: rebind deferred to USB restore"
-        fi
     fi
-    [ ! -d "$_fn" ] || rmdir "$_fn" || say "usb-mux: function still busy"
+    rm -f "$_link/port" "$_link/was-bound"
 }
 usb_restore() {
     U="$BASE/usb"
-    [ -f "$U" ] || { say "usb: no record of the switch ($U): left as it is ($(usb_now))"; return 0; }
     usb_mux_restore
+    [ -f "$U" ] || { say "usb: no record of the switch ($U): left as it is ($(usb_now))"; return 0; }
     if [ "$(sed -n 's/^adb=//p' "$U" | head -n 1)" != 1 ]; then
         say "usb: USB debugging was not enabled at the switch: nothing put back"
         return 0

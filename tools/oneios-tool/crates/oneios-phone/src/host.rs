@@ -132,6 +132,7 @@ pub const TABLE: &[HostDevice] = &[
             "charge-heat-limit=1",
             "aod-clock=auto",
             "ikernel-gpu-library=auto",
+            "usb-link=iphone",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -985,7 +986,7 @@ mod tests {
             "thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000, perf-mode=balanced, still-screen-fps=60"
         ));
         assert!(
-            line(&f).contains("screen-off-saver=1, charge-heat-limit=1, aod-clock=auto, ikernel-gpu-library=auto, ONEIOS_THERMAL_SOC_TRIPS=1")
+            line(&f).contains("aod-clock=auto, ikernel-gpu-library=auto, usb-link=iphone, ONEIOS_THERMAL_SOC_TRIPS=1")
         );
         assert!(line(&f).ends_with("ONEIOS_GPU_FLOOR_PCT=75, ONEIOS_GPU_BURST_HOLD_MS=1000, IKERNEL_UI_UCLAMP=600,400, ONEIOS_THERMAL_PACE_BG=1, ONEIOS_AOD_KEEP=1, ONEIOS_AOD_LIGHT=50,150,300, ONEIOS_AOD_TOUCH_SLEEP=1, ONEIOS_NTSTAT=1, ONEIOS_START_ORDER=1"));
         assert!(line(&f).contains("ONEIOS_THERMAL_SKIN=39,42,44,46,47"));

@@ -192,7 +192,8 @@ executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)
 3. **Stop One UI's framework:** zygote (and so system_server). The kernel, vendor HALs, surfaceflinger and the
    composer keep running. With UsbDeviceManager gone, the session's USB watcher keeps adb on the USB gadget across
    unplug and replug ([oneos/interface.md](../oneos/interface.md) 6a; repairs are on by default, opt out with
-   `usb-repair.off` in the stage or `ONEIOS_USB_REPAIR=0`).
+   `usb-repair.off` in the stage or `ONEIOS_USB_REPAIR=0`). With `usb-link=iphone` a PC finds an iPhone instead
+   ([usb.md](usb.md)).
 4. **Start xnuhost** in a mount namespace with the stage over `/data`, in its own cgroup, then `oneios-display`. xnuhost
    sizes the guest's RAM from the host's MemAvailable less what the session needs beside it at its peak (the iOS
    tasks' page tables and kernel memory, KGSL's own, a headroom for the host; the GPU's blobs are the guest's own

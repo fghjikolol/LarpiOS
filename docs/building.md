@@ -2041,8 +2041,8 @@ Host replay of the S24 Ultra Boot 35 logs reproduced 2,861 frames in 27.20 s
 (105.18 FPS) and 2,747 in 28.14 s (97.62 FPS). The six warnings in the subsequent
 lock were outside both gestures. The updated CLI was host-tested on those saved logs.
 
-For the experimental native USB transport, stage the matching runtime and both session scripts.
-See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
+For a PC that finds an iPhone on the cable (`usb-link=iphone`), stage the matching runtime and both session scripts.
+See [A PC on the USB cable](usb.md) for what it does, its tests and its proof lines.
 
 With matching host and Android tools, `oneios-tool phone ikernel rebuild-icons`
 moves a stopped V54 [icon cache](userland.md#persistent-icon-recovery) out of the

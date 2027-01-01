@@ -2643,24 +2643,51 @@ fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
     }
 }
 
+/// The function of an iPhone's USB port that a PC uses, and its driver. lockdownd reads at its start whether the function
+/// is active, and then takes a general interest in the driver (`usb_mux::add_interest`).
 fn add_usb_mux() {
-    let Some(parent) = g_nodes().iter().position(|n| n.cls == b"IOResources") else { return };
-    let cls = b"AppleUSBDeviceMux";
-    let mut n = Node {
-        name: cls.to_vec(),
-        cls: cls.to_vec(),
-        chain: chain(&[cls, b"IOService", b"IORegistryEntry", b"OSObject"]),
-        id: g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1,
-        planes: 1,
-        parent: parent as c_int,
-        ..Default::default()
+    let Some(resources) = g_nodes().iter().position(|n| n.cls == b"IOResources") else { return };
+    let mut parent = resources;
+    let (interface, driver) = (b"IOUSBDeviceInterface".as_slice(), b"AppleUSBDeviceMux".as_slice());
+    let function = (b"USBDeviceFunction".as_slice(), vstr(b"AppleUSBMux"));
+    for (name, cls, more) in [
+        (b"AppleUSBMux".as_slice(), interface, vec![function]),
+        (driver, driver, vec![(b"IOClass".as_slice(), vstr(driver)), (b"IOProviderClass".as_slice(), vstr(interface))]),
+    ] {
+        let mut n = Node {
+            name: name.to_vec(),
+            cls: cls.to_vec(),
+            chain: chain(&[cls, b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1,
+            planes: 1,
+            parent: parent as c_int,
+            ..Default::default()
+        };
+        n.props.t = T::kDict;
+        n.props.dict = kvs(more);
+        set_prop(&mut n.props, b"IsActive", vflag(false));
+        let at = g_nodes().len();
+        building_nodes()[parent].children.push(at as c_int);
+        building_nodes().push(n);
+        parent = at;
+    }
+}
+
+/// Its `IsActive` says whether a PC uses the cable now.
+fn usb_link(n: &Node) -> bool {
+    matches!(n.cls.as_slice(), b"AppleUSBDeviceMux" | b"IOUSBDeviceInterface")
+}
+
+/// The serial number of an iPhone on USB: MobileGestalt's UniqueDeviceID without its dash, which is made of the chip's
+/// ID and the unique one (`udid-version` 2).
+pub(crate) fn usb_serial() -> Option<String> {
+    load();
+    let chosen = g_nodes().iter().find(|n| n.name == b"chosen" && n.props.get(b"unique-chip-id").is_some())?;
+    let number = |key: &[u8]| {
+        let bytes = chosen.props.get(key).filter(|v| v.t == T::kData && matches!(v.s.len(), 1..=8))?;
+        Some(bytes.s.iter().rev().fold(0u64, |all, &byte| all << 8 | u64::from(byte)))
     };
-    n.props.t = T::kDict;
-    n.props.dict =
-        kvs(vec![(b"IOClass", vstr(cls)), (b"IOProviderClass", vstr(b"IOResources")), (b"IsActive", vflag(false))]);
-    let at = g_nodes().len() as c_int;
-    building_nodes()[parent].children.push(at);
-    building_nodes().push(n);
+    Some(format!("{:08X}{:016X}", number(b"chip-id")?, number(b"unique-chip-id")?))
 }
 
 fn add_codec() {
@@ -3208,7 +3235,7 @@ fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample:
         }
         return props.get(key);
     }
-    if n.cls == b"AppleUSBDeviceMux" {
+    if usb_link(n) {
         if key == b"IsActive" {
             *snapshot = vflag(crate::usb_mux::active());
             return Some(snapshot);
@@ -3269,7 +3296,7 @@ fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a
         set_prop(snapshot, b"Statistics", stats);
         return snapshot;
     }
-    if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
+    if usb_link(&g_nodes()[node as usize]) {
         *snapshot = props.clone();
         set_prop(snapshot, b"IsActive", vflag(crate::usb_mux::active()));
         return snapshot;
@@ -8004,9 +8031,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2850 | 2869 => {
             // io_service_add_interest_notification(_64)(type, wake_port, reference)
-            // The notification object. Of the services here only the battery changes: its
-            // clients hear of every new reading. A null object reads as a failure
-            // (IORegisterForSystemPower's callers give up).
+            // The notification object. Of the services here the battery changes, whose clients
+            // hear of every new reading, the modem, and the USB link to a PC. A null object reads
+            // as a failure (IORegisterForSystemPower's callers give up).
             let mut type_ = Vec::new();
             let mut refs = [0u64; 8];
             if rq.nports != 1 || !rd.interest(&mut type_, &mut refs, rq.id == 2869) {
@@ -8027,6 +8054,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ports.push(0);
                     out.reply_notifier = notifier;
                     return true;
+                }
+                if g_nodes().get(node as usize).is_some_and(|n| n.cls == b"AppleUSBDeviceMux") {
+                    let notifier = crate::usb_mux::add_interest(rq.ports[0], &refs, node as u64);
+                    if notifier != 0 {
+                        out.ports.push(0);
+                        out.reply_notifier = notifier;
+                        return true;
+                    }
                 }
             }
             if node >= 0 && node == reg().g_battery && type_ == b"IOGeneralInterest" {
@@ -8294,7 +8329,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 read_backlight(&mut all);
             } else if g_nodes()[node as usize].cls == b"AppleBasebandPCIControl" {
                 set_prop(&mut all, b"bootstage", make_num(u64::from(crate::baseband::bootstage()), 32));
-            } else if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
+            } else if usb_link(&g_nodes()[node as usize]) {
                 set_prop(&mut all, b"IsActive", vflag(crate::usb_mux::active()));
             }
             if all.t != T::kDict {
@@ -12711,6 +12746,46 @@ mod tests {
         assert_eq!(stats.get(b"Bytes (Write)").map(|v| v.num), Some(16384));
 
         g_io_stats.store(saved_stats, Ordering::Release);
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn a_pc_on_the_cable_has_its_function_and_driver_and_the_iphone_its_serial_number() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        let root = Node { name: b"Root".to_vec(), id: 1, planes: 3, parent: -1, ..Default::default() };
+        let node = |name: &[u8], id, planes| Node {
+            name: name.to_vec(),
+            cls: name.to_vec(),
+            id,
+            planes,
+            parent: 0,
+            ..Default::default()
+        };
+        building_registry().g_nodes = vec![root, node(b"IOResources", 2, 1), node(b"chosen", 3, 2)];
+        add_usb_mux();
+        // As lockdownd looks for them.
+        let named = |cls: &[u8]| {
+            let mut matching = Value::default();
+            set_prop(&mut matching, b"IOProviderClass", vstr(cls));
+            match_all(&matching)
+        };
+        assert_eq!((named(b"IOUSBDeviceInterface"), named(b"AppleUSBDeviceMux")), (vec![3], vec![4]));
+        assert_eq!((g_nodes()[3].parent, g_nodes()[4].parent), (1, 3), "the driver is the function's");
+        let function = g_nodes()[3].props.get(b"USBDeviceFunction").unwrap();
+        assert!(function.t == T::kString && function.s == b"AppleUSBMux");
+        for node in [3, 4] {
+            let (mut one, mut all) = (Value::default(), Value::default());
+            assert!(!single_property(node, b"IsActive", &mut one, false).unwrap().b, "no PC in a test");
+            assert!(!properties_for(node, &mut all, false).get(b"IsActive").unwrap().b);
+        }
+
+        assert_eq!(usb_serial(), None, "no chip, no ID");
+        set_prop(&mut building_nodes()[2].props, b"chip-id", vbytes(&0x8150u32.to_le_bytes()));
+        set_prop(&mut building_nodes()[2].props, b"unique-chip-id", vbytes(&0x0012_3456_789a_bcdeu64.to_le_bytes()));
+        assert_eq!(usb_serial().as_deref(), Some("0000815000123456789ABCDE"));
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }

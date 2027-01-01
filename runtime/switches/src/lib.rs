@@ -205,6 +205,20 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        auto: Some("iphone on the base Galaxy S25."),
+        ..text(
+            conf("usb-link", Kind::Choice(&["android", "iphone"]), "android", None),
+            "Session",
+            "USB cable to a PC",
+            "iphone: while iOS runs, a PC on the cable finds an iPhone, for iTunes, Apple Devices, 3uTools and the like. \
+             adb then waits until the return to Android. android: the PC keeps finding Android, with adb. iKernel in \
+             Android takeover only.",
+        )
+    },
+    Switch {
         auto: Some("balanced on the Galaxy S25"),
         line: false,
         ..text(

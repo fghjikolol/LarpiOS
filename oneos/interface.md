@@ -553,9 +553,12 @@ the session token again before asking for a return.
 plugging into a PC later during iOS), and the return leaves the USB gadget and a fresh `adbd` ready in One UI (both
 plugged and unplugged).** It is the session scripts' to keep (`runtime/scripts/oneios_switch.sh`,
 `runtime/scripts/oneios_return.sh`). The default xnuhost path reads and logs it (`docs/booter.md` 2.9a).
-In an opt-in [native mux session](../docs/usb.md), the switch also records `mux_vid` and `mux_pid` in
-`control/base/usb`. xnuhost adds a FunctionFS interface alongside adb. The return removes any leftover
-`oneios_mux` link and `ffs.oneios` function and restores the recorded IDs before ordinary USB recovery.
+
+**The one exception is `usb-link=iphone`** ([docs/usb.md](../docs/usb.md)), the default of the base Galaxy S25 only. Once iOS can
+answer a PC, xnuhost takes the USB controller from Android's gadget for one of its own, and adb over USB waits until the return.
+`session/usb-mux/port` says so: while it is there the watcher does nothing. Android's gadget, its IDs and its properties stay as
+they are. xnuhost gives the controller back when it ends. After a crash the return does it, with USB debugging off as well
+(`usb_mux_restore`, before anything else of USB).
 
 **USB repairs are on by default** (recorded as `repair=1` in `control/base/usb`). To opt out for diagnostics or
 rollback (log-only dry-run mode, writing nothing), create `/data/local/tmp/oneios/usb-repair.off` or set
@@ -587,7 +590,7 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
    `adb` alone for the session. If `sys.usb.config` or `sys.usb.state` reports `accessory`, the watcher re-arms the
    gadget through `none` and the session config. This takes Android Auto's Android Open Accessory function out of
-   the gadget while retaining Android's USB ADB transport. The optional native mux uses its own USB interface.
+   the gadget while retaining Android's USB ADB transport.
    [Android Open Accessory protocol](https://source.android.com/docs/core/interaction/accessories/protocol)
    Other repairs restore adb gone from `sys.usb.config` (session config again), restart a stopped
    `adbd` (`ctl.start adbd`), or bind the UDC when its file is empty (One UI's `sys.usb.controller` written into
@@ -601,8 +604,8 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    After a rejected UDC write the watcher rechecks the binding, config, cable and session before cycling USB.
    On an SM-S928 takeover only, if One UI's `sec_charging,adb` composite still fails to bind after its first
    re-arm and the next bind also fails, the second attempt can request `adb` alone for this session. This
-   requires the known Samsung function links, the original controller, stopped zygote, ready FunctionFS and
-   no native mux. The switch record and persistent settings stay intact. See the
+   requires the known Samsung function links, the original controller, stopped zygote and ready FunctionFS.
+   The switch record and persistent settings stay intact. See the
    [USB watcher handoff](../docs/port-handoff/usb-watcher.md) for the Boot 36 evidence and validation limits.
 3. **At the return** the watcher ends in step 1 (`control/usb-watch.off`, then its pid; it also ends on the state
    `returning`), and in step 4, before One UI's zygote starts, `usb_restore` puts `sys.usb.config` (with its triggers),

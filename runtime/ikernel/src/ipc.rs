@@ -5952,6 +5952,12 @@ pub fn io_interest_notify(key: u64, msg_id: u32, body: *const c_void, size: u32)
     notify_interest(key, msg_id, body, size, true)
 }
 
+/// As [`io_interest_notify`], for a message that says something of its own: it comes even while another is unread.
+pub fn io_interest_event(key: u64, msg_id: u32, body: *const c_void, size: u32) -> bool {
+    let _h = IpcHold::new();
+    notify_interest(key, msg_id, body, size, false)
+}
+
 pub fn add_modem_interest(
     service: crate::baseband::ServiceKind,
     service_node: u64,

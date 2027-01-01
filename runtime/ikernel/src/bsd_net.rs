@@ -4972,6 +4972,8 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 DARWIN_TCP_RXT_CONNDROPTIME => return tcp_drop_timeout(fd, a, get),
                 DARWIN_TCP_INFO | DARWIN_TCP_CONNECTION_INFO if get => return get_darwin_tcp_info(fd, a),
                 0x201 => opt = 25, // Darwin TCP_NOTSENT_LOWAT -> Linux TCP_NOTSENT_LOWAT (25)
+                // TCP_PEER_PID: the kernel's own, for what comes over the USB cable.
+                0x204 if get && crate::usb_mux::from_pc(fd) => return fixed_option(a, || Ok(0i32)),
                 0x20 | 0x105 => {
                     // TCP_CONNECTIONTIMEOUT, TCP_FASTOPEN
                     if !get {
@@ -7152,6 +7154,33 @@ mod tests {
                 assert!(write_guest(len, &8u32));
                 assert_eq!(socket_linger(fd, &args(blocked, len), true, true), fault);
             })
+        });
+    }
+
+    #[test]
+    fn lockdownd_finds_the_kernel_at_the_other_end_of_the_cable_only() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        std::fs::create_dir_all(crate::usb_mux::dir()).unwrap();
+        with_guest_page(|page| {
+            let (value, len) = (page as u64, page as u64 + 8);
+            let peer_pid = |get| {
+                assert!(write_guest(value, &77i32) && write_guest(len, &4u32));
+                let size = if get { len } else { 4 };
+                let fd = server.as_raw_fd();
+                let result = socket_option(fd, &[fd as u64, IPPROTO_TCP as u64, 0x204, value, size], get);
+                // SAFETY: the page is mapped for the whole test.
+                (result, unsafe { read_guest::<i32>(value) })
+            };
+            let none = (Sys::fail(d::ENOPROTOOPT_), Some(77));
+            assert_eq!(peer_pid(true), none, "another process of the phone");
+            std::fs::write(crate::usb_mux::note(peer), b"1").unwrap();
+            assert_eq!(peer_pid(true), (Sys::ok(0), Some(0)));
+            assert_eq!(peer_pid(false), none);
+            std::fs::remove_file(crate::usb_mux::note(peer)).unwrap();
+            assert_eq!(peer_pid(true), none);
         });
     }
 

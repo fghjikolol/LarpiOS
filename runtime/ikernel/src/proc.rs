@@ -210,6 +210,7 @@ fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
     let pipes = crate::bsd::exec_pipes::lock();
     let grants = crate::bsd::sandbox::lock();
     battery::before_fork();
+    crate::usb_mux::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
     hostlink::battery_before_fork();
@@ -249,6 +250,7 @@ fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
     hostlink::battery_after_fork(child == 0);
     crate::brightness::after_fork(child == 0);
     crate::baseband::after_fork(child == 0);
+    crate::usb_mux::after_fork(child == 0);
     battery::after_fork(child == 0);
     crate::bsd::exec_pipes::after_fork(pipes, child == 0);
     if child < 0 && inherit_segments {

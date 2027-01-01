@@ -18,6 +18,7 @@ use std::path::Path;
 use crate::ikernel_host::aod_clock::AodClockMode;
 pub use crate::ikernel_host::options::{detect_guest_os, GuestOs, GuestOsSetting, InputModeSetting};
 use crate::ikernel_host::perf_mode::{PerfMode, NAP_MAX_MIN};
+use crate::ikernel_host::usb_mux::UsbLink;
 /// xh_parse_size, xh_meminfo_value, xh_proc_values: xh-core's (the same rules; a size that overflows is refused).
 pub use xh_core::fs::{meminfo_value, proc_values};
 use xh_core::log::Level;
@@ -732,6 +733,7 @@ const GIVEN_KEYS: &[&str] = &[
     "still-screen-fps",
     "screen-off-saver",
     "aod-clock",
+    "usb-link",
     "screen-off-nap",
     "charge-heat-limit",
     "map-defer",
@@ -1062,6 +1064,9 @@ pub struct Config {
     /// aod-clock=off|auto|always (off; the base S25's row: auto): the host's own clock once iOS has turned its display
     /// off during Always-On Display, or all the time (ikernel_host/aod_clock.rs).
     pub aod_clock: AodClockMode,
+    /// usb-link=android|iphone (android; the base S25's row: iphone): what a PC on the cable finds while iOS runs, adb or
+    /// an iPhone (ikernel_host/usb_mux, docs/usb.md).
+    pub usb_link: UsbLink,
     /// screen-off-nap=0..=240 minutes (0: never): after that long with the screen off, iOS is paused in short naps.
     pub screen_off_nap: u32,
     /// charge-heat-limit=0|1 (0; the base S25's row: 1): the switch slows charging while the case is warm. Only checked here.
@@ -1577,6 +1582,7 @@ impl Config {
             still_screen_fps: 0,
             screen_off_saver: false,
             aod_clock: AodClockMode::Off,
+            usb_link: UsbLink::Android,
             screen_off_nap: 0,
             charge_heat_limit: false,
             map_defer: true,
@@ -1917,6 +1923,7 @@ impl Config {
             }
             "screen-off-saver" => self.screen_off_saver = flag(value)?,
             "aod-clock" => self.aod_clock = named(AodClockMode::parse(value))?,
+            "usb-link" => self.usb_link = named(UsbLink::parse(value))?,
             "screen-off-nap" => self.screen_off_nap = number(value, 0, i64::from(NAP_MAX_MIN))?,
             "charge-heat-limit" => self.charge_heat_limit = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
@@ -2519,6 +2526,10 @@ impl Config {
         take!(self, image, "aod-clock", aod_clock);
         if !self.given("aod-clock") && !image.given("aod-clock") && device.given("aod-clock") {
             self.aod_clock = device.aod_clock;
+        }
+        take!(self, image, "usb-link", usb_link);
+        if !self.given("usb-link") && !image.given("usb-link") && device.given("usb-link") {
+            self.usb_link = device.usb_link;
         }
         take!(self, image, "screen-off-nap", screen_off_nap);
         if !self.given("screen-off-nap") && !image.given("screen-off-nap") && device.given("screen-off-nap") {
@@ -3437,6 +3448,7 @@ impl Config {
             | "still-screen-fps"
             | "screen-off-saver"
             | "aod-clock"
+            | "usb-link"
             | "screen-off-nap"
             | "charge-heat-limit" => self.given(key) || image.given(key),
             "ikernel-gpu-library" => self.ikernel.was_set(key) || image.ikernel.was_set(key),
@@ -3617,6 +3629,7 @@ fn device_key(key: &str) -> bool {
             | "still-screen-fps"
             | "screen-off-saver"
             | "aod-clock"
+            | "usb-link"
             | "screen-off-nap"
             | "charge-heat-limit"
             | "ikernel-gpu-library"
@@ -4360,6 +4373,7 @@ impl Config {
             "still-screen-fps" => self.still_screen_fps.to_string(),
             "screen-off-saver" => on(self.screen_off_saver),
             "aod-clock" => self.aod_clock.as_str().to_string(),
+            "usb-link" => self.usb_link.as_str().to_string(),
             "screen-off-nap" => self.screen_off_nap.to_string(),
             "charge-heat-limit" => on(self.charge_heat_limit),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),

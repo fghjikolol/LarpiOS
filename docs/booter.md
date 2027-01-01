@@ -2660,7 +2660,8 @@ line longer than 2-3 s.
 
 ### 2.9a The USB gadget in the log (`src/usb.rs`, 2026-11-13)
 
-The [opt-in native USB mux](usb.md) adds a FunctionFS interface to the adb gadget during iKernel takeover.
+With [`usb-link=iphone`](usb.md) xnuhost takes the controller for a USB gadget of its own during an iKernel takeover, in which a
+PC finds an iPhone, and gives it back at the end. The switch watcher leaves USB alone for that time.
 The [switch watcher](port-handoff/usb-watcher.md) shares one shell sample of the UDC and cable attributes
 between its state and repair checks. On an SM-S928 takeover, if the original Samsung `sec_charging,adb`
 composite remains unbound after re-arming and a rejected rebind, the second existing attempt can request
@@ -3018,6 +3019,7 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-log-only` | empty | ikernel's `--only PROG,PROG` list: the `ikernel-log` detail kinds (`trap`, `enter`, `vm`, `path`, `caller`, `mach`, `launch`, `memorystatus`) apply to these programs alone; every other program keeps only the always-on lines, so a single guest program (for example `fairplayd.H2`) can be traced without flooding the log |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 | `ikernel-gpu-library` | `stock` (`auto` on `galaxy-s25`) | `stock\|auto\|tuned`: which `libreims_vgpu.so` the GPU host loads ([gpu.md](gpu.md#the-tuned-library-base-galaxy-s25)) |
+| `usb-link` | `android` (`iphone` on `galaxy-s25`) | `android\|iphone`: what a PC on the cable finds while iOS runs, adb or an iPhone ([usb.md](usb.md)). Takeover only |
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
 | `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |

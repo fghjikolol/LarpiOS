@@ -24,7 +24,7 @@ request `adb` alone. This uses the existing two attempts per debounced connectio
 The fallback requires running takeover on `SM-S928*`, stopped zygote, debugging and repairs enabled,
 a live cable, unchanged controller originally bound, matching saved and live `sec_charging,adb`,
 configfs and FunctionFS ready, an empty UDC and `not attached`. The watcher checks the four named
-Samsung links in order, rejects an extra `f5` link and excludes native mux sessions. It edits no
+Samsung links in order and rejects an extra `f5` link. It edits no
 links, IDs, persistent properties or saved baseline. The normal [One UI return](../../oneos/interface.md#6a-usb-and-adb-during-a-session)
 restores the original configuration before zygote and re-arms USB after the framework starts.
 To roll back, stage the previous switch script between sessions. The existing `usb-repair.off` disables

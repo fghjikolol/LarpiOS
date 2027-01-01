@@ -12,6 +12,8 @@
 #     usb-watch.off and when the session is over; with USB debugging off it does nothing;
 #   - Android takeover replaces accessory,adb with adb using the same re-arm budget and restores One UI's config;
 #   - a failed S24 Ultra composite gets adb alone on the second takeover re-arm, then One UI's config on return;
+#   - while xnuhost has the port for usb-link=iphone (session/usb-mux/port) the watcher does nothing, and the return
+#     gives Android its port back after a crash, with USB debugging off as well;
 #   - the return (oneios_return.sh --usb-restore) puts back only what differs, through init or by the UDC file;
 #   - the session's order: the record in step 1, the watcher after the framework's stop, the watcher ended in the
 #     return's first step and the restore before One UI's zygote starts; no listing of /sys/class/udc or the gadget.
@@ -160,6 +162,19 @@ SH
   echo configured > "$U/sys/class/udc/$CTRL/state"; echo 1 > "$U/sys/class/power_supply/usb/online"
   p0=$(polls); wait_for 20 polls_past $((p0 + 12))
   [ "$(grep -c . "$U/log/setprop")" = "$before" ] && ok "usb watcher: a replug that enumerates changes nothing" || bad "usb watcher: a good replug" "$(setprops)"
+  # a PC finds an iPhone on the port (usb-link=iphone): an unbound gadget and a stopped adbd are no fault of Android's now
+  local m=$C/../session/usb-mux
+  mkdir -p "$m"; printf %s "$CTRL" > "$m/port"
+  wait_for 10 grep -q "a PC finds an iPhone on this port now" "$U/usb.log"
+  before=$(grep -c . "$U/log/setprop")
+  : > "$U/config/usb_gadget/g1/UDC"; setp init.svc.adbd stopped
+  p0=$(polls); wait_for 20 polls_past $((p0 + 25))
+  [ "$(grep -c . "$U/log/setprop")" = "$before" ] && [ ! -s "$U/config/usb_gadget/g1/UDC" ] &&
+    ok "usb watcher: leaves the port alone while a PC finds an iPhone" || bad "usb watcher: wrote beside the iPhone" "$(setprops)"
+  rm -f "$m/port"
+  wait_for 20 grep -Fxq "$CTRL" "$U/config/usb_gadget/g1/UDC" && wait_for 20 grep -qx 'init.svc.adbd=running' "$U/props" &&
+    grep -q "Android has its USB port back" "$U/usb.log" &&
+    ok "usb watcher: repairs Android's USB again once the port is Android's" || bad "usb watcher: after the iPhone" "$(tail -n 4 "$U/usb.log" | tr '\n' '|')"
   touch "$C/usb-watch.off"
   wait_for 10 sh -c "! kill -0 $wp" && grep -q "usb: ended (control/usb-watch.off)" "$U/usb.log" && ok "usb watcher: ends on usb-watch.off" ||
     { bad "usb watcher: did not end on usb-watch.off"; kill "$wp" 2>/dev/null; }
@@ -300,18 +315,23 @@ SH
   local g=$U/config/usb_gadget/g1
   mkdir -p "$g/functions/ffs.adb"
   ln -s "$g/functions/ffs.adb" "$g/configs/b.1/f1"
-  echo 0x04e8 > "$g/idVendor"; echo 0x6860 > "$g/idProduct"
-  touch "$C/../usb-mux.on"
-  run_sw --usb-save >/dev/null
-  mkdir "$g/functions/ffs.oneios"
-  ln -s "$g/functions/ffs.oneios" "$g/configs/b.1/oneios_mux"
-  echo 0x05ac > "$g/idVendor"; echo 0x12a8 > "$g/idProduct"
-  rm -f "$C/../usb-mux.on"
-  check "usb mux: return recovers after SIGKILL" 0 "usb-mux: Android gadget IDs and links restored" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
-  [ ! -L "$g/configs/b.1/oneios_mux" ] && [ ! -d "$g/functions/ffs.oneios" ] &&
-    [ -L "$g/configs/b.1/f1" ] && grep -qx "$CTRL" "$g/UDC" && grep -qx 0x04e8 "$g/idVendor" &&
-    grep -qx 0x6860 "$g/idProduct" && [ ! -e "$U/log/setprop" ] &&
-    ok "usb mux: original IDs, adb and UDC survive" || bad "usb mux: incomplete rollback"
+  # A crash of xnuhost while a PC found an iPhone (usb-link=iphone): its gadget still has the port.
+  local i=$U/config/usb_gadget/oneios
+  iphone() { mkdir -p "$m" "$i"; echo "$CTRL" > "$i/UDC"; printf %s "$CTRL" > "$m/port"; printf %s "$CTRL" > "$m/was-bound"; : > "$g/UDC"; }
+  iphone
+  check "usb mux: the return recovers after a crash" 0 "usb-mux: Android has its USB port back \($CTRL\)" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ -z "$(cat "$i/UDC")" ] && grep -qx "$CTRL" "$g/UDC" && [ ! -e "$m/port" ] && [ ! -e "$m/was-bound" ] && [ ! -e "$U/log/setprop" ] &&
+    ok "usb mux: the port is Android's, and no property was set" || bad "usb mux: after a crash" "$(setprops)"
+  iphone; mv "$C/base/usb" "$C/base/usb.keep"; echo adb=0 > "$C/base/usb"
+  check "usb mux: with USB debugging off Android has its port back too" 0 "usb: USB debugging was not enabled at the switch" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  grep -qx "$CTRL" "$g/UDC" && [ -z "$(cat "$i/UDC")" ] && ok "usb mux: MTP and charging without adb" || bad "usb mux: USB debugging off"
+  iphone; rm -f "$m/was-bound"
+  check "usb mux: a port that Android did not use stays unused" 0 "usb: USB debugging was not enabled at the switch" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ ! -s "$g/UDC" ] && [ ! -e "$m/port" ] && ok "usb mux: nothing bound that was not" || bad "usb mux: bound something"
+  iphone; printf '../../x' > "$m/port"
+  env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore > /dev/null 2>&1
+  [ ! -s "$g/UDC" ] && ok "usb mux: a name that is no controller is not written" || bad "usb mux: wrote $(cat "$g/UDC")"
+  mv "$C/base/usb.keep" "$C/base/usb"; echo "$CTRL" > "$g/UDC"
   setp sys.usb.config adb; setp sys.usb.state adb; setp init.svc.adbd stopped; : > "$U/config/usb_gadget/g1/UDC"
   check "usb return: One UI's config, through init" 0 "usb: sys.usb.config adb -> mtp,adb \(One UI's\)" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
   [ "$(prop sys.usb.config)" = mtp,adb ] && [ "$(prop init.svc.adbd)" = running ] && grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" &&
@@ -421,11 +441,6 @@ SH
   [ "$(setprops)" = "$normal$normal" ] &&
     ok "usb watcher: hosted never selects adb alone for failed Samsung composite" ||
     bad "usb watcher: hosted composite" "$(setprops)"
-  touch "$C/../usb-mux.on"
-  composite_case takeover
-  [ "$(setprops)" = "$normal$normal" ] &&
-    ok "usb watcher: no adb-only fallback with native mux" || bad "usb watcher: mux composite" "$(setprops)"
-  rm -f "$C/../usb-mux.on"
   composite_case takeover SM-S938B
   [ "$(setprops)" = "$normal$normal" ] &&
     ok "usb watcher: other models retain composite policy" || bad "usb watcher: wrong model" "$(setprops)"

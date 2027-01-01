@@ -1,62 +1,149 @@
-# Native USB mux alongside adb
+# A PC on the USB cable
 
-**Experimental, host-tested only.** No phone boot, USB enumeration, Trust prompt, pairing or app install
-has been verified for this change. Hosted XNU and the default native session keep their ordinary USB path.
+`usb-link` says what a PC on the cable finds while iOS runs. The app has it as the switch "USB cable to a PC", group Session.
 
-## Enable and roll back
+| `usb-link` | What a PC finds | adb over USB |
+|---|---|---|
+| `android`, the default | Android's gadget, as at the switch | works, and the [session's watcher](../oneos/interface.md#6a-usb-and-adb-during-a-session) keeps it |
+| `iphone`, the default of the base Galaxy S25 only | an iPhone, as soon as iOS can answer it | waits until the return to Android |
 
-Stage the matching native runtime, including `xnuhost`, `ikernel`, `oneios_switch.sh` and `oneios_return.sh`.
-Before a native takeover, create the empty root-owned file `/data/local/tmp/oneios/usb-mux.on` on the phone.
-Remove it before the next switch to roll back. No iOS image change is needed. The switch must find USB
-debugging enabled, adbd running, FunctionFS ready, configfs in use and USB repairs enabled. A pre-existing
-OneiOS function, a missing adb link, an accessory function or changed IDs prevent attachment.
+iKernel in Android takeover only.
 
-The switch saves the original VID/PID in read-only `control/base/usb`. In the private session mount namespace,
-xnuhost mounts FunctionFS under `/data/session/usb-mux/ffs` and adds `functions/ffs.oneios` to
-`configs/b.1/oneios_mux` on Android's existing `g1`. It retains the adb function and serial number.
-The device re-enumerates as `05ac:12a8` with a bulk `ff/fe/02` interface. Expect a temporary USB disconnect.
-Desktop adb permissions or drivers may need to recognize the changed IDs. Keep a separate return path available
-for initial validation. No Android Auto or Android Open Accessory negotiation is involved.
+**Tested with Linux's USB stack on a virtual cable and the real usbmuxd. No phone has run it, and no Windows PC has seen it.**
+The Trust prompt, pairing, iTunes, 3uTools and an app's installation are untried.
 
-On exit xnuhost removes the link, restores the original IDs and rebinds the controller. If killed, the private
-mount dies with the session. The return script uses the saved IDs and named link to clean up before the
-existing adb recovery. No persistent USB property is changed by the mux.
+## What happens
 
-## What crosses the connection
+1. At the start of a session xnuhost makes a USB gadget of its own, `/config/usb_gadget/oneios`, beside Android's `g1`, which it
+   never changes. Android keeps the controller and adb works.
+2. ikernel sees launchd listen on lockdownd's port, 62078, and tells xnuhost the device's ID first. xnuhost takes the controller
+   from `g1` and gives it to its gadget: a PC sees Android go and an iPhone come.
+3. The PC chooses the third configuration, and its iPhone software opens the mux. iOS hears that a PC is there.
+4. Each connection that the PC opens goes to iOS's own port over the loopback interface. lockdownd and the services behind it
+   do the rest: Trust, pairing, TLS, files. Nothing of that is changed or read on the way.
+5. When the cable comes out, every connection ends and iOS hears that the PC is gone. The next plug-in starts anew.
+6. At the end of the session the controller goes back to `g1`, if `g1` had it. After a crash the return script does it
+   (`usb_mux_restore`), and so does the next start of iOS within the session.
 
-The device implements the [usbmuxd v2 wire format](https://github.com/libimobiledevice/usbmuxd/blob/master/src/device.c)
-and [bulk interface](https://github.com/libimobiledevice/usbmuxd/blob/master/src/usb.h). It accepts up to 16
-concurrent streams. Control events and network sockets use blocking poll, with a separate FunctionFS bulk reader.
-Disable or disconnect drops all streams. A blocked local write resets the affected stream.
+The gadget's folder stays, without a controller, until the phone restarts: on android15-6.6 the removal of any gadget takes the
+parent device of Android's USB accessory functions along.
 
-Native boot 20 recorded `com.apple.mobile.lockdown` and its `MyUnixSocket` setup. The stock 24B156
-launchd cache also declares IPv4 and IPv6 listeners on 62078. The bridge never uses the privileged local
-lockdown socket. The native socket adapter publishes launchd's 62078 and lockdownd's own listeners in a
-private session directory. The host checks the live descriptor and inode, connects only over loopback,
-and waits up to five seconds for lockdownd's accept of that port pair before sending SYN-ACK or forwarding
-any payload. Missing and stale registrations get a reset. The guest reports `AppleUSBDeviceMux.IsActive`
-only after v2 setup and clears it on disconnect.
+## The device
 
-The bridge passes bytes unchanged. It leaves peer checks, Trust, pairing records, TLS and service authorization
-to iOS. Stock lockdownd can still reject a loopback peer. USB notification delivery, serial versus guest UDID
-matching and service handoff require testing. A mux handshake proves none of those.
+What Apple's driver for Windows and usbmuxd look for decides the layout (`runtime/xnuhost/src/ikernel_host/usb_mux/gadget.rs`):
 
-## Validation
+- 05ac:12a8, "Apple Inc.", "iPhone", and the device's ID without its dash as the serial number (24 digits).
+- Three configurations. `appleusb.inf` takes the third one (`OriginalConfigurationValue` 2, which
+  [counts from 0](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/selecting-the-configuration-for-a-multiple-interface--composite--usb-d))
+  and looks for the mux on its interface 1 (`MI_01`).
 
-Run from the checkout root:
+| Configuration | Interface 0 | Interface 1 |
+|---|---|---|
+| 1, "PTP" | camera, `06/01/01`, no endpoint | |
+| 2, "iPod USB Interface" | camera, `06/01/01`, no endpoint | |
+| 3, "PTP + Apple Mobile Device" | camera, `06/01/01`, no endpoint | usbmux, `ff/fe/02`, a bulk endpoint each way |
+
+- An interface 0 that is no camera makes the phone one in restore mode to that driver, and one FunctionFS function shared by
+  the configurations ends with code 10 (both found by [iDroid #3189](https://github.com/tiann/iDroid/pull/3189)). So each has a
+  function of its own. The camera has no photos: nothing answers PTP.
+- Requests to the device, which come before a configuration is chosen as well: `c0/45` (which mode?) is answered with
+  `3 3 3 0`, `40/40` (more current for charging) with yes, everything else with a stall, at once.
+
+## The mux
+
+[Version 2 of Apple's USB mux](https://github.com/libimobiledevice/usbmuxd/blob/master/src/device.c): frames with a TCP header.
+
+- A frame may come in pieces. Transfers go through Linux AIO on the endpoints, as adbd's do, up to four of 16 KiB each way, so
+  neither a PC that reads nothing nor an idle one holds up anything.
+- The PC may send 128 KiB on a connection before iOS has read it, and hears how much iOS has taken. So a large upload waits for
+  a slow service and is not cut.
+- Up to 64 connections. lockdownd has 30 s to accept one, since launchd starts it for the first.
+
+## What iOS is told
+
+In `/data/session/usb-mux`, which iOS cannot see, the two programs leave each other notes:
+
+| File | By | Meaning |
+|---|---|---|
+| `ready` | xnuhost | a session with `usb-link=iphone`: the device tree has the USB function and its driver |
+| `udid` | ikernel | the chip's ID and the unique one, as in MobileGestalt's `UniqueDeviceID` |
+| `listen-4-PORT`, `listen-6-PORT` | ikernel | launchd or lockdownd listens there: process, descriptor and socket, which are checked before each use |
+| `port`, `was-bound` | xnuhost | the controller is ours, and `g1` had it |
+| `active` | xnuhost | a PC uses the third configuration |
+| `peer-4-PORT`, `peer-6-PORT` | xnuhost | this local port is the PC's end of a connection |
+
+- **`TCP_PEER_PID`.** lockdownd asks which process is at the other end of a connection, and takes the kernel only (process 0),
+  from which an iPhone's USB driver connects. ikernel says 0 for the ports noted in `peer-*`, and has no answer for any other, as
+  before: no app gets at lockdownd this way.
+- **`IsActive`** of the function `AppleUSBMux` (`IOUSBDeviceInterface`) and of its driver `AppleUSBDeviceMux` is true while
+  `active` is there. Those with a general interest in the driver get `0xe3ff8201` with 1 for a PC that has come and 0 for one that
+  is gone, each time, in order.
+- **`SO_NOSIGPIPE`** holds for write(2) as well. A PC ends a connection whenever it likes, and Linux would end the service that
+  writes to it then (also from iDroid #3189).
+
+## On the PC
+
+- Windows needs Apple's driver and its connection service: iTunes, or Apple Devices from the Microsoft Store.
+- Linux needs usbmuxd. `idevice_id -l` shows the ID, `ideviceinfo -s` what iOS says before it trusts the PC, `idevicepair pair`
+  asks for the Trust prompt.
+- Not there: photos (PTP), the phone as a network adapter, Xcode's own pairing, the restore mode.
+
+## Turn it off
+
+Set the switch to `android`. `usb-repair.off` in the stage keeps OneiOS away from USB altogether. `usb-mux.on`, a file that
+switched the first version on, still means `iphone`.
+
+That first version (2026-12) had the mux as an extra interface of Android's gadget. No PC could use it: Windows looks for
+another layout, the watcher gave the phone Samsung's IDs back at every replug, and lockdownd refused the connection.
+
+## Proof lines
+
+In `xnuhost.log`:
+
+```text
+usb-mux: ready: a PC finds an iPhone once iOS listens, until then Android's USB stays
+usb-mux: iOS listens: a PC now finds the iPhone 00008150..., adb waits until the return
+usb-mux: a PC uses the iPhone link (512-byte packets)          1024 with USB 3
+usb-mux: the PC's iPhone software is connected (mux v2)
+usb-mux: lockdownd accepted TCP 62078
+usb-mux: the PC is gone
+usb-mux: Android has its USB back
+```
+
+- `a PC took configuration 1, which has no iPhone link` and nothing after it: the PC has no iPhone software.
+- `no iPhone for a PC this time, Android keeps USB: ...`: the gadget could not be made, and the line says why.
+- `no lockdownd accept for TCP 62078`: lockdownd did not come up.
+- `control/usb.log`: `a PC finds an iPhone on this port now (usb-link=iphone): adb waits for the return`.
+
+## Tests
 
 ```sh
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib usb_mux
 cargo test --manifest-path runtime/ikernel/Cargo.toml usb_mux
 ```
 
-Host tests cover descriptors, gadget ownership, rollback, malformed packets, real loopback data in both
-directions, zero receive credit, stale listeners and the accept confirmation. The stand-in phone's
-`tools/oneios-tool/tests/phone/usb.sh` also checks interrupted-session cleanup with the adb link intact.
+`tools/oneios-tool/tests/phone/usb.sh` has the scripts' part ([how to run it](port-handoff/usb-watcher.md#host-checks-and-phone-proof)).
 
-On a test phone, verify that adb reconnects and stays usable through unplug/replug, including after return.
-Look for `usb-mux: linked composite adb + mux`, `usb-mux: v2 setup received` and
-`usb-mux: lockdownd accepted TCP 62078` in xnuhost.log. Check desktop discovery with `idevice_id -l`,
-confirm that declining Trust denies access, then test normal user-approved pairing with `idevicepair validate`.
-Require a real service exchange before claiming paired operation. Check `usb-mux: Android gadget restored`
-or the return log's `usb-mux: Android gadget IDs and links restored`, the original IDs and a working adb session.
+One more test needs root, usbmuxd, libimobiledevice's tools and a kernel with Linux's virtual cable, `dummy_hcd`. It is the PC
+and the phone at once: the layout as Windows reads it, the requests, `idevice_id` and `ideviceinfo` through the real usbmuxd to a
+stand-in lockdownd, 48 MB there and back, the cable out in the middle of it, three plug-ins in each of two sessions, and
+Android's gadget back after each while "init" tries to take the port the whole time.
+
+```sh
+runtime/target/debug/deps/xnuhost-* --ignored --nocapture --exact \
+  ikernel_host::usb_mux::cable_tests::a_real_usbmuxd_finds_the_iphone_on_a_virtual_cable
+```
+
+It takes over the machine's usbmuxd and the lockdown folder, so give it a kernel of its own. Linux 6.6 built with `ARCH=um`
+(user-mode Linux) runs it as a program, with the machine's own files (`rootfstype=hostfs rootflags=/`) and an init script that
+mounts proc, sysfs, devtmpfs, configfs and an empty `/run`, `/tmp` and `/var/lib/lockdown`. Beside `defconfig` it needs
+`USB`, `USB_GADGET`, `USB_DUMMY_HCD`, `USB_CONFIGFS`, `USB_CONFIGFS_F_FS`, `USB_CONFIGFS_ACM`, `CONFIGFS_FS` and `AIO`. On the kernel's
+command line `dummy_hcd.is_super_speed=1` makes it USB 3, and `dummy_hcd.is_high_speed=0` USB 1.
+
+Passed on 2027-01-01 with Linux 6.6.60 at all three speeds.
+
+## Credits
+
+The layout, the requests and the process number are what [iDroid #3189](https://github.com/tiann/iDroid/pull/3189) by iamr0s
+and [ios-hyper #28](https://github.com/melvincarroz/ios-hyper/pull/28) by jiuyan660 found with Windows PCs. The first version of this link
+is the OneiOS project's.

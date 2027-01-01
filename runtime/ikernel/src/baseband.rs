@@ -454,7 +454,7 @@ pub fn build_async_result64_msg(
 }
 
 // IPC supplies the notifier send right and the retained provider descriptor on copyout.
-fn interest_body(refs: &[u64; 8], message_type: u32, arg_bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn interest_body(refs: &[u64; 8], message_type: u32, arg_bytes: &[u8]) -> Vec<u8> {
     let payload_arg = if arg_bytes.is_empty() { &[0u8; 8][..] } else { arg_bytes };
     let content_size = (4 + payload_arg.len()) as u32;
     let total = 72 + content_size as usize;

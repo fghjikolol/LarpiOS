@@ -137,6 +137,11 @@ iDroid's by weishu, jackie099 and others, each with its author
 [start order](docs/s25.md#base-s25-who-runs-first-while-ios-starts-2026-12-31) of the same phone is a Rust port of
 Arlia Étoile's ([#5682](https://github.com/tiann/iDroid/pull/5682)).
 
+What a Windows PC wants of [an iPhone on the cable](docs/usb.md) was found by iamr0s in
+[iDroid #3189](https://github.com/tiann/iDroid/pull/3189) and by jiuyan660 in
+[ios-hyper #28](https://github.com/melvincarroz/ios-hyper/pull/28): the three configurations, the camera on the first interface,
+the mode request, and lockdownd's question for the process at the other end. The code here is OneiOS's own.
+
 ## The Galaxy S25 Gunyah runtime, by Cris
 
 [Cris (crisazas)](https://github.com/crisazas) booted iOS 27 in native EL1 on Qualcomm's Gunyah on a locked-bootloader

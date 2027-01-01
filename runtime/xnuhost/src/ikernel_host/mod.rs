@@ -47,7 +47,7 @@ pub mod supervisor;
 pub mod thermal_link;
 pub mod touch;
 pub mod unixlink;
-mod usb_mux;
+pub mod usb_mux;
 mod vpn_routes;
 pub mod wire;
 
