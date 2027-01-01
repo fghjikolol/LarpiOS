@@ -1,0 +1,45 @@
+# The Mac tests of SpringBoard's library, before the real build runs them. Nothing of it ships.
+name: mac look
+on:
+  push:
+    branches: ['look-mac*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  mac:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test SpringBoard's library on this Mac
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -Iuserland/tests/mock-darwin \
+            userland/tests/always_on.m -framework Foundation -o "$RUNNER_TEMP/always-on"
+          "$RUNNER_TEMP/always-on"
+          t="$RUNNER_TEMP/watch" run=/private/var/oneios/run
+          mkdir -p "$t"
+          sudo mkdir -p "$run"
+          sudo chown "$(id -u)" "$run"
+          cat > "$t/main.m" <<'MAIN'
+          #import <Foundation/Foundation.h>
+          int main(void)
+          {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 24 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{ exit(0); });
+              dispatch_main();
+          }
+          MAIN
+          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Iuserland/boot-guard "$t/main.m" \
+            userland/boot-guard/oneios_low_power.m -framework Foundation -o "$t/SpringBoard"
+          cp "$t/SpringBoard" "$t/other"
+          # Another program, and a SpringBoard that was not asked, say nothing.
+          ONEIOS_SPRINGBOARD_WATCH=low-power "$t/other" &
+          "$t/SpringBoard" &
+          ONEIOS_SPRINGBOARD_WATCH=always-on,guard "$t/SpringBoard" &
+          wait
+          test ! -e "$run/low_power.request"
+          ONEIOS_SPRINGBOARD_WATCH=low-power,always-on "$t/SpringBoard"
+          grep -Fx '{"action":"low_power","enable":false}' "$run/low_power.request"
+          rm "$run/low_power.request"
