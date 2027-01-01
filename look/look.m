@@ -67,7 +67,8 @@ static void request(NSInteger state)
 
 static BOOL yes(id self, SEL _cmd) { return YES; }
 
-static void at(double second, dispatch_block_t work) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(second * NSEC_PER_SEC)), dispatch_get_main_queue(), work); }
+// LOOK_LATER: how much longer a slow machine gets for SpringBoard's start.
+static void at(double second, dispatch_block_t work) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((second + atof(getenv("LOOK_LATER") ?: "0")) * NSEC_PER_SEC)), dispatch_get_main_queue(), work); }
 
 __attribute__((constructor))
 static void look(void)

@@ -113,7 +113,7 @@ static BOOL start(void)
     [backlight addObserver:watch];
     assertion = [[holder alloc] initWithExplanation:@"OneiOS: the panel has no FlipBook" attributes:@[ [flipbook disableFlipbook] ]];
     [assertion acquireWithObserver:nil];
-    tell([backlight backlightState], [NSString stringWithFormat:@"its Always-On Display is live: %@", assertion]);
+    tell([backlight backlightState], [NSString stringWithFormat:@"asked for a live Always-On Display: %@", assertion]);
     return YES;
 }
 
