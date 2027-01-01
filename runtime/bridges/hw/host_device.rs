@@ -669,6 +669,8 @@ static TABLE: [HostDevice; 27] = [
             "ONEIOS_START_ORDER=1",
             // drivers/audio/README.md, "The first start, before iOS needs it": [I], host-tested.
             "ONEIOS_AUDIO_MIC_REHEARSE=1",
+            // runtime/bridges/thermal/README.md, "Load accounting": twice a minute, which programs keep the CPU busy.
+            "ONEIOS_LOAD_DETAIL=1",
         ],
         takeover: true,
     },

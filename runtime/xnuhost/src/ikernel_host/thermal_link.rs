@@ -34,7 +34,7 @@ use onebridges::thermal::{
 use xh_core::{loge, logi};
 
 use super::color_transform;
-use super::control_link::ControlReporter;
+use super::control_link::{ControlReporter, Program};
 use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
 use super::realtime::{
@@ -1495,6 +1495,15 @@ impl ThermalAlsLink {
                 })));
             }
 
+            if let Some(control) = cfg.control.clone() {
+                t.on_load(Some(Arc::new(move |busiest| {
+                    control.report(|reports| {
+                        reports.busiest =
+                            busiest.into_iter().map(|(name, core_pct)| Program { name, core_pct }).collect();
+                    });
+                })));
+            }
+
             let level_cb = level.clone();
             let file_cb = cfg.pressure_file.clone();
             let guest_file_cb = cfg.guest_pressure_file.clone();
@@ -1600,6 +1609,7 @@ impl ThermalAlsLink {
         if let Some(t) = self.thermal.lock().unwrap_or_else(|e| e.into_inner()).take() {
             t.on_report(None);
             t.on_sample(None);
+            t.on_load(None);
             t.close();
         }
         // Closing thermal drops the last sender. Finish any scan and restore

@@ -20,6 +20,10 @@ use xh_core::time::monotonic_ms;
 
 /// A listener; runs on the worker thread without the bridge's locks.
 pub type Listener = Arc<dyn Fn(&State) + Send + Sync>;
+/// Takes the busiest programs (`procs::busiest`). It runs with the bridge's lock held and must not call the bridge.
+pub type LoadListener = Arc<dyn Fn(Vec<(String, u32)>) + Send + Sync>;
+/// How many of them.
+const BUSIEST: usize = 6;
 
 /// How the bridge opens. [`Options::from_env`] is what xnuhost opens with (C: `br_thermal_open(NULL)`).
 #[derive(Clone, Debug, Default)]
@@ -131,6 +135,7 @@ struct Run {
     cap_fn: Option<Listener>,
     report_fn: Option<Listener>,
     sample_fn: Option<Listener>,
+    load_fn: Option<LoadListener>,
     now: State,
     sent: State,
     sent_ms: u64,
@@ -286,8 +291,12 @@ impl Shared {
             let dt = now.total().saturating_sub(run.load.total());
             let ncpu = u64::from(now.ncpu.max(1));
             let seconds = (now.ms.saturating_sub(run.load.ms) + 500) / 1000;
-            if let Some(line) = procs::line(previous, &procs, dt, ncpu, seconds, &|pid| named.get(&pid).cloned()) {
+            let program = |pid: i32| named.get(&pid).cloned();
+            if let Some(line) = procs::line(previous, &procs, dt, ncpu, seconds, &program) {
                 br_info!("thermal: {line}");
+            }
+            if let Some(load_fn) = &run.load_fn {
+                load_fn(procs::busiest(previous, &procs, dt, ncpu, BUSIEST, &program));
             }
             let name = |pid: i32| {
                 named.get(&pid).cloned().or_else(|| procs.procs.get(&pid).map(|p| p.comm.clone())).unwrap_or_default()
@@ -488,8 +497,10 @@ impl Thermal {
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
         let mut battery_units = Units::for_current(if o.environment { Units::current_override() } else { None });
         let (load, stat_text) = HostLoad::read_with_stat(&sensors.root, &mut battery_units);
-        // Restrict additional /proc and cpufreq reads to the measured SM-S938 profile.
-        let detailed = o.environment && crate::hw::host_read("", &sensors.root).is_ok_and(|facts| is_s25_ultra(&facts));
+        // Restrict additional /proc and cpufreq reads to the measured SM-S938 profile, and a row that asks for them.
+        let detailed = o.environment
+            && (std::env::var("ONEIOS_LOAD_DETAIL").as_deref() == Ok("1")
+                || crate::hw::host_read("", &sensors.root).is_ok_and(|facts| is_s25_ultra(&facts)));
         let procs = detailed.then(|| Procs::read(&sensors.root, &[]));
         let clocks = Clocks::sample(&sensors.root, stat_text.as_deref(), None, detailed);
         let shared = Shared {
@@ -612,6 +623,12 @@ impl Thermal {
         lock(&self.shared.run).sample_fn = listener;
     }
 
+    /// The busiest programs of each load interval with their shares of one core, where those are read
+    /// (`ONEIOS_LOAD_DETAIL=1`).
+    pub fn on_load(&self, listener: Option<LoadListener>) {
+        lock(&self.shared.run).load_fn = listener;
+    }
+
     /// Stops the worker (the same as dropping it).
     pub fn close(self) {}
 }
@@ -639,6 +656,7 @@ fn empty_run() -> Run {
         cap_fn: None,
         report_fn: None,
         sample_fn: None,
+        load_fn: None,
         now: State::default(),
         sent: State::default(),
         sent_ms: 0,

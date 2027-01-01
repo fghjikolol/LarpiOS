@@ -929,6 +929,51 @@ fn processes_line_display_helper_is_ours() {
     );
 }
 
+/// In the native engine iOS's programs have names, and they are below the engine's first process, which is iOS's launchd.
+#[test]
+fn processes_line_names_ioss_programs_in_the_native_engine() {
+    let p = |ppid: i32, comm: &str, ticks: u64| Proc { ppid, comm: comm.into(), state: 'S', ticks, start: 1 };
+    let mut was = Procs { me: 10, ..Procs::default() };
+    for (pid, ppid, comm) in [
+        (10, 1, "xnuhost"),
+        (20, 10, "launchd"),
+        (21, 20, "backboardd"),
+        (22, 20, "searchd"),
+        (23, 22, "searchd"),
+        (30, 10, "ikernel-gpuhost"),
+        (31, 10, "oneios-audio"),
+        (2, 0, "kthreadd"),
+        (40, 2, "kswapd0"),
+        (50, 1, "composer"),
+    ] {
+        was.procs.insert(pid, p(ppid, comm, 0));
+    }
+    assert_eq!([20, 21, 23, 30, 31, 50].map(|pid| procs::kind(&was, pid)), {
+        use Kind::{Host, Ios, Ours};
+        [Ios, Ios, Ios, Ours, Ours, Host]
+    });
+    let mut now = was.clone();
+    for (pid, ticks) in [(10, 300), (21, 1500), (22, 600), (23, 600), (30, 900), (31, 30), (40, 300), (50, 150)] {
+        now.procs.get_mut(&pid).unwrap().ticks = ticks;
+    }
+    let name = |pid: i32| (pid == 50).then(|| "vendor.composer-service".to_owned());
+    let line = procs::line(&was, &now, 24000, 8, 30, &name).unwrap();
+    assert!(
+        line.starts_with(
+            "30 s processes: xnuhost 10%; iOS's programs 90% in 4 (backboardd 50%, searchd 40%); ours 31% ("
+        ),
+        "{line}"
+    );
+    assert_eq!(procs::hot(&was, &now, 24000, 8), [21, 30], "their threads are looked at");
+    let most = procs::busiest(&was, &now, 24000, 8, 5, &name);
+    let most: Vec<_> = most.iter().map(|(n, pct)| (n.as_str(), *pct)).collect();
+    assert_eq!(
+        most,
+        [("backboardd", 50), ("searchd", 40), ("OneiOS graphics", 30), ("OneiOS", 11), ("Android's kernel", 10)]
+    );
+    assert!(procs::busiest(&was, &was, 24000, 8, 5, &name).is_empty());
+}
+
 #[test]
 fn exynos_sysfs_cluster_and_memory_temperatures() {
     let b = Base::new("exynos-zones");

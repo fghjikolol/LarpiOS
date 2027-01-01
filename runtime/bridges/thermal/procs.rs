@@ -7,9 +7,11 @@
 //! into xnuhost, iOS's task processes (the busiest by pid: `oneios-tool phone profile --name` names one), our other
 //! helpers (xnuhost's other descendants and the `oneios-*` programs), kernel threads (a kworker by the workqueue its
 //! name carries, `kworker/u17:3-kgsl_worker` -> `kworker kgsl_worker`), and the rest of the host by program, the
-//! busiest first.
+//! busiest first. In the native engine (iKernel) iOS's programs are processes with names of their own, below the engine's:
+//! they are listed by name. [`busiest`] is the same for the OneiOS app in iOS.
 //!
-//! And for each process outside iOS that took a quarter of a core or more (zm135: `audiohalservice.qti 97-99%`,
+//! And for each process outside iOS, and each of the native engine's iOS, that took a quarter of a core or more (zm135:
+//! `audiohalservice.qti 97-99%`,
 //! `android.hardware.sensors-service.multihal 90-99%` all session long), the "thermal: N s busy threads:" line: its
 //! busiest thread by name, its share, state, context switches a second, and the system call and kernel function it was
 //! in at the reading (`/proc/PID/task/TID/syscall`, `wchan`): a thread that spins in user space, one that polls with
@@ -146,14 +148,17 @@ fn delta(was: &HashMap<i32, Proc>, pid: i32, p: &Proc) -> u64 {
 pub enum Kind {
     Xnuhost,
     Task,
+    /// A program of iOS in the native engine.
+    Ios,
     Ours,
     Kernel,
     Host,
 }
 
 /// The kind of `pid` in `now`: xnuhost itself; an iOS task (a child of a `xnuhost-tasks` child of xnuhost, or that
-/// factory); our helper (another descendant of xnuhost, or a program named `oneios*`); a kernel thread (kthreadd, 2,
-/// and its children); the rest of the host.
+/// factory); a program of iOS (the native engine, `ikernel` and then iOS's launchd, and its descendants); our helper
+/// (another descendant of xnuhost, or a program named `oneios*`); a kernel thread (kthreadd, 2, and its children); the rest
+/// of the host.
 pub fn kind(now: &Procs, pid: i32) -> Kind {
     let Some(p) = now.procs.get(&pid) else { return Kind::Host };
     if now.me != 0 && pid == now.me {
@@ -169,16 +174,17 @@ pub fn kind(now: &Procs, pid: i32) -> Kind {
     if p.comm.starts_with("oneios") {
         return Kind::Ours;
     }
-    // another descendant of xnuhost (a few levels: a helper's own child)
-    let mut at = p.ppid;
-    for _ in 0..6 {
+    // another descendant of xnuhost (a few levels: a helper's own child), by the child of xnuhost that it comes from
+    let (mut first, mut at) = (p, p.ppid);
+    for _ in 0..8 {
         if at <= 1 {
             break;
         }
         if now.me != 0 && at == now.me {
-            return Kind::Ours;
+            return if matches!(first.comm.as_str(), "ikernel" | "launchd") { Kind::Ios } else { Kind::Ours };
         }
-        at = now.procs.get(&at).map_or(0, |q| q.ppid);
+        let Some(next) = now.procs.get(&at) else { break };
+        (first, at) = (next, next.ppid);
     }
     Kind::Host
 }
@@ -238,20 +244,21 @@ pub fn line(
     let share = |d: u64| (d * 100 * ncpu + dt / 2) / dt;
     let mut me = 0u64;
     let mut tasks: Vec<(i32, u64)> = Vec::new();
-    let mut ntasks = 0usize;
+    let (mut ntasks, mut nios) = (0usize, 0usize);
+    let mut ios: HashMap<String, u64> = HashMap::new();
     let mut groups: [HashMap<String, u64>; 3] = Default::default(); // ours, kernel, host
     for (&pid, p) in &now.procs {
         let d = delta(&was.procs, pid, p);
         let k = kind(now, pid);
-        if k == Kind::Task {
-            ntasks += 1;
-        }
+        ntasks += usize::from(k == Kind::Task);
+        nios += usize::from(k == Kind::Ios);
         if d == 0 {
             continue;
         }
         match k {
             Kind::Xnuhost => me += d,
             Kind::Task => tasks.push((pid, d)),
+            Kind::Ios => *ios.entry(p.comm.clone()).or_default() += d,
             Kind::Ours | Kind::Kernel | Kind::Host => {
                 let i = match k {
                     Kind::Ours => 0,
@@ -269,23 +276,68 @@ pub fn line(
     let list = |v: Vec<String>| if v.is_empty() { String::new() } else { format!(" ({})", v.join(", ")) };
     let task_sum: u64 = tasks.iter().map(|t| t.1).sum();
     let mut out = format!("{seconds} s processes: xnuhost {}%", share(me));
-    out += &format!(
-        "; iOS's task processes {}% in {ntasks}{}",
-        share(task_sum),
-        list(tasks.iter().take(NAMED).map(|&(pid, d)| format!("pid {pid} {}%", share(d))).collect())
-    );
-    let titles = ["ours", "kernel threads", "the rest of the host"];
-    for (i, g) in groups.iter().enumerate() {
+    let group = |title: &str, g: &HashMap<String, u64>, count: &str, keep: usize| {
         let mut v: Vec<(&String, &u64)> = g.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         let sum: u64 = v.iter().map(|e| *e.1).sum();
-        let keep = if i == 2 { NAMED_REST } else { NAMED + 1 };
         let named: Vec<String> =
             v.iter().filter(|e| share(*e.1) > 0).take(keep).map(|(n, d)| format!("{n} {}%", share(**d))).collect();
-        out += &format!("; {} {}%{}", titles[i], share(sum), list(named));
+        format!("; {title} {}%{count}{}", share(sum), list(named))
+    };
+    if nios > 0 {
+        out += &group("iOS's programs", &ios, &format!(" in {nios}"), NAMED_REST);
+    } else {
+        out += &format!(
+            "; iOS's task processes {}% in {ntasks}{}",
+            share(task_sum),
+            list(tasks.iter().take(NAMED).map(|&(pid, d)| format!("pid {pid} {}%", share(d))).collect())
+        );
     }
+    out += &group("ours", &groups[0], "", NAMED + 1);
+    out += &group("kernel threads", &groups[1], "", NAMED + 1);
+    out += &group("the rest of the host", &groups[2], "", NAMED_REST);
     out += &format!("; read in {} ms", now.read_us.div_ceil(1000));
     Some(out)
+}
+
+/// The busiest programs between two readings with their shares of one core, for the OneiOS app: iOS's by name, ours and
+/// Android's kernel each as one, the rest of Android by program (`name`, as in [`line`]).
+pub fn busiest(
+    was: &Procs,
+    now: &Procs,
+    dt: u64,
+    ncpu: u64,
+    n: usize,
+    name: &dyn Fn(i32) -> Option<String>,
+) -> Vec<(String, u32)> {
+    let mut sums: HashMap<String, u64> = HashMap::new();
+    for (&pid, p) in &now.procs {
+        let d = delta(&was.procs, pid, p);
+        if d == 0 {
+            continue;
+        }
+        let who = match kind(now, pid) {
+            Kind::Ios => p.comm.clone(),
+            Kind::Xnuhost | Kind::Task => "OneiOS".to_owned(),
+            Kind::Ours if p.comm == "ikernel-gpuhost" => "OneiOS graphics".to_owned(),
+            Kind::Ours => "OneiOS".to_owned(),
+            Kind::Kernel => "Android's kernel".to_owned(),
+            Kind::Host => {
+                let program = name(pid).filter(|n| !n.is_empty()).unwrap_or_else(|| p.comm.clone());
+                if program.contains("OneiOS") {
+                    "OneiOS".to_owned()
+                } else {
+                    format!("Android: {program}")
+                }
+            }
+        };
+        *sums.entry(who).or_default() += d;
+    }
+    let share = |d: u64| if dt == 0 { 0 } else { ((d * 100 * ncpu + dt / 2) / dt) as u32 };
+    let mut v: Vec<(String, u32)> = sums.into_iter().map(|(n, d)| (n, share(d))).filter(|e| e.1 >= 3).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
 }
 
 /// The busiest processes of the rest of the host between two readings, to name them by their command line.
@@ -301,8 +353,8 @@ pub fn busiest_host(was: &Procs, now: &Procs, n: usize) -> Vec<i32> {
     v.into_iter().take(n).map(|e| e.0).collect()
 }
 
-/// The processes outside iOS and xnuhost (ours and the rest of the host; not kernel threads) that took [`HOT_PCT`]
-/// of one core or more between two readings, the busiest first, at most [`HOT_MAX`]: their threads are watched.
+/// The processes outside xnuhost (the native engine's iOS, ours and the rest of the host; not kernel threads) that took
+/// [`HOT_PCT`] of one core or more between two readings, the busiest first, at most [`HOT_MAX`]: their threads are watched.
 pub fn hot(was: &Procs, now: &Procs, dt: u64, ncpu: u64) -> Vec<i32> {
     if dt == 0 {
         return Vec::new();
@@ -310,7 +362,7 @@ pub fn hot(was: &Procs, now: &Procs, dt: u64, ncpu: u64) -> Vec<i32> {
     let mut v: Vec<(i32, u64)> = now
         .procs
         .iter()
-        .filter(|(&pid, _)| matches!(kind(now, pid), Kind::Host | Kind::Ours))
+        .filter(|(&pid, _)| matches!(kind(now, pid), Kind::Host | Kind::Ours | Kind::Ios))
         .map(|(&pid, p)| (pid, delta(&was.procs, pid, p)))
         .filter(|&(_, d)| d * 100 * ncpu >= HOT_PCT * dt)
         .collect();

@@ -78,6 +78,13 @@ pub struct Cpu {
     clusters: Vec<Cluster>,
 }
 
+/// A program and its share of one core over the last half minute (`busiest`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Program {
+    pub name: String,
+    pub core_pct: u32,
+}
+
 #[derive(Clone, Serialize)]
 struct Cluster {
     name: String,
@@ -158,6 +165,8 @@ pub struct Reports {
     pub display: Display,
     pub thermal: Thermal,
     pub bridges: Bridges,
+    /// Empty where the phone's row does not ask for it (`ONEIOS_LOAD_DETAIL=1`).
+    pub busiest: Vec<Program>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +179,8 @@ struct Snapshot<'a> {
     display: &'a Display,
     thermal: Thermal,
     cpu: &'a Cpu,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    busiest: &'a [Program],
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
@@ -184,6 +195,8 @@ struct SnapshotBody<'a> {
     display: &'a Display,
     thermal: &'a Thermal,
     cpu: &'a Cpu,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    busiest: &'a [Program],
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
@@ -230,15 +243,22 @@ fn keyed_number(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
 }
 
+/// The share of `cpus` that was in use between two readings. An offline core (no line, or counters that stand still) was
+/// idle for as long as the others counted: without it, one busy core of a phone asleep read as a phone at 100 %.
 fn busy(previous: &[(u64, u64)], now: &[(u64, u64)], cpus: impl Iterator<Item = usize>) -> Option<f64> {
+    let span =
+        previous.iter().zip(now).filter(|((_, a0), _)| *a0 != 0).map(|((_, a0), (_, a1))| a1.saturating_sub(*a0));
+    let span = span.max().unwrap_or(0);
     let (used, all) = cpus
         .filter_map(|i| {
-            let ((b0, a0), (b1, a1)) = (previous.get(i)?, now.get(i)?);
-            // Exclude a newly online CPU's lifetime counters and reset/offline counters.
-            if *a0 == 0 || a1 <= a0 {
-                return None;
+            let ((b0, a0), (b1, a1)) = (previous.get(i)?, now.get(i).unwrap_or(&(0, 0)));
+            // Exclude a newly online CPU's lifetime counters and reset counters.
+            match *a1 {
+                _ if *a0 == 0 => None,
+                a1 if a1 == 0 || a1 == *a0 => Some((0, span)),
+                a1 if a1 < *a0 => None,
+                a1 => Some((b1.checked_sub(*b0)?.min(a1 - a0), a1 - a0)),
             }
-            Some((b1.checked_sub(*b0)?.min(a1 - a0), a1 - a0))
         })
         .fold((0, 0), |(b, a), (used, all)| (b + used, a + all));
     (all != 0).then_some(used as f64 * 100.0 / all as f64)
@@ -246,9 +266,6 @@ fn busy(previous: &[(u64, u64)], now: &[(u64, u64)], cpus: impl Iterator<Item = 
 
 impl HostSample {
     fn new(root: &Path) -> Self {
-    let span =
-        previous.iter().zip(now).filter(|((_, a0), _)| *a0 != 0).map(|((_, a0), (_, a1))| a1.saturating_sub(*a0));
-    let span = span.max().unwrap_or(0);
         let mut policies = Vec::new();
         if let Ok(entries) = fs::read_dir(root.join("sys/devices/system/cpu/cpufreq")) {
             for entry in entries.flatten() {
@@ -1596,6 +1613,7 @@ fn monitor(
                         display: &reports.display,
                         thermal: &thermal,
                         cpu: &host.cpu,
+                        busiest: &reports.busiest,
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
@@ -1615,6 +1633,7 @@ fn monitor(
                         display: &reports.display,
                         thermal,
                         cpu: &host.cpu,
+                        busiest: &reports.busiest,
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
@@ -2255,6 +2274,7 @@ mod tests {
                 },
                 thermal: Thermal { state: Some("nominal"), soc_c: Some(48.2), ..Thermal::default() },
                 bridges: Bridges { bt: BridgeState::Ready, wifi: BridgeState::Idle, ..Bridges::default() },
+                busiest: Vec::new(),
             };
             ControlLink::start(&self.0, &self.0, device.to_string(), initial, on_return).unwrap()
         }
@@ -2277,8 +2297,12 @@ mod tests {
         old_fd.read_to_string(&mut old_text).unwrap();
 
         let mut second = fixture.start(None);
-        second.reporter().report(|reports| reports.display.fps = Some(60.0));
+        second.reporter().report(|reports| {
+            reports.display.fps = Some(60.0);
+            reports.busiest = vec![Program { name: "backboardd".into(), core_pct: 62 }];
+        });
         second.stop();
+        assert!(!old_text.contains("busiest"), "only where a phone's row asks for it");
         let next_text = fs::read_to_string(&telemetry).unwrap();
         let saved: Value = serde_json::from_str(&next_text).unwrap();
         assert_eq!(saved["version"], 1);
@@ -2301,6 +2325,7 @@ mod tests {
             })
         );
         assert_eq!(saved["cpu"], serde_json::json!({"total_pct": null, "clusters": []}));
+        assert_eq!(saved["busiest"], serde_json::json!([{"name": "backboardd", "core_pct": 62}]));
         assert_eq!(saved["gpu"], serde_json::json!({"freq_mhz": null, "max_mhz": null, "busy_pct": null}));
         assert_eq!(saved["memory"], serde_json::json!({"used_mib": null, "total_mib": null, "swap_out_kib_s": null}));
         assert_eq!(
@@ -2455,6 +2480,16 @@ mod tests {
         assert_eq!(host.gpu.busy_pct, Some(24.0));
         assert_eq!(host.battery_pct, Some(92));
         assert_eq!(host.battery_ma, Some(-420));
+
+        // One busy core, one taken offline and one whose counters stand still: a third of the phone, not all of it.
+        fs::write(root.join("proc/stat"), "cpu0 130 0 0 170\ncpu2 9900 0 0 100\n").unwrap();
+        host.refresh(root, start + Duration::from_secs(4), 4);
+        assert_eq!(host.cpu.total_pct.map(|p| p.round()), Some(33.0));
+        assert_eq!(host.cpu.clusters[0].busy_pct, Some(50.0));
+        // Back online, with the counters of its whole life: nothing to say of it yet.
+        fs::write(root.join("proc/stat"), "cpu0 130 0 0 270\ncpu1 30 0 0 5000\ncpu2 9900 0 0 200\n").unwrap();
+        host.refresh(root, start + Duration::from_secs(6), 4);
+        assert_eq!(host.cpu.total_pct, Some(0.0));
     }
 
     #[test]
@@ -2480,16 +2515,6 @@ mod tests {
             unsafe { libc::inotify_add_watch(parent_events.as_raw_fd(), parent_cpath.as_ptr(), libc::IN_CREATE) };
         assert!(watch >= 0);
 
-
-        // One busy core, one taken offline and one whose counters stand still: a third of the phone, not all of it.
-        fs::write(root.join("proc/stat"), "cpu0 130 0 0 170\ncpu2 9900 0 0 100\n").unwrap();
-        host.refresh(root, start + Duration::from_secs(4), 4);
-        assert_eq!(host.cpu.total_pct.map(|p| p.round()), Some(33.0));
-        assert_eq!(host.cpu.clusters[0].busy_pct, Some(50.0));
-        // Back online, with the counters of its whole life: nothing to say of it yet.
-        fs::write(root.join("proc/stat"), "cpu0 130 0 0 270\ncpu1 30 0 0 5000\ncpu2 9900 0 0 200\n").unwrap();
-        host.refresh(root, start + Duration::from_secs(6), 4);
-        assert_eq!(host.cpu.total_pct, Some(0.0));
         fs::remove_dir_all(&run_dir).unwrap();
 
         // Trigger a report; worker must recreate the directory, republish files with 0644, and re-arm inotify.

@@ -468,9 +468,22 @@ static NSString *oneios_perf_mode_label(NSString *mode) {
 }
 
 /* The rows that this phone's session has under the live telemetry: none without performance modes. */
+/* The programs that used the processor most over the last half minute, as "name 62%" (of one core). */
+static NSArray<NSString *> *oneios_busiest(NSDictionary *snap) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (id item in as_array(snap[@"busiest"])) {
+        NSDictionary *program = as_dict(item);
+        NSString *name = as_string(program[@"name"]);
+        NSNumber *share = as_number(program[@"core_pct"]);
+        if (name.length && share) [lines addObject:[NSString stringWithFormat:@"%@ %ld%%", name, (long)share.integerValue]];
+    }
+    return lines;
+}
+
 static NSArray<NSString *> *oneios_perf_rows(NSDictionary *snap) {
     NSDictionary *perf = as_dict(snap[@"perf_mode"]);
     NSMutableArray<NSString *> *rows = [NSMutableArray array];
+    if (oneios_busiest(snap).count) [rows addObject:@"busiest"];
     if ([as_number(perf[@"available"]) boolValue]) [rows addObject:@"mode"];
     if ([as_number(perf[@"nap_available"]) boolValue]) [rows addObject:@"nap"];
     return rows;
@@ -985,7 +998,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0 && _perfRows.count) {
+    if (section == 0 && ([_perfRows containsObject:@"mode"] || [_perfRows containsObject:@"nap"])) {
         return _perfError ?: _perfNote ?: @"Cool shows 60 frames a second and makes the least heat. Balanced shows 120 while "
                                           @"you touch the screen. Fast is Android's own speed. iOS's Low Power Mode is Cool.";
     }
@@ -1339,7 +1352,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     if (indexPath.section == 0 && indexPath.row >= kOverviewMetricRows) {
         if (_perfRequestID || ![OneiOSTelemetryStore sharedStore].hostConnected) return;
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
-        if ([_perfRows[(NSUInteger)(indexPath.row - kOverviewMetricRows)] isEqualToString:@"mode"]) {
+        NSString *row = _perfRows[(NSUInteger)(indexPath.row - kOverviewMetricRows)];
+        if ([row isEqualToString:@"busiest"]) {
+            [self showBusiestPrograms];
+        } else if ([row isEqualToString:@"mode"]) {
             [self promptPerfModeFromCell:cell];
         } else {
             [self promptNapsFromCell:cell];
@@ -1568,6 +1584,19 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 #pragma mark - Performance and naps (perf_mode.request)
 
+- (void)showBusiestPrograms {
+    NSArray<NSString *> *lines = oneios_busiest([OneiOSTelemetryStore sharedStore].snapshot);
+    if (!lines.count) return;
+    NSString *text = [NSString stringWithFormat:@"%@\n\nOver the last half minute. 100%% is one of the phone's processor "
+                                                @"cores kept busy all the time.",
+                                                [lines componentsJoinedByString:@"\n"]];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Busiest Programs"
+                                                                   message:text
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (UITableViewCell *)perfCellForRow:(NSString *)row snapshot:(NSDictionary *)snap {
     static NSString *const kPerfId = @"PerfCell";
     UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:kPerfId];
@@ -1581,7 +1610,12 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
     NSDictionary *perf = as_dict(snap[@"perf_mode"]);
-    if ([row isEqualToString:@"mode"]) {
+    if ([row isEqualToString:@"busiest"]) {
+        cell.textLabel.text = @"Busiest Programs";
+        cell.detailTextLabel.text = oneios_busiest(snap).firstObject;
+        cell.imageView.image = oneios_symbol(@"chart.bar.fill", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemBlueColor;
+    } else if ([row isEqualToString:@"mode"]) {
         NSString *chosen = oneios_perf_mode_label(_perfPendingMode ?: as_string(perf[@"mode"]));
         BOOL lowPower = [as_number(perf[@"low_power"]) boolValue];
         cell.textLabel.text = @"Performance";

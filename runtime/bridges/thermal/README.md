@@ -276,13 +276,19 @@ thermalctl top -i 10        # in a session: xnuhost's busiest threads and the bu
 namespace (iOS's processes). "battery mA" is the battery’s net current, not the phone’s draw on USB power. Like the periodic runtime log, it uses
 the battery bridge’s sticky µA detection or the `ONEIOS_BATTERY_CURRENT_UNIT=u|m` override.
 
-### S25 Ultra load accounting
+### Load accounting
 
-Environment-backed sessions on SM-S938 or pa3q read process CPU deltas at the existing load interval.
-SM8750 alone does not select this path. The `processes:` line separates xnuhost, descendants of the hosted
-task factory, helpers, kernel workers and other host programs. A native session without that factory cannot
-attribute guest CPU by hosted task PID. The `busy threads:` line samples threads of busy processes across
-intervals. PID and start time identify a process even when a worker changes its name.
+Environment-backed sessions on SM-S938 or pa3q, and on a phone whose row sets `ONEIOS_LOAD_DETAIL=1` (the base S25),
+read process CPU deltas at the existing load interval of 30 s. SM8750 alone does not select this path. The `processes:` line
+separates xnuhost, iOS, helpers, kernel workers and other host programs. In the native engine iOS's programs are processes
+below the engine's first one and are listed by name (`iOS's programs 90% in 310 (backboardd 50%, searchd 40%)`); a hosted
+session has the descendants of its task factory, by PID. The `busy threads:` line samples threads of busy processes across
+intervals, those of iOS's programs in the native engine too. PID and start time identify a process even when a worker
+changes its name.
+
+The six busiest programs of an interval also go to the OneiOS app in iOS (`Options`' `on_load`, `telemetry.json`'s `busiest`,
+"Busiest Programs" in its Overview): iOS's by name, `OneiOS` and `OneiOS graphics` for what runs for it, `Android: ...` for
+Android's own. The numbers are percent of one core. Host-tested; no phone has run it with the native engine yet.
 
 The clocks line adds `ceiling now N MHz` when a readable policy limit is below 95% of its maximum.
 This reports the combined cpufreq limit without attributing it to a specific governor or changing it.
