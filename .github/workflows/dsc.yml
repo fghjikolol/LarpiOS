@@ -1,5 +1,5 @@
-# Who decides in iOS 27.2.1 that Voice Memos records with four microphones. Names, addresses and a few lines of code
-# are read. Nothing is kept.
+# Which of iOS 27.2.1's daemons are background ones, and how its Camera takes a time-lapse. Labels, kinds and names of
+# methods are read. Nothing is kept.
 name: dsc look
 on:
   push:
@@ -38,27 +38,34 @@ jobs:
           mkdir -p vol
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" "$f" 2>&1 | tail -3
           ls vol | head -20
-          ls vol/private/var vol/private/var/staged_system_apps | head -80
-          app=$(find vol/private/var vol/Applications -maxdepth 4 -name 'VoiceMemos.app' 2>/dev/null | head -1)
-          echo "app $app"
-          cp "$app/VoiceMemos" VoiceMemos
-          ls -l VoiceMemos
-      - name: Read
+      - name: Daemons
         run: |
           cd "$RUNNER_TEMP"
-          lipo -info VoiceMemos
-          shasum -a 256 VoiceMemos
-          echo "===== sections"
-          otool -l VoiceMemos | grep -A4 'sectname __\(text\|auth_stubs\|stubs\|auth_got\)' | grep -v segname
-          echo "===== who asks"
-          otool -tV VoiceMemos > text
-          grep -n 'RCSpatialAudioCaptureIsAvailable' text | head
-          grep -B4 -A3 'RCSpatialAudioCaptureIsAvailable' text | cut -c1-110 | head -60
-          echo "===== the words there"
-          for a in $(grep 'RCSpatialAudioCaptureIsAvailable' text | awk '{ print $1 }'); do
-            off=$(( 16#$a - 16#100000000 ))
-            echo "$a file $off"
-            xxd -e -g4 -c 32 -s $((off - 12)) -l 32 VoiceMemos
+          ls vol/System/Library/LaunchDaemons | wc -l
+          find vol/System/Library/xpc vol/private/var/db -maxdepth 2 -name '*.plist' 2>/dev/null | head
+          for f in vol/System/Library/LaunchDaemons/*.plist; do
+            [ -f "$f" ] || continue
+            kind=$(plutil -extract ProcessType raw -o - "$f" 2>/dev/null || true)
+            [ -n "$kind" ] && ! echo "$kind" | grep -q 'plist\|error\|Could' || kind=$(plutil -extract POSIXSpawnType raw -o - "$f" 2>/dev/null || true)
+            case "$kind" in Background|Adaptive|Interactive|Standard|App|Driver) ;; *) kind=none ;; esac
+            prog=$(plutil -extract Program raw -o - "$f" 2>/dev/null || true)
+            case "$prog" in /*) ;; *) prog=$(plutil -extract ProgramArguments.0 raw -o - "$f" 2>/dev/null || true) ;; esac
+            case "$prog" in /*) ;; *) prog="?$(basename "$f" .plist)" ;; esac
+            echo "$kind $(basename "$prog")"
+          done > daemons
+          cut -d' ' -f1 daemons | sort | uniq -c
+          for k in Background Interactive Standard none; do
+            echo "===== $k"
+            awk -v k="$k" '$1 == k { print $2 }' daemons | sort -u | tr '\n' ' ' | fold -s -w 180
+            echo
           done
-          echo "===== other questions of the kind"
-          nm -u VoiceMemos 2>/dev/null | grep -i 'spatial\|RCIs\|MGGet\|Available' | head -20
+      - name: Time-lapse
+        run: |
+          cd "$RUNNER_TEMP"
+          dsc=$(find vol -name 'dyld_shared_cache_arm64e' 2>/dev/null | head -1)
+          echo "dsc $dsc"
+          [ -n "$dsc" ] || { find vol/System -maxdepth 4 -name '*dyld*' | head; exit 0; }
+          ipsw class-dump "$dsc" CameraUI --class '^CAMTimelapse' 2>/dev/null > tl || true
+          wc -l tl
+          grep '^@interface' tl | cut -c1-120
+          grep -i 'capture\|still\|frame\|interval' tl | cut -c1-170 | head -60
