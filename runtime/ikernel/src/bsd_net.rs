@@ -131,6 +131,8 @@ static INERT_CTL: [AtomicU64; INERT_BITS as usize / 64] = [const { AtomicU64::ne
 static FD_KIND: [AtomicU8; FD_CACHE_BITS as usize] = [const { AtomicU8::new(0) }; FD_CACHE_BITS as usize];
 static FD_IP_RECV_FLAGS: [AtomicU8; FD_CACHE_BITS as usize] = [const { AtomicU8::new(0) }; FD_CACHE_BITS as usize];
 static FD_IP_MC_IFINDEX: [AtomicU32; FD_CACHE_BITS as usize] = [const { AtomicU32::new(0) }; FD_CACHE_BITS as usize];
+/// TCP_CONNECTIONTIMEOUT as the guest set it, in seconds (0: never).
+static FD_CONNECT_LIMIT: [AtomicU32; FD_CACHE_BITS as usize] = [const { AtomicU32::new(0) }; FD_CACHE_BITS as usize];
 static LO_PEERS: [AtomicU16; 65536] = [const { AtomicU16::new(0) }; 65536];
 static HAS_LOOPBACK: AtomicBool = AtomicBool::new(false);
 
@@ -296,6 +298,7 @@ fn clear_fd_net_opts(fd: c_int) {
         let i = fd as usize;
         FD_IP_RECV_FLAGS[i].store(0, Ordering::Relaxed);
         FD_IP_MC_IFINDEX[i].store(0, Ordering::Relaxed);
+        FD_CONNECT_LIMIT[i].store(0, Ordering::Relaxed);
     }
 }
 
@@ -4586,6 +4589,73 @@ fn socket_error(fd: c_int, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
+/// The SYNs Linux is to send again so that an unanswered connect ends after `seconds` and not before: the first after
+/// one second, each next one after twice the time, at most 120 s. That gives 3, 7, 15, 31, 63, 127, 247... seconds (4
+/// more from Linux 6.5 on, which sends some more at first).
+fn syn_retries(seconds: u32) -> c_int {
+    const MAX_TCP_SYNCNT: c_int = 127;
+    let (mut retries, mut limit, mut wait) = (1, 3, 2);
+    while limit < seconds && retries < MAX_TCP_SYNCNT {
+        wait = (2 * wait).min(120);
+        limit += wait;
+        retries += 1;
+    }
+    retries
+}
+
+/// TCP_CONNECTIONTIMEOUT: the seconds a connect may go unanswered before it fails, 0 for the system's own limit.
+/// Network.framework sets an app's connectionTimeout with it. It was taken and dropped, and a page whose server did
+/// not answer hung for Linux's two minutes (iDroid #5550).
+fn connection_timeout(fd: c_int, a: &[u64], get: bool) -> Sys {
+    let kept = usize::try_from(fd).ok().and_then(|i| FD_CONNECT_LIMIT.get(i));
+    let set = |fd: c_int, retries: c_int| {
+        // SAFETY: Linux reads one integer.
+        host(unsafe {
+            setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, ptr::from_ref(&retries).cast(), size_of::<c_int>() as _)
+        })
+    };
+    integer_option(
+        a,
+        get,
+        || Ok(kept.map_or(0, |k| k.load(Ordering::Relaxed))),
+        |seconds| {
+            // XNU keeps it in milliseconds. A negative number is above that.
+            if seconds > u32::MAX / 1000 {
+                return Sys::fail(d::EINVAL_);
+            }
+            let retries = if seconds != 0 {
+                syn_retries(seconds)
+            } else if kept.is_some_and(|k| k.load(Ordering::Relaxed) != 0) {
+                // The phone's own count again, which a new socket has.
+                match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+                    Ok(fresh) => {
+                        let Some(own) = get_tcp_int(std::os::fd::AsRawFd::as_raw_fd(&fresh), TCP_SYNCNT) else {
+                            return Sys::fail(d::err(errno()));
+                        };
+                        own
+                    }
+                    Err(_) => 6,
+                }
+            } else {
+                return Sys::ok(0);
+            };
+            let result = set(fd, retries);
+            if let Some(kept) = kept.filter(|_| result.err == 0) {
+                kept.store(seconds, Ordering::Relaxed);
+            }
+            result
+        },
+    )
+}
+
+fn get_tcp_int(fd: c_int, option: c_int) -> Option<c_int> {
+    let mut value: c_int = 0;
+    let mut len = size_of::<c_int>() as socklen_t;
+    // SAFETY: the option and its length point to writable local integers.
+    let rc = unsafe { getsockopt(fd, IPPROTO_TCP, option, ptr::from_mut(&mut value).cast(), &mut len) };
+    (rc == 0).then_some(value)
+}
+
 // CoreUtils sets TCP_RXT_MINIMUM_TIMEOUT (0x215) first and proceeds even if it fails.
 // Linux has no matching floor. Only TCP_RXT_CONNDROPTIME sets a drop deadline.
 fn tcp_drop_timeout(fd: c_int, a: &[u64], get: bool) -> Sys {
@@ -4990,8 +5060,9 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 0x201 => opt = 25, // Darwin TCP_NOTSENT_LOWAT -> Linux TCP_NOTSENT_LOWAT (25)
                 // TCP_PEER_PID: the kernel's own, for what comes over the USB cable.
                 0x204 if get && crate::usb_mux::from_pc(fd) => return fixed_option(a, || Ok(0i32)),
-                0x20 | 0x105 => {
-                    // TCP_CONNECTIONTIMEOUT, TCP_FASTOPEN
+                0x20 => return connection_timeout(fd, a, get), // Darwin TCP_CONNECTIONTIMEOUT
+                0x105 => {
+                    // TCP_FASTOPEN
                     if !get {
                         return Sys::ok(0);
                     }
@@ -7189,6 +7260,39 @@ mod tests {
                 assert_eq!(socket_linger(fd, &args(blocked, len), true, true), fault);
             })
         });
+    }
+
+    #[test]
+    fn an_unanswered_connect_ends_near_the_time_the_program_asked_for() {
+        use std::os::fd::AsRawFd;
+        assert_eq!([1, 3, 4, 7, 8, 30, 60, 127, 128, 247, 300].map(syn_retries), [1, 1, 2, 2, 3, 4, 5, 6, 7, 7, 8]);
+        assert_eq!([14_527, 14_647, u32::MAX / 1000].map(syn_retries), [126, 127, 127]);
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        let count = || get_tcp_int(fd, TCP_SYNCNT).unwrap();
+        let own = count();
+        with_guest_page(|page| {
+            let (value, len) = (page as u64, page as u64 + 8);
+            let call = |get: bool, seconds: i32| {
+                assert!(write_guest(value, &seconds) && write_guest(len, &4u32));
+                let size = if get { len } else { 4 };
+                let result = socket_option(fd, &[fd as u64, IPPROTO_TCP as u64, 0x20, value, size], get);
+                // SAFETY: the page is mapped for the whole test.
+                (result, unsafe { read_guest::<i32>(value) }.unwrap())
+            };
+            assert_eq!(call(true, 77), (Sys::ok(0), 0), "no limit until one is set");
+            assert_eq!(call(false, 0), (Sys::ok(0), 0));
+            assert_eq!(count(), own, "nothing set, nothing changed");
+            assert_eq!(call(false, 30).0, Sys::ok(0));
+            assert_eq!((call(true, 0).1, count()), (30, 4));
+            for bad in [-1, 4_294_968] {
+                assert_eq!(call(false, bad).0, Sys::fail(d::EINVAL_));
+            }
+            assert_eq!((call(true, 0).1, count()), (30, 4));
+            assert_eq!(call(false, 0).0, Sys::ok(0));
+            assert_eq!((call(true, 5).1, count()), (0, own), "the phone's own limit again");
+        });
+        clear_fd_net_opts(fd);
     }
 
     #[test]
