@@ -2340,7 +2340,8 @@ mod tests {
         );
         assert_eq!(saved["cpu"], serde_json::json!({"total_pct": null, "clusters": []}));
         assert_eq!(saved["busiest"], serde_json::json!([{"name": "backboardd", "core_pct": 62}]));
-        assert_eq!(saved["airdrop"], serde_json::json!({"radio": "unknown", "near": 0}));
+        assert_eq!([&saved["airdrop"]["radio"], &saved["airdrop"]["near"]], [&json!("unknown"), &json!(0)]);
+        assert!(saved["airdrop"]["check"]["visits"].is_u64(), "the steps of AirDrop");
         assert_eq!(saved["gpu"], serde_json::json!({"freq_mhz": null, "max_mhz": null, "busy_pct": null}));
         assert_eq!(saved["memory"], serde_json::json!({"used_mib": null, "total_mib": null, "swap_out_kib_s": null}));
         assert_eq!(

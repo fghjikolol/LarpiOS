@@ -220,6 +220,22 @@ static NSString *oneios_airdrop_text(NSDictionary *airdrop) {
     return near == 1 ? @"On, 1 device near" : [NSString stringWithFormat:@"On, %ld devices near", (long)near];
 }
 
+/* AirDrop's steps in their order, counted since iOS started: the first that stays at zero is where it stops. */
+static NSArray<NSString *> *oneios_airdrop_steps(NSDictionary *airdrop) {
+    NSDictionary *check = as_dict(airdrop[@"check"]);
+    if (!check) return @[];
+    long (^n)(NSString *) = ^long(NSString *step) { return as_number(check[step]).longValue; };
+    return @[
+        [NSString stringWithFormat:@"Radio: %@", oneios_airdrop_text(airdrop)],
+        [NSString stringWithFormat:@"Bluetooth listens: %@", n(@"listening") ? @"yes" : @"no"],
+        [NSString stringWithFormat:@"Calls heard from others: %ld", n(@"calls_heard")],
+        [NSString stringWithFormat:@"Calls of this phone: %ld", n(@"calls_sent")],
+        [NSString stringWithFormat:@"Others asked %ld times, this phone answered %ld", n(@"asked"), n(@"offered")],
+        [NSString stringWithFormat:@"This phone asked %ld times, others answered %ld", n(@"looked"), n(@"found")],
+        [NSString stringWithFormat:@"Connections from others: %ld, to others: %ld", n(@"visits"), n(@"visited")],
+    ];
+}
+
 /* -------------------------------------------------------------------------- */
 /* Host Control IPC: /private/var/oneios/run (fallback /private/var/run/oneios) */
 /* -------------------------------------------------------------------------- */
@@ -1209,10 +1225,14 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         NSString *state = connected ? (as_string(bridges[key]) ?: @"unknown") : @"unknown";
         NSString *stText = oneios_pretty_bridge_state(key, state);
         UIColor *stColor = oneios_color_for_bridge_state(state);
+        BOOL steps = NO;
         if ([key isEqualToString:@"airdrop"]) {
             stText = oneios_airdrop_text(connected ? as_dict(snap[@"airdrop"]) : nil);
             stColor = [stText hasPrefix:@"On"] ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
+            steps = connected && oneios_airdrop_steps(as_dict(snap[@"airdrop"])).count != 0;
         }
+        cell.accessoryType = steps ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+        cell.selectionStyle = steps ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
 
         cell.textLabel.text = name;
         cell.detailTextLabel.text = stText;
@@ -1411,6 +1431,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         } else {
             [self promptNapsFromCell:cell];
         }
+        return;
+    }
+    if (indexPath.section == 1) {
+        if ([_bridgeDefs[(NSUInteger)indexPath.row][0] isEqualToString:@"airdrop"]) [self showAirDropSteps];
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 1) {
@@ -1649,6 +1673,13 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     [self showLines:oneios_busiest([OneiOSTelemetryStore sharedStore].snapshot)
               about:@"Over the last half minute. 100% is one of the phone's processor cores kept busy all the time."
               title:@"Busiest Programs"];
+}
+
+- (void)showAirDropSteps {
+    [self showLines:oneios_airdrop_steps(as_dict([OneiOSTelemetryStore sharedStore].snapshot[@"airdrop"]))
+              about:@"Since iOS started, renewed every 15 seconds. To test: on the other device choose Share, then AirDrop, "
+                    @"and keep both screens on for a minute. AirDrop stops at the first step that stays at zero."
+              title:@"AirDrop Check"];
 }
 
 - (void)showLongWaits {

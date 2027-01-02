@@ -132,6 +132,24 @@ Hardware Bridges, "AirDrop Radio" (`airdrop` in `telemetry.json`: `radio`, `near
 Open the share sheet of an iPhone, or a Mac's AirDrop window, beside the phone while looking: a device sends AWDL only while
 it looks for others or is looked for. The app reads the state every 15 s. Host-tested only.
 
+**AirDrop Check.** A tap on the row shows how far AirDrop got since iOS started. iOS hears a sender's call over Bluetooth
+first, then turns on the radio and answers for itself there, then the sender connects to ask who it has found. The host counts
+each step where it passes it on, and keeps nothing of the content (`airdrop.check` in `telemetry.json`;
+`runtime/xnuhost/src/ikernel_host/airdrop_watch.rs`). The first step that stays at zero is where it stops:
+
+| It says | Counted | If it stays at zero |
+|---|---|---|
+| Bluetooth listens | iOS told the Bluetooth chip to scan | AirDrop is off in iOS (Control Center, AirDrop), or Bluetooth is |
+| Calls heard from others | AirDrop's messages (Apple's manufacturer data, type 5) in the chip's reports | the chip reports none, or nobody near opened AirDrop |
+| Calls of this phone | the times iOS gave the chip such a message to send | iOS does not look for others: no share sheet was opened here |
+| Others asked, this phone answered | questions and answers for `_airdrop._tcp` in multicast DNS on `awdl0` | with calls but no question, the radios do not meet; with questions but no answer, iOS does not offer itself (`AirDrop not ready` in iOS's log has why) |
+| This phone asked, others answered | the same the other way round | |
+| Connections from others, to others | the first packets of TCP connections on `awdl0` | |
+
+`xnuhost.log` has a line for the first of each, with its time: `ikernel: airdrop: the first call of another device over
+Bluetooth`, `... question of another device for AirDrop`, `... answer of this phone, which offers AirDrop`, `... connection
+from another device`, and the same the other way round.
+
 ### Listening on the station channel
 
 In [report 467](https://github.com/akshaynexus/OneiOS/issues/467), the S24 Ultra used Wi-Fi channel 44.

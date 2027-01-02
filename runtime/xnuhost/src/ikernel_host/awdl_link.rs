@@ -19,6 +19,7 @@ use onebridges::wifi::proto::{OwAwdlEnable, OwAwdlRx, OwAwdlTx, OW_AWDL_RX, OW_A
 use onebridges::wifi::wlan::PhoneWonder;
 use onebridges::wifi::wonder::freq_ok;
 
+use super::airdrop_watch;
 use super::awdl_tap::{AwdlTap, FRAME_MAX};
 use super::bt_link::RadioCoex;
 use super::net_uplink::{listen_seqpacket, CTL_REPLY};
@@ -32,6 +33,8 @@ pub(super) struct AirDrop {
     radio: &'static str,
     /// Devices whose AWDL is heard and reachable now.
     near: u32,
+    /// How far it got since iOS started.
+    check: airdrop_watch::Steps,
 }
 
 const RADIO_STATES: [&str; 5] = ["unknown", "none", "unloaded", "off", "on"];
@@ -40,7 +43,8 @@ static NEAR: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn airdrop() -> AirDrop {
     let radio = RADIO_STATES[RADIO.load(Ordering::Relaxed) as usize % RADIO_STATES.len()];
-    AirDrop { radio, near: if radio == "on" { NEAR.load(Ordering::Relaxed) } else { 0 } }
+    let near = if radio == "on" { NEAR.load(Ordering::Relaxed) } else { 0 };
+    AirDrop { radio, near, check: airdrop_watch::steps() }
 }
 
 fn say_radio(state: &str, near: usize) {
@@ -303,6 +307,7 @@ unsafe extern "C" fn native_awdl_deliver(ctx: *mut Radio, frame: *const u8, len:
     // of its own stack buffer, which remains live until this callback returns.
     let (radio, frame) = unsafe { (&mut *ctx, std::slice::from_raw_parts(frame, len)) };
     if link_local_frame(frame) {
+        airdrop_watch::frame(frame, false);
         let _ = radio.tap.write_frame(frame);
     }
 }
@@ -547,6 +552,7 @@ impl Worker {
             // A real TAP packet must be able to wake a suspended passive search.
             // The adapter checks the guest's enabled state before transmission.
             if let Some(core) = self.core {
+                airdrop_watch::frame(&frame[..n], true);
                 // SAFETY: The live core may rewrite the n initialized TAP bytes during this call only.
                 unsafe { oneios_native_awdl_output(core.as_ptr(), frame.as_mut_ptr(), n, self.now()) };
             }

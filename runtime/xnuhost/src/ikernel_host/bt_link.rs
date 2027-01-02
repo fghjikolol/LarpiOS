@@ -656,6 +656,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         }
         if kind == H4_EVENT {
             hci::track_connection_handles(&mut st.active_handles, packet);
+            super::airdrop_watch::heard(kind, packet);
         }
         if st.ev_trace.len() < INIT_TRACE_MAX {
             st.ev_trace.push(format_ev_tag(kind, packet));
@@ -781,6 +782,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
                 }
             }
             for (kind, mut payload) in frames {
+                super::airdrop_watch::told(kind, &payload);
                 if kind == H4_COMMAND && payload.len() >= 2 {
                     guest_cmds += 1;
                     if let Some(coex) = &cfg.coex {
