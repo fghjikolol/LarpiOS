@@ -212,6 +212,7 @@ static NSString *oneios_pretty_bridge_state(NSString *key, NSString *raw) {
 static NSString *oneios_airdrop_text(NSDictionary *airdrop) {
     NSString *radio = as_string(airdrop[@"radio"]);
     if ([radio isEqualToString:@"none"]) return @"Not in this phone's Android";
+    if ([radio isEqualToString:@"unloaded"]) return @"Use Quick Share in One UI once";
     if ([radio isEqualToString:@"off"]) return @"Off";
     if (![radio isEqualToString:@"on"]) return @"Unknown";
     NSInteger near = as_number(airdrop[@"near"]).integerValue;

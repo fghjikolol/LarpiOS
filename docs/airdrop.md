@@ -124,6 +124,7 @@ Hardware Bridges, "AirDrop Radio" (`airdrop` in `telemetry.json`: `radio`, `near
 | It says | Meaning |
 |---|---|
 | Not in this phone's Android | no Wonder radio was found at the start: One UI before 8.5, or a build without it |
+| Use Quick Share in One UI once | the phone has the driver (`wonder.ko`), and nothing has loaded it since the phone started. We do not load it: a fault in a kernel module restarts the phone. Return to One UI, turn on "Share with Apple devices" in Quick Share's settings, let it look for devices once, and start iOS again |
 | Off | iOS does not use AirDrop now, or Wi-Fi is off |
 | On, no device heard | the radio is open, and no Apple device's AWDL was heard in the last seconds |
 | On, 2 devices near | iOS has them as neighbors on `awdl0` |

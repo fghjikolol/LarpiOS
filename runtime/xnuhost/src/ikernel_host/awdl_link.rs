@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -27,13 +27,14 @@ use xh_core::{loge, logi};
 /// AirDrop's radio as the OneiOS app shows it (`telemetry.json`, `airdrop`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct AirDrop {
-    /// `none`: this phone's Android has no raw Wi-Fi radio of the kind (Wonder). `off`: iOS does not use it now.
+    /// `none`: this phone's Android has no raw Wi-Fi radio of the kind (Wonder). `unloaded`: it has the driver, and
+    /// nothing has loaded it since the phone started. `off`: iOS does not use it now.
     radio: &'static str,
     /// Devices whose AWDL is heard and reachable now.
     near: u32,
 }
 
-const RADIO_STATES: [&str; 4] = ["unknown", "none", "off", "on"];
+const RADIO_STATES: [&str; 5] = ["unknown", "none", "unloaded", "off", "on"];
 static RADIO: AtomicU32 = AtomicU32::new(0);
 static NEAR: AtomicU32 = AtomicU32::new(0);
 
@@ -46,6 +47,20 @@ fn say_radio(state: &str, near: usize) {
     let at = RADIO_STATES.iter().position(|s| *s == state).unwrap_or(0);
     NEAR.store(near as u32, Ordering::Relaxed);
     RADIO.store(at as u32, Ordering::Relaxed);
+}
+
+/// No radio was found. Loading a kernel module is left to Android: a fault in it would restart the phone.
+fn missing_radio(root: &Path) -> &'static str {
+    let there = |p: &str| root.join(p).exists();
+    let driver = there("vendor_dlkm/lib/modules/wonder.ko") || there("vendor/lib/modules/wonder.ko");
+    if !driver || there("sys/module/wonder") {
+        return "none";
+    }
+    logi!(
+        "ikernel: native awdl: this phone has wonder.ko, and it is not loaded. Quick Share in One UI loads it (Share \
+         with Apple devices, then look for devices once); start iOS after that"
+    );
+    "unloaded"
 }
 
 const OP: u16 = 17;
@@ -614,6 +629,7 @@ impl AwdlLink {
         let mut wonder = AwdlSession::new(ops, station, mac);
         let caps = wonder.probe();
         if caps.capable == 0 {
+            say_radio(missing_radio(Path::new("/")), 0);
             return Ok(None);
         }
         let tap = AwdlTap::open(mac)?;
@@ -954,6 +970,22 @@ fn subscribe(fd: OwnedFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_that_nobody_loaded_is_told_from_a_missing_one() {
+        let root = std::env::temp_dir().join(format!("oneios-wonder-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sys/module")).unwrap();
+        assert_eq!(missing_radio(&root), "none");
+        std::fs::create_dir_all(root.join("vendor_dlkm/lib/modules")).unwrap();
+        std::fs::write(root.join("vendor_dlkm/lib/modules/wonder.ko"), "").unwrap();
+        assert_eq!(missing_radio(&root), "unloaded");
+        std::fs::create_dir_all(root.join("sys/module/wonder")).unwrap();
+        assert_eq!(missing_radio(&root), "none", "it is loaded, and there is no radio all the same");
+        std::fs::remove_dir_all(&root).unwrap();
+        for state in ["none", "unloaded", "off", "on"] {
+            assert!(RADIO_STATES.contains(&state));
+        }
+    }
 
     #[test]
     fn wonder_starts_on_the_primary_social_channel_not_the_station_channel() {
