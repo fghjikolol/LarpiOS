@@ -2843,7 +2843,12 @@ mod tests {
     /// A player that is killed with a frame on the screen: the pool that the frame is of would never give it out again.
     #[test]
     fn a_program_takes_its_uses_along() {
-        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ikernel-uses-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        path::set_shm_parent(&std::ffi::CString::new(dir.to_str().unwrap()).unwrap());
         shm::init();
         ipc::init(1);
         init();
@@ -2913,6 +2918,7 @@ mod tests {
         locals().remove(&id);
         // SAFETY: the test's own mapping.
         unsafe { libc::munmap(base, kStatePage as usize) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn fixture(id: u32, refs: i32, addr: u64) -> usize {
