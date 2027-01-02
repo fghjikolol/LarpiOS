@@ -47,6 +47,8 @@ pub enum Feature {
     /// Background work shares a few of the slower cores (background_cores.rs), where the phone's row asks for it. Not
     /// without `qos-policy`.
     BackgroundCores = 14,
+    /// A thread that waits too long for one answer says whom it asked (waits.rs).
+    LongWaits = 15,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -65,6 +67,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::StartOrder, "start-order"),
     (Feature::AodLive, "aod-live"),
     (Feature::BackgroundCores, "background-cores"),
+    (Feature::LongWaits, "long-waits"),
 ];
 
 const READ: u32 = 1 << 31;

@@ -1807,6 +1807,32 @@ pub fn log_guest_frames(mut fp: u64) {
     }
 }
 
+/// Logs where the calling thread is, which is in a call of the kernel.
+pub(crate) fn log_own_stack() {
+    let th = current_thread();
+    if th.is_null() {
+        return;
+    }
+    // SAFETY: th is this thread's live block, and in_call the frame of the call it is in.
+    unsafe {
+        let g = AtomicPtr::from_ptr(&raw mut (*th).in_call).load(Ordering::Acquire);
+        if g.is_null() {
+            return;
+        }
+        let m = &(*g).uc_mcontext;
+        logf!(
+            "ikernel: thread %d (%s pid %d): in a call pc %#llx lr %#llx x16 %lld",
+            gettid_(),
+            exe_path(),
+            proc::self_pid(),
+            m.pc,
+            m.regs[30],
+            m.regs[16] as i64
+        );
+        log_guest_frames(m.regs[29]);
+    }
+}
+
 /// Reads guest memory that may not be mapped: false where any of it is not.
 fn read_guest(addr: u64, out: *mut c_void, n: usize) -> bool {
     let local = libc::iovec { iov_base: out, iov_len: n };

@@ -19,7 +19,7 @@ use crate::log::{log_on, Log};
 use crate::mig::Kobj;
 use crate::signals::{create_host_thread, thread_ending, wait_interruptibly, Waited};
 use crate::trap::Ctx;
-use crate::{bsd_misc, commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm};
+use crate::{bsd_misc, commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm, waits};
 
 mod copyout;
 
@@ -347,6 +347,10 @@ struct Port {
     el_assoc: u8,
     el_assoc_gen: u32,
     el_waiting: bool,
+    // A reply port: where its owner sent the message that is not answered yet, and the message's id (waits.rs).
+    asked_port: u32,
+    asked_gen: u32,
+    asked_id: u32,
     pd_notify: NotifyRef, // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
     exc_ports: *mut ExcAction, // a thread's exception actions (kExcSlots of them), allocated when first set
     owner_task: i32,      // kernel objects that are a task's (its threads, its semaphores): that
@@ -1115,6 +1119,58 @@ fn port_alive(id: u32, gen: u32) -> bool {
     let p = port_ptr(id);
     // SAFETY: caller holds g->lock.
     unsafe { (*p).used && (*p).alive && (*p).gen == gen }
+}
+
+/// Who would answer a message, for waits.rs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Receiver {
+    /// The process with this pid. `read`: it has taken all that was sent to it there.
+    Task { pid: i32, read: bool },
+    /// Nobody holds the receive right, and no message carries it.
+    Nobody,
+    /// The port has died.
+    Gone,
+}
+
+/// Who receives at port `id` of generation `gen`.
+pub(crate) fn receiver_of(id: u32, gen: u32) -> Receiver {
+    let _h = IpcHold::new();
+    if !port_alive(id, gen) {
+        return Receiver::Gone;
+    }
+    // The client of an XPC service makes both ports of their connection and sends the service the receive right of one:
+    // until the service reads that message, whoever holds the service's port has to.
+    let (mut at, mut read) = (id, true);
+    // SAFETY: hold g->lock; a queue's port is in the permanent table.
+    unsafe {
+        for _ in 0..8 {
+            let p = port_ptr(at);
+            read &= (*p).count == 0;
+            if (*p).recv_task >= 0 {
+                return Receiver::Task { pid: (*task_ptr((*p).recv_task)).pid, read };
+            }
+            at = (*p).in_queue_of;
+            if at == 0 {
+                break;
+            }
+        }
+    }
+    Receiver::Nobody
+}
+
+/// Under the IPC lock: the message that was queued at `dest` asks for an answer at the port the task calls `reply`.
+fn note_asked(reply: u32, disposition: u32, dest: u32, id: u32) {
+    if disposition != 21 {
+        return;
+    }
+    let e = entry(reply);
+    // SAFETY: hold g->lock.
+    unsafe {
+        if !e.is_null() && (*e).recv && (*e).port != 0 && (*e).port != kDead {
+            let p = port_ptr((*e).port);
+            ((*p).asked_port, (*p).asked_gen, (*p).asked_id) = (dest, (*port_ptr(dest)).gen, id);
+        }
+    }
 }
 
 fn make_notify_ref(id: u32) -> NotifyRef {
@@ -3222,6 +3278,7 @@ fn dequeue(id: u32) -> *mut Msg {
             port_clear_ready(p);
         }
         (*p).count -= 1;
+        (*p).asked_port = 0;
         on_queue_space(id);
         if (*m).owns_dest_send {
             drop_send(id);
@@ -3258,6 +3315,7 @@ fn receive_of(
         }
     }
     let mut waited_on: Option<(*mut Port, u32, u32)> = None;
+    let mut watch = waits::Watch::new();
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
         // SAFETY: clock_gettime into local timespec.
@@ -3357,6 +3415,13 @@ fn receive_of(
                     }
                     waitp_ptr = waitp;
                     waited_on = Some((waitp, (*waitp).gen, (*waitp).receiver_epoch));
+                    if (*waitp).asked_port != 0 {
+                        watch.begin(waits::For::Answer {
+                            port: (*waitp).asked_port,
+                            gen: (*waitp).asked_gen,
+                            id: (*waitp).asked_id,
+                        });
+                    }
                     seq = (*ptr::addr_of!((*waitp).seq)).load(Ordering::Relaxed);
                     (*ptr::addr_of!((*waitp).waiters)).fetch_add(1, Ordering::Relaxed);
                 }
@@ -3400,10 +3465,11 @@ fn receive_of(
         // SAFETY: waitp_ptr points into the permanent g->ports array; seq and waiters are preserved across reuse.
         unsafe {
             if !thread_ending() {
-                shm::wait(&*ptr::addr_of!((*waitp_ptr).seq), seq, left, None);
+                shm::wait(&*ptr::addr_of!((*waitp_ptr).seq), seq, watch.slice(left), None);
             }
             (*ptr::addr_of!((*waitp_ptr).waiters)).fetch_sub(1, Ordering::Relaxed);
         }
+        watch.look();
         if thread_ending() {
             return MACH_RCV_INTERRUPTED as u64; // (and takes no message another thread could have)
         }
@@ -4830,6 +4896,8 @@ pub(crate) fn semaphore_wait_with(
     let mut port_gen = 0;
     let mut broadcast = 0;
     let mut interrupted = false;
+    let mut watch = waits::Watch::new();
+    watch.begin(waits::For::Own);
     loop {
         let seq: u32;
         let mut left = -1i64;
@@ -4893,7 +4961,7 @@ pub(crate) fn semaphore_wait_with(
         // SAFETY: p points into permanent g->ports array; seq and waiters are preserved across reuse.
         unsafe {
             let word = &*ptr::addr_of!((*p).seq);
-            wait(word, seq, left, Some(&mut interrupted));
+            wait(word, seq, watch.slice(left), Some(&mut interrupted));
             (*ptr::addr_of!((*p).waiters)).fetch_sub(1, Ordering::Relaxed);
             // A POSIX signal ends an untouched wait. If a semaphore operation also
             // woke us, check its result under the lock before returning EINTR.
@@ -4901,6 +4969,7 @@ pub(crate) fn semaphore_wait_with(
                 return 14; // KERN_ABORTED
             }
         }
+        watch.look();
     }
 }
 
@@ -6342,6 +6411,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                             (*m).dest_right = right;
                             (*m).owns_dest_send = right == R_SEND;
                         }
+                        note_asked(a.local, (a.bits >> 8) & 0x1F, dest_id, a.id);
                         enqueue(dest_id, m);
                     } else if right == R_SEND {
                         drop_send(dest_id);
@@ -7454,6 +7524,70 @@ mod tests {
         assert_eq!(refs, 1);
         let _h = IpcHold::new();
         assert!(keys.into_iter().all(|key| port_for_key(key) == 0));
+    }
+
+    /// What waits.rs says of an unanswered message: who has it, and whether it was read.
+    #[test]
+    fn a_reply_port_knows_who_was_asked_until_the_answer_comes() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let (service, reply) = (port_allocate(1), port_allocate(1));
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        let msg = [0u8; 24];
+        let send = |bits: u32, remote: u32, local: u32, id: u32| {
+            let a = MsgArgs {
+                options: 1,
+                bits,
+                remote,
+                local,
+                id,
+                buf: msg.as_ptr() as u64,
+                send_size: 24,
+                ..Default::default()
+            };
+            assert_eq!(mach_msg(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, &a), 0);
+        };
+        let asked = || {
+            let _h = IpcHold::new();
+            // SAFETY: under the IPC lock.
+            unsafe {
+                let p = port_ptr((*entry(reply)).port);
+                ((*p).asked_port != 0).then_some(((*p).asked_port, (*p).asked_gen, (*p).asked_id))
+            }
+        };
+        let take = |from: u32| {
+            let (mut out, mut size) = ([0u8; 256], 0);
+            assert_eq!(receive_into(from, 0, out.as_mut_ptr() as u64, 256, &mut size), 0);
+            u32::from_ne_bytes(out[8..12].try_into().unwrap())
+        };
+        send(19, service, 0, 1);
+        assert_eq!(asked(), None, "no answer wanted");
+        take(service);
+        send(19 | 21 << 8, service, reply, 400);
+        let (port, gen, id) = asked().unwrap();
+        assert_eq!(id, 400);
+        assert_eq!(receiver_of(port, gen), Receiver::Task { pid: 1, read: false });
+        assert_eq!(receiver_of(port, gen + 1), Receiver::Gone);
+        let answer = take(service);
+        assert_eq!(receiver_of(port, gen), Receiver::Task { pid: 1, read: true });
+        send(18, answer, 0, 500);
+        assert!(asked().is_some(), "the answer is there and not taken");
+        take(reply);
+        assert_eq!(asked(), None);
+
+        // An XPC connection: the receive right of its port is in a message that the service has not read.
+        let connection = port_allocate(1);
+        assert_eq!(port_insert_right(connection, connection, 20), 0);
+        send(19 | 21 << 8, connection, reply, 7);
+        let (port, gen, _) = asked().unwrap();
+        assert_eq!(move_receiver(service, 19, connection), 0);
+        assert_eq!(receiver_of(port, gen), Receiver::Task { pid: 1, read: false });
+        assert_eq!(port_mod_refs(service, 1, -1), 0);
+        assert_eq!(receiver_of(port, gen), Receiver::Gone, "the service ended with the connection in its queue");
+        take(reply);
+        assert_eq!(asked(), None, "told that nobody will answer");
     }
 
     #[test]

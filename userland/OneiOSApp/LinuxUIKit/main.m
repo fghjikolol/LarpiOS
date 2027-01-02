@@ -492,10 +492,41 @@ static NSArray<NSString *> *oneios_busiest(NSDictionary *snap) {
     return lines;
 }
 
+/* An app by the name that its icon has. */
+static NSString *oneios_program_name(NSString *program) {
+    NSString *name = @{
+        @"MobileSlideShow": @"Photos", @"MobileSafari": @"Safari", @"MobileSMS": @"Messages", @"MobileNotes": @"Notes",
+        @"MobileMail": @"Mail", @"MobilePhone": @"Phone", @"MobileCal": @"Calendar", @"MobileTimer": @"Clock",
+        @"Preferences": @"Settings", @"VoiceMemos": @"Voice Memos",
+    }[program];
+    return name ?: program;
+}
+
+/* Who waited for whom, the newest first: "Photos waited 12 s for sharingd". What is still waited for says so. */
+static NSArray<NSString *> *oneios_long_waits(NSDictionary *snap, BOOL brief) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (id item in as_array(snap[@"long_waits"])) {
+        NSDictionary *wait = as_dict(item);
+        NSString *program = oneios_program_name(as_string(wait[@"program"]));
+        NSNumber *seconds = as_number(wait[@"seconds"]);
+        if (!program.length || !seconds) continue;
+        BOOL over = [as_number(wait[@"over"]) boolValue];
+        NSString *time = [NSString stringWithFormat:over ? @"%ld s" : @"over %ld s", (long)seconds.integerValue];
+        if (brief) {
+            [lines addObject:[NSString stringWithFormat:@"%@, %@", program, time]];
+            continue;
+        }
+        [lines addObject:[NSString stringWithFormat:@"%@ %@ %@ for %@", program, over ? @"waited" : @"has waited", time,
+                                                    as_string(wait[@"for"]) ?: @"a part of itself"]];
+    }
+    return lines;
+}
+
 static NSArray<NSString *> *oneios_perf_rows(NSDictionary *snap) {
     NSDictionary *perf = as_dict(snap[@"perf_mode"]);
     NSMutableArray<NSString *> *rows = [NSMutableArray array];
     if (oneios_busiest(snap).count) [rows addObject:@"busiest"];
+    if (oneios_long_waits(snap, YES).count) [rows addObject:@"waits"];
     if ([as_number(perf[@"available"]) boolValue]) [rows addObject:@"mode"];
     if ([as_number(perf[@"nap_available"]) boolValue]) [rows addObject:@"nap"];
     return rows;
@@ -1373,6 +1404,8 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         NSString *row = _perfRows[(NSUInteger)(indexPath.row - kOverviewMetricRows)];
         if ([row isEqualToString:@"busiest"]) {
             [self showBusiestPrograms];
+        } else if ([row isEqualToString:@"waits"]) {
+            [self showLongWaits];
         } else if ([row isEqualToString:@"mode"]) {
             [self promptPerfModeFromCell:cell];
         } else {
@@ -1602,17 +1635,26 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 #pragma mark - Performance and naps (perf_mode.request)
 
-- (void)showBusiestPrograms {
-    NSArray<NSString *> *lines = oneios_busiest([OneiOSTelemetryStore sharedStore].snapshot);
+- (void)showLines:(NSArray<NSString *> *)lines about:(NSString *)about title:(NSString *)title {
     if (!lines.count) return;
-    NSString *text = [NSString stringWithFormat:@"%@\n\nOver the last half minute. 100%% is one of the phone's processor "
-                                                @"cores kept busy all the time.",
-                                                [lines componentsJoinedByString:@"\n"]];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Busiest Programs"
+    NSString *text = [NSString stringWithFormat:@"%@\n\n%@", [lines componentsJoinedByString:@"\n"], about];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:text
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showBusiestPrograms {
+    [self showLines:oneios_busiest([OneiOSTelemetryStore sharedStore].snapshot)
+              about:@"Over the last half minute. 100% is one of the phone's processor cores kept busy all the time."
+              title:@"Busiest Programs"];
+}
+
+- (void)showLongWaits {
+    [self showLines:oneios_long_waits([OneiOSTelemetryStore sharedStore].snapshot, NO)
+              about:@"Since iOS started, the newest first. An app that freezes mostly waits for one of these programs."
+              title:@"Long Waits"];
 }
 
 - (UITableViewCell *)perfCellForRow:(NSString *)row snapshot:(NSDictionary *)snap {
@@ -1633,6 +1675,11 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         cell.detailTextLabel.text = oneios_busiest(snap).firstObject;
         cell.imageView.image = oneios_symbol(@"chart.bar.fill", UIImageSymbolScaleMedium);
         cell.imageView.tintColor = UIColor.systemBlueColor;
+    } else if ([row isEqualToString:@"waits"]) {
+        cell.textLabel.text = @"Long Waits";
+        cell.detailTextLabel.text = oneios_long_waits(snap, YES).firstObject;
+        cell.imageView.image = oneios_symbol(@"hourglass", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemRedColor;
     } else if ([row isEqualToString:@"mode"]) {
         NSString *chosen = oneios_perf_mode_label(_perfPendingMode ?: as_string(perf[@"mode"]));
         BOOL lowPower = [as_number(perf[@"low_power"]) boolValue];

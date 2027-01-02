@@ -1708,16 +1708,34 @@ unsafe fn psynch_cvwait(a: &[u64]) -> Sys {
         let seen = a[2] as u32;
         let sec = a[6] as i64;
         let nsec = a[7] as i32;
-        let ts = timespec { tv_sec: sec as time_t, tv_nsec: nsec as c_long };
-        let tp = if sec != 0 || nsec != 0 { &ts as *const timespec } else { ptr::null() };
         // A mutex passed in had waiters when libpthread released it: the kernel hands it on
         // (XNU's mutexdrop) before the waiter sleeps.
         if a[3] != 0 {
             psynch_mutexdrop(a[3]);
         }
-        let r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, ptr::null::<c_void>(), 0);
-        if r < 0 && matches!(errno(), EFAULT | ETIMEDOUT) {
-            return Sys::fail(d::err(errno()));
+        let wait = |sec: i64, nsec: i32| {
+            let ts = timespec { tv_sec: sec as time_t, tv_nsec: nsec as c_long };
+            let tp = if sec != 0 || nsec != 0 { &ts as *const timespec } else { ptr::null() };
+            let r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, ptr::null::<c_void>(), 0);
+            if r < 0 {
+                errno()
+            } else {
+                0
+            }
+        };
+        // (a time that is none, or a strange one, goes to the host as it is)
+        let err = match (sec, nsec) {
+            (0..=0xffff_ffff, 0..=999_999_999) => {
+                let ns = sec as u64 * 1_000_000_000 + nsec as u64;
+                crate::waits::own((ns != 0).then_some(ns), |ns| {
+                    let ns = ns.unwrap_or(0);
+                    wait((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i32)
+                })
+            }
+            _ => wait(sec, nsec),
+        };
+        if matches!(err, EFAULT | ETIMEDOUT) {
+            return Sys::fail(d::err(err));
         }
         Sys::fail(d::EINTR_)
     }
@@ -2405,6 +2423,7 @@ fn psynch_mutexwait(m: u64) -> Sys {
     let b = mutex_bucket(m);
     let mut r = Sys::ok(0);
     let mut pass_on = false;
+    let mut watch = crate::waits::Watch::new();
     b.lock.lock();
     // SAFETY: under the bucket's lock but for the futex wait, which only reads the word of an entry that is never freed.
     let g = unsafe {
@@ -2422,7 +2441,9 @@ fn psynch_mutexwait(m: u64) -> Sys {
                 break;
             }
             b.lock.unlock();
-            mutex_futex(g, FUTEX_WAIT_PRIVATE, 0);
+            watch.begin(crate::waits::For::Own);
+            mutex_futex(g, FUTEX_WAIT_PRIVATE, 0, watch.slice(-1));
+            watch.look();
             b.lock.lock();
         }
         (*g).waiters -= 1;
@@ -2431,7 +2452,7 @@ fn psynch_mutexwait(m: u64) -> Sys {
     };
     b.lock.unlock();
     if pass_on {
-        mutex_futex(g, FUTEX_WAKE_PRIVATE, 1);
+        mutex_futex(g, FUTEX_WAKE_PRIVATE, 1, -1);
     }
     r
 }
@@ -2448,15 +2469,18 @@ fn psynch_mutexdrop(m: u64) -> Sys {
     b.lock.unlock();
     // Not under the lock, which the woken waiter takes first.
     if wake {
-        mutex_futex(g, FUTEX_WAKE_PRIVATE, 1);
+        mutex_futex(g, FUTEX_WAKE_PRIVATE, 1, -1);
     }
     Sys::ok(0)
 }
 
-fn mutex_futex(g: *mut MutexGrant, op: c_int, val: c_int) {
+/// `ns`: the longest wait, below 0 none.
+fn mutex_futex(g: *mut MutexGrant, op: c_int, val: c_int, ns: i64) {
+    let ts = timespec { tv_sec: (ns / 1_000_000_000) as time_t, tv_nsec: (ns % 1_000_000_000) as c_long };
+    let tp = if ns < 0 { ptr::null() } else { &ts as *const timespec };
     // SAFETY: an entry is never freed.
     unsafe {
-        syscall(SYS_futex, (*g).grants.as_ptr(), op, val, ptr::null::<c_void>(), ptr::null::<c_void>(), 0);
+        syscall(SYS_futex, (*g).grants.as_ptr(), op, val, tp, ptr::null::<c_void>(), 0);
     }
 }
 
@@ -2565,11 +2589,12 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
             0
         }
     };
+    let long_wait = |ns: u64| crate::waits::own((ns != 0).then_some(ns), |ns| wait(ns.unwrap_or(0)));
     let lend = kind == 2 && background_cores::on() && (timeout_ns == 0 || timeout_ns > kLendAfterNs);
-    let mut err = wait(if lend { kLendAfterNs } else { timeout_ns });
+    let mut err = if lend { wait(kLendAfterNs) } else { long_wait(timeout_ns) };
     if lend && err == ETIMEDOUT {
         threads::lend_to_holder(expected as u32);
-        err = wait(timeout_ns.saturating_sub(kLendAfterNs));
+        err = long_wait(timeout_ns.saturating_sub(kLendAfterNs));
     }
     let left = if kind == 2 { ulock_waiters(addr, -1) } else { 1 };
     if err == ETIMEDOUT {

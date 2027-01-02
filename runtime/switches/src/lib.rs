@@ -166,6 +166,8 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-tsd-reads",
     "frame-hint",
     "-frame-hint",
+    "long-waits",
+    "-long-waits",
     // Only where the phone's row asks for them (the base Galaxy S25).
     "ntstat",
     "-ntstat",
@@ -741,9 +743,9 @@ pub const SWITCHES: &[Switch] = &[
             "iKernel",
             "iDroid features",
             "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
-             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint; \
-             on the Galaxy S25 also ntstat, aod-keep, aod-live, start-order, background-cores. Empty leaves every \
-             feature on by default.",
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint, \
+             long-waits; on the Galaxy S25 also ntstat, aod-keep, aod-live, start-order, background-cores. Empty leaves \
+             every feature on by default.",
         )
     },
     Switch {

@@ -24,6 +24,7 @@ use serde_json::json;
 use xh_core::{loge, logi};
 
 use super::awdl_link::{self, AirDrop};
+use super::long_waits::{self, LongWait};
 use super::pen_link::{self, PenButtonAction};
 use super::perf_mode::{self, PerfMode};
 
@@ -182,6 +183,8 @@ struct Snapshot<'a> {
     cpu: &'a Cpu,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     busiest: &'a [Program],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    long_waits: &'a [LongWait],
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
@@ -199,6 +202,8 @@ struct SnapshotBody<'a> {
     cpu: &'a Cpu,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     busiest: &'a [Program],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    long_waits: &'a [LongWait],
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
@@ -1613,11 +1618,13 @@ fn monitor(
                     let touch_rotate = touch_rotate();
                     let perf_mode = perf_mode::report();
                     let airdrop = awdl_link::airdrop();
+                    let long_waits = long_waits::known();
                     let body = serde_json::to_vec(&SnapshotBody {
                         display: &reports.display,
                         thermal: &thermal,
                         cpu: &host.cpu,
                         busiest: &reports.busiest,
+                        long_waits: &long_waits,
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
@@ -1639,6 +1646,7 @@ fn monitor(
                         thermal,
                         cpu: &host.cpu,
                         busiest: &reports.busiest,
+                        long_waits: &long_waits,
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,

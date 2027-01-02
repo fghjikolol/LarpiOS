@@ -83,6 +83,7 @@ mod torch;
 mod trap;
 mod usb_mux;
 mod vm;
+mod waits;
 mod wifi;
 
 /// namespace idroid { char g_exe_path[1024]; }

@@ -28,6 +28,7 @@ pub mod haptic;
 pub mod hid;
 pub mod kgsl_boost;
 pub mod killer;
+mod long_waits;
 pub mod mic_link;
 mod mounts;
 pub mod net_uplink;

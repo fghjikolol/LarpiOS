@@ -3074,6 +3074,8 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         let mine = || kn(i).used && kn(i).wait_token == token;
         let mut ending = false;
         if mine() && !kn(i).wl_woken {
+            let mut watch = crate::waits::Watch::new();
+            watch.begin(crate::waits::For::Own);
             st().wl_waiters[i as usize] += 1;
             while mine() && !kn(i).wl_woken {
                 ending = crate::signals::thread_ending();
@@ -3082,7 +3084,12 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
                 }
                 let seq = g_wl_seq[i as usize].load(Ordering::Acquire);
                 temp_unlock();
-                futex_call(g_wl_seq[i as usize].as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, ptr::null());
+                let ns = watch.slice(-1);
+                let ts =
+                    libc::timespec { tv_sec: (ns / 1000000000) as libc::time_t, tv_nsec: (ns % 1000000000) as c_long };
+                let tp = if ns < 0 { ptr::null() } else { &ts as *const libc::timespec };
+                futex_call(g_wl_seq[i as usize].as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
+                watch.look();
                 g_lock.lock();
             }
             st().wl_waiters[i as usize] -= 1;

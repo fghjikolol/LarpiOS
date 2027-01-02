@@ -2581,6 +2581,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         (*th).stopped = 0;
     }
     crate::background_cores::begin();
+    crate::waits::begin_program();
     threads::reset_own_state_exec();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;

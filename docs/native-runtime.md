@@ -910,6 +910,29 @@ at most 200 ms. Other kills are unchanged. The addresses are those of the shared
 Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
 `ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
 
+### Who keeps whom waiting
+
+The watchdog looks at an app only when it changes its place on the screen, and it names the app, not the daemon that did not
+answer. So a thread says so itself (`runtime/ikernel/src/waits.rs`, on every phone; `ikernel-features=-long-waits` turns it
+off). A reply port remembers where the message went that is not answered yet. After 3 s on an app's main thread, and 8 s on
+any other thread, `xnuhost.log` has who was asked:
+
+```
+ikernel: long wait: Photos (pid 220, main thread 5120) has waited 3 s for an answer of sharingd (pid 88), which has read message 0x10000000
+ikernel: long wait: Photos (pid 220, thread 5120) went on after 12.4 s
+```
+
+`which has not read` means that the daemon does not look at its port. `a service that is not running` means that launchd still
+holds it: the daemon is switched off, or ends as soon as it starts. An app's main thread also says when it waits for a lock,
+a semaphore or a queue of its own program, and its first two long waits come with its stack. Eight lines at most for each
+program. A program that iOS suspends in between does not count.
+
+The OneiOS app in iOS shows the last twelve under Live Telemetry, "Long Waits" (`telemetry.json`, `long_waits`;
+`runtime/xnuhost/src/ikernel_host/long_waits.rs`), so that a freeze has a name without a log. The row is there once somebody
+has waited that long.
+
+A wait costs a look at the clock, and a second call of the host's kernel only when it gets long. Host-tested only, not booted.
+
 ### Bounded diagnostic formatting
 
 [iDroid #4160](https://github.com/tiann/iDroid/commit/0f67e7b4) also applies to the native trap

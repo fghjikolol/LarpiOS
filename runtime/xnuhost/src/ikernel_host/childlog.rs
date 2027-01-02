@@ -69,6 +69,7 @@ pub fn follow(mut reader: Log, who: &'static str, on_event: impl Fn(Event)) {
         } else {
             xh_core::logi!("{}: {}", who, line);
         }
+        super::long_waits::hear(&line);
         if let Some(e) = parse(&line) {
             on_event(e);
         }
