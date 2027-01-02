@@ -653,9 +653,10 @@ fn layout_rows(
         return true;
     }
     // A caller may size the buffer to the last row's elements without trailing stride padding
-    // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
+    // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row), and without the lead
+    // that an IOSurfaceOffset puts before the rows: layout backs it on top of them.
     let min_extent = if rows != 0 { (rows - 1) * *stride + row_bytes } else { 0 };
-    lead <= *size && min_extent <= *size - lead
+    min_extent <= *size
 }
 
 // The video formats IOSurface lays out itself as two planes: luma, then chroma.
@@ -983,8 +984,9 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
         }
         backed += p.offset;
     }
-    // A size the creator gave that stops short of the last row's padding is backed to the end of
-    // that padding, so that no copy of whole rows passes the surface's memory.
+    // A size the creator gave that stops short of the last row's padding, or of the lead before the
+    // rows, is backed to the end of that padding, so that no copy of whole rows passes the
+    // surface's memory.
     if p.alloc_size != 0 && p.alloc_size < backed {
         p.alloc_size = backed;
     }
@@ -2768,8 +2770,24 @@ mod tests {
         let mut out = Vec::new();
         reply(&p, 1, &Local::default(), &mut out);
         assert_eq!(u64::from_le_bytes(out[0x40..0x48].try_into().unwrap()), source.offset);
-        let mut short = Props { alloc_size: source.offset + 359 * 3072 + 640 * 4 - 1, ..source };
+        // The offset is backed on top of the rows, so the creator's size counts for them alone.
+        let mut rows = Props { alloc_size: 359 * 3072 + 640 * 4, ..source };
+        assert!(layout(&mut rows) && rows.alloc_size == p.alloc_size);
+        let mut short = Props { alloc_size: 359 * 3072 + 640 * 4 - 1, ..source };
         assert!(!layout(&mut short));
+        // The picture that a barcode scanner asks for.
+        let mut scan = Props {
+            width: 1512,
+            height: 2304,
+            pixel_format: u32::from_be_bytes(*b"L008"),
+            bytes_per_row: 1536,
+            bytes_per_element: 1,
+            offset: 0x200,
+            alloc_size: 0x36_0000,
+            ..Default::default()
+        };
+        assert!(layout(&mut scan));
+        assert_eq!((scan.offset, scan.alloc_size), (0x200, vm::round_up(0x200 + 0x36_0000)));
         let mut overflow = Props { offset: u64::MAX, ..source };
         assert!(!layout(&mut overflow));
     }
