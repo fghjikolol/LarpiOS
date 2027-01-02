@@ -1262,6 +1262,8 @@ fn run_children(
             let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
                 std::path::Path::new(d).is_dir()
             });
+            // The host trims what its graphics library holds unused once memory is as short as the way back needs it.
+            set_env_var(&mut gpu_env, "ONEIOS_RETURN_RESERVE_BYTES", &config.ram_session_reserve.to_string());
             tuned_library = gpu_library::choose(s.gpu_library, &config.runtime, &config.data);
             if let Some(tuned) = &tuned_library {
                 tuned.put_first(&mut gpu_env);

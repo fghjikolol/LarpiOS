@@ -3125,9 +3125,12 @@ machine runs):
    `ikernel: end: N process(es) killed, exit C` and releases the panel.
 
    Android GPU hosts also register a memory PSI trigger (100 ms of some stalls over two seconds).
-   On a notification the worker rechecks MemAvailable. Below 12% of MemTotal, the first iKernel jetsam
-   threshold, it asks bionic to return unused heap pages with M_PURGE even between shader compilations.
-   An unavailable trigger leaves compile-time reclaim in place. Live GPU allocations are unaffected.
+   On notification the worker rechecks MemAvailable. It acts at or below the configured
+   `ram-session-reserve` or below 12% of MemTotal. xnuhost passes the reserve in bytes as
+   `ONEIOS_RETURN_RESERVE_BYTES`. The GPU host asks Reims to trim what it holds unused and its own
+   allocator separately from bionic's `M_PURGE`. A library without that function (the stock one of 0.1.129)
+   still gets the bionic pass. An unavailable trigger leaves compile-time
+   reclaim in place. Live GPU allocations are unaffected.
    A client that disconnects during a surface import now retains its waiter until the device replies.
    Context teardown releases accepted imports and refused imports return their blocks immediately.
 
@@ -3862,10 +3865,10 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 | `aod-keep` | A display that iOS turns off during Always-On Display stays in it until a wake ([s25.md](s25.md)). Only where the row sets `ONEIOS_AOD_KEEP=1` (the base S25) | none |
 | `aod-live` | iOS goes on drawing its Always-On Display ([hardware.md](hardware.md#a-live-always-on-display)). Only where the row sets `ONEIOS_AOD_KEEP=1` (the base S25) | none |
 | `start-order` | While iOS starts, the daemons that only sync, index or analyze share two of the slower cores, and the servers SpringBoard waits for go first; after the first minute those daemons come last until they are quiet ([s25.md](s25.md#base-s25-who-runs-first-while-ios-starts-2026-12-31)). Only where the row sets `ONEIOS_START_ORDER=1` (the base S25), and not without `qos-policy` | #5682 |
+| `background-cores` | Background work shares a few of the slower cores, as on an iPhone's efficiency cores: threads of QoS background and maintenance, whole programs of launchd's type Background, and adaptive daemons that are busy for long. Who waits for such a thread lends it its priority ([s25.md](s25.md#base-s25-background-work-on-three-cores-2027-01-02)). Only where the row sets `ONEIOS_BACKGROUND_CORES=N` (the base S25: 3), and not without `qos-policy` | ours |
 | `guest-oom-first` | ikernel, and so every iOS process, starts at `oom_score_adj` 800 (only ever raised); the GPU host and xnuhost keep the session's 500. When the host runs out of memory the kernel's OOM killer takes an iOS process (survived as a jetsam kill) before the GPU host, whose end ends the session (S23 Ultra, #527, #531, #551). Host-tested only | OneiOS |
 
 During continuous contact with a confirmed interactive GPU floor, the
-| `background-cores` | Background work shares a few of the slower cores, as on an iPhone's efficiency cores: threads of QoS background and maintenance, whole programs of launchd's type Background, and adaptive daemons that are busy for long. Who waits for such a thread lends it its priority ([s25.md](s25.md#base-s25-background-work-on-three-cores-2027-01-02)). Only where the row sets `ONEIOS_BACKGROUND_CORES=N` (the base S25: 3), and not without `qos-policy` | ours |
 native KGSL watchdog skips redundant `touch_wake` writes when both input
 and scanout were seen within 25 ms. It still checks the thermal floor at
 the existing cadence. Gaps in either stream restore the usual wake policy.
