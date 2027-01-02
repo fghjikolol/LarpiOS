@@ -23,6 +23,17 @@ For iDroid `1a7bdada`, Metal2Vulkan `2d78d33a` and Reims `3b899cbd`:
 | `metal2vulkan/0014` | [`ba5bdf6f`](https://github.com/tiann/iDroid/commit/ba5bdf6f6ba0cbccfb0bbe1f8c30d2e3ea3f3b5f) #6026, its second patch | the same for Core Animation's scratch, which also has the read usage |
 | `reims-vgpu/0001` | [`84f5bd0c`](https://github.com/tiann/iDroid/commit/84f5bd0c3d301cdd6f35f0999e324b8baf33675d) #5443 | command buffers that begin with waits or end with signals go to the two decode threads |
 | `metal2vulkan/0015`, `0016`, `reims-vgpu/0003` | OneiOS | what 0010 has to take along here (the render constants, the words rule), and tests |
+| `metal2vulkan/0017`, `reims-vgpu/0004` | OneiOS [#708](https://github.com/akshaynexus/OneiOS/pull/708) | `rvg_android_reclaim_unused`: when memory gets short the GPU host gives back what the library holds unused, and its allocator's free pages |
+| `metal2vulkan/0018` | OneiOS #708 | memory beyond a class's reserve and 64 MiB goes back after three seconds unused, also while the screen moves |
+| `reims-vgpu/0005` | OneiOS #708 | a shared buffer's changes are picked out eight bytes at a time |
+| `reims-vgpu/0006` | OneiOS #708 | writing large ones back is split over up to four threads, where the pages cannot overlap |
+| `reims-vgpu/0007` | OneiOS #708 | after compute work only the buffers that its shader can write are compared |
+
+On Turnip each buffer and surface that iOS shares with the GPU is a copy, and the CPU compares the two after the work. The
+last three make that cheaper. #708 is not merged upstream yet; its author measured on a Galaxy S24 Ultra that 77 % of the GPU
+host's CPU time in a long compute job went into that comparison, and saw 0004 give memory back there. Left out of it: the
+import of iOS's surface files without a copy, since Turnip takes them without cache coherence; a larger shared region; and a
+faster clock during an app's compute work.
 
 Adapted where they met OneiOS's own changes: 0010 keeps the undefined load of a whole-window pass and the mask of colours
 read by copy; 0011 and 0009 the lookups of the later overlays. iDroid #5786 is left out, since it needs functions of a
@@ -33,7 +44,7 @@ with and without the patches:
 
 | Library | Tests | Fail without the patches | Fail with them |
 |---|---:|---:|---|
-| metal2vulkan-runtime (`--cfg m2v_cpu_icd`) | 2002 | 57 of 1989 | 73: the same, 15 that name the old pool sizes and pass once the pool has them, and a rule on source text that the new tests in `cache.rs` break |
+| metal2vulkan-runtime (`--cfg m2v_cpu_icd`) | 2005 | 57 of 1989 | 72: nearly the same, 15 that name the old pool sizes and pass once the pool has them, a rule on source text that the new tests in `cache.rs` break, and one on a slow machine only, with and without the patches |
 | reims-vgpu (`--features testkit`) | 2044 | 9 of 2043 | the same 9 |
 
 Those that fail without the patches are timing tests on a slow computer and differences of the software driver.

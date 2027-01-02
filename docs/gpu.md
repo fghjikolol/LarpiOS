@@ -273,6 +273,14 @@ each PSI notification. This keeps the headroom check independent of heap
 allocation. Missing or incomplete fields skip the purge. Without permission
 to arm PSI, Turnip's independent compile-time reclaim remains available.
 
+The PSI worker checks the One UI return reserve as well as the 12%
+threshold. Where the library offers `rvg_android_reclaim_unused` (the tuned
+one here), it requests an idle GPU pool trim and purges Reims' separate
+jemalloc heap. Bionic reclaim still runs independently. A trim request does
+not measure bytes freed. Look for `memory pressure: requested idle pool trim,
+purged jemalloc and bionic` in `xnuhost.log`, and for allocation refusals and
+out-of-memory victims in the host and kernel logs.
+
 The worker passed host tests and an Android compile check. The SM-S928B
 boot of 0.1.92 logged `memory pressure: PSI reclaim armed`. That line
 confirms registration. No forced out-of-memory test was performed.
@@ -3936,8 +3944,8 @@ a clean picture at 120 Hz.
 
 **Tested on a software driver only; no phone boot yet (2027-01-01).** A runtime may carry a second `libreims_vgpu.so`, in
 `lib/ikernel-gpu-tuned/`. It is the stock one with
-[19 more patches](../userland/metal/ikernel-patches/tuned/README.md), 16 of them from iDroid's work of late December. The
-stock library stays in the package as it is.
+[25 more patches](../userland/metal/ikernel-patches/tuned/README.md), 16 of them from iDroid's work of late December and
+six from upstream's open PR #708. The stock library stays in the package as it is.
 
 What the patches are for. The numbers are iDroid's, measured on an Adreno 840 phone at 120 Hz unless said otherwise:
 
@@ -3951,8 +3959,14 @@ What the patches are for. The numbers are iDroid's, measured on an Adreno 840 ph
   (pauses over 10 ms went from 22 to 2). The cache folder remembers more of what earlier runs needed and is read ahead.
   Turnip no longer maps every allocation into the process for good.
 - **Two threads share the work of the compositor's command buffers** where one did it.
+- **Less CPU time for what iOS and the GPU share.** With Turnip a shared buffer or surface is a copy, which the CPU compares
+  after the GPU's work. It does so eight bytes at a time, only for what a compute shader can write, and large ones on up to
+  four threads (on an S24 Ultra 77 % of the GPU host's CPU time in a long compute job went into that).
 
-It takes more memory while iOS runs: up to 128 MiB kept ready, given back after ten quiet seconds but for one unit.
+It takes more memory while iOS runs: up to 128 MiB kept ready, given back after ten quiet seconds but for one unit. What a
+class of memory holds unused beyond its reserve and 64 MiB goes back after three seconds, also while the screen moves. When
+the phone's memory gets short, the GPU host asks for the rest too (`rvg_android_reclaim_unused`, "Native iKernel memory
+reclaim" above).
 
 `ikernel-gpu-library` chooses (`xnuhost.conf`, or OneOS, Switches, iKernel, Graphics library):
 
