@@ -23,8 +23,8 @@ use crate::log::{log_on, Log};
 use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
-    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
-    ipc, kevent, loader, log, memobj, path, proc, qos, signals, threads, torch, vm,
+    background_cores, bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents,
+    hostlink, iokit, ipc, kevent, loader, log, memobj, path, proc, qos, signals, threads, torch, vm,
 };
 
 fn gp<T>(addr: u64) -> *mut T {
@@ -2511,6 +2511,10 @@ fn ulock_load(addr: u64, bytes: u32) -> Option<u64> {
     }
 }
 
+/// A lock that is not given up for so long gets its holder the priority of whoever waits. Nearly all are given up sooner,
+/// and a loan costs both of them calls.
+const kLendAfterNs: u64 = 1_000_000;
+
 unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys {
     let kind = op & 0xff;
     let shared = ulock_shared(kind);
@@ -2528,9 +2532,6 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
     if current != expected {
         return Sys::ok(if kind == 2 { ulock_waiters(addr, 0) } else { 0 });
     }
-    let ts =
-        timespec { tv_sec: (timeout_ns / 1_000_000_000) as time_t, tv_nsec: (timeout_ns % 1_000_000_000) as c_long };
-    let tp = if timeout_ns != 0 { &ts as *const timespec } else { ptr::null() };
     // Unfair locks report the waiters that remain (process-private ones are counted here;
     // a shared one across processes reports one, which costs at most a needless wake).
     let unfair = kind == 2 || kind == 4;
@@ -2544,18 +2545,32 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
             return if current.is_some() { Sys::ok(left) } else { ulock_result(op, d::EFAULT_, 0) };
         }
     }
-    let r = unsafe {
-        syscall(
-            SYS_futex,
-            addr as usize,
-            if shared { FUTEX_WAIT } else { FUTEX_WAIT_PRIVATE },
-            value as u32,
-            tp,
-            0usize,
-            0usize,
-        )
+    // (0: for ever)
+    let wait = |ns: u64| {
+        let ts = timespec { tv_sec: (ns / 1_000_000_000) as time_t, tv_nsec: (ns % 1_000_000_000) as c_long };
+        let r = unsafe {
+            syscall(
+                SYS_futex,
+                addr as usize,
+                if shared { FUTEX_WAIT } else { FUTEX_WAIT_PRIVATE },
+                value as u32,
+                if ns != 0 { &ts as *const timespec } else { ptr::null() },
+                0usize,
+                0usize,
+            )
+        };
+        if r < 0 {
+            errno()
+        } else {
+            0
+        }
     };
-    let err = if r < 0 { errno() } else { 0 };
+    let lend = kind == 2 && background_cores::on() && (timeout_ns == 0 || timeout_ns > kLendAfterNs);
+    let mut err = wait(if lend { kLendAfterNs } else { timeout_ns });
+    if lend && err == ETIMEDOUT {
+        threads::lend_to_holder(expected as u32);
+        err = wait(timeout_ns.saturating_sub(kLendAfterNs));
+    }
     let left = if kind == 2 { ulock_waiters(addr, -1) } else { 1 };
     if err == ETIMEDOUT {
         return ulock_result(op, d::ETIMEDOUT_, 0);
@@ -2574,6 +2589,14 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
 }
 
 unsafe fn do_ulock_wake(op: u32, addr: u64) -> Sys {
+    let result = unsafe { ulock_wake(op, addr) };
+    if op & 0xff == 2 {
+        threads::return_loan(); // after the next one was woken
+    }
+    result
+}
+
+unsafe fn ulock_wake(op: u32, addr: u64) -> Sys {
     let kind = op & 0xff;
     let shared = ulock_shared(kind);
     if kind == 2 {
@@ -2727,6 +2750,25 @@ pub fn transfer(fd: c_int, write: bool, result: Sys, darwin_peer: u64, darwin_pe
     result
 }
 
+/// bsdthread_ctl's QoS overrides: more urgent work waits behind a thread.
+fn qos_override(a: &[u64]) {
+    match a[0] {
+        0x40 => threads::lend_override(a[1] as u32, a[2], false), // QOS_OVERRIDE_START (thread, priority, resource)
+        0x80 => threads::end_override(Some(a[1] as u32)),         // QOS_OVERRIDE_END (thread, 0, resource)
+        0x200 => threads::end_override(None),                     // QOS_OVERRIDE_RESET
+        0x400 => {
+            // QOS_OVERRIDE_DISPATCH (thread, priority, lock): nothing if another one holds the lock by now.
+            let holds = a[3] == 0
+                || !vm::range_in_guest(a[3], 4)
+                || ulock_load(a[3], 4).is_none_or(|word| word as u32 | 3 == a[1] as u32 | 3);
+            if holds {
+                threads::lend_override(a[1] as u32, a[2], true);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
     const LOGICAL: u64 = 1;
     const REALTIME: u64 = 2;
@@ -2742,7 +2784,9 @@ fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
     }
     // OneiOS exposes one performance level, with all cores available at
     // each QoS. Keep workgroup sizes consistent with hw.perflevel0.*.
-    Sys::ok(bsd_sysctl::ncpu() as u64)
+    // Background and maintenance work may have fewer (XNU: the efficiency cores).
+    let all = bsd_sysctl::ncpu() as u64;
+    Sys::ok(background_cores::count().filter(|_| matches!(qos, 1 | 2)).map_or(all, |few| few.min(all)))
 }
 
 /// Darwin packs the 64-bit stack hint directly after mach_thread_self_offset.
@@ -3916,6 +3960,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 };
             } else if cmd == 0x10 && !features::on(Feature::QosPolicy) {
                 threads::apply_qos_nice_for_priority(a[2]);
+            } else if background_cores::on() {
+                qos_override(a);
             }
             Sys::ok(0)
         }
@@ -5044,6 +5090,122 @@ mod tests {
             assert_eq!(do_ulock_wait(2, page, 0, 1000), Sys::fail(d::EFAULT_));
             assert_eq!(do_ulock_wait(5, page, 0, 1000), Sys::fail(d::EFAULT_));
         }
+    }
+
+    /// The word of the lock that `holds_a_lock` has, and what it saw.
+    static LOCK_WORD: AtomicU32 = AtomicU32::new(0);
+    static HOLDER: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+    fn own_nice() -> i32 {
+        // SAFETY: gettid and getpriority read this thread's own state.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) }
+    }
+
+    fn wait_for_nice(nice: i32) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while own_nice() != nice {
+            assert!(std::time::Instant::now() < end, "nice {} instead of {nice}", own_nice());
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    /// A background thread with the lock at `page`, until somebody lends it a better nice.
+    extern "C" fn holds_a_lock(page: *mut c_void) -> *mut c_void {
+        let th = signals::thread_prepare();
+        let port = ipc::ThreadPort::create();
+        assert_eq!(port.name & 3, 3, "a lock's flags are the lowest bits of every port's name");
+        // SAFETY: this thread's live block, and the test's guest page.
+        unsafe {
+            (*th).set_thread_port(port);
+            (*th).workqueue.store(true, Ordering::Relaxed);
+        }
+        threads::change_own_state(qos::Change::Qos(2));
+        assert_eq!(own_nice(), 10);
+        let word = port.name & !1; // (somebody waits)
+                                   // SAFETY: as above.
+        unsafe { AtomicU32::from_ptr(page.cast()) }.store(word, Ordering::SeqCst);
+        LOCK_WORD.store(word, Ordering::SeqCst);
+        wait_for_nice(0);
+        // Another lock's unlock in between: as far as XNU's precision, but the waiter lends again.
+        // SAFETY: as above.
+        unsafe {
+            AtomicU32::from_ptr(page.cast()).store(0, Ordering::SeqCst);
+            do_ulock_wake(2, page as u64);
+        }
+        HOLDER[0].store(own_nice() as u32, Ordering::SeqCst);
+        // libdispatch's override: until its end, and not for a lock that another one holds by now.
+        LOCK_WORD.store(0, Ordering::SeqCst);
+        wait_for_nice(-2);
+        LOCK_WORD.store(1, Ordering::SeqCst);
+        wait_for_nice(10);
+        HOLDER[1].store(1, Ordering::SeqCst);
+        // What a request set on a worker ends with it, a loan too.
+        wait_for_nice(5);
+        threads::end_override(None);
+        HOLDER[2].store(own_nice() as u32, Ordering::SeqCst);
+        ptr::null_mut()
+    }
+
+    #[test]
+    fn a_background_thread_that_others_wait_for_runs_like_them() {
+        // (A nice only gets better where RLIMIT_NICE allows it, as on the phone, or for root.)
+        // SAFETY: setrlimit reads the local.
+        let may = unsafe {
+            let most = libc::rlimit { rlim_cur: 40, rlim_max: 40 };
+            libc::setrlimit(libc::RLIMIT_NICE, &most) == 0
+        };
+        if !may || !kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        background_cores::on_for_test();
+        let th = signals::thread_prepare();
+        // SAFETY: this thread's live block.
+        unsafe { (*th).set_thread_port(ipc::ThreadPort::create()) };
+        let page = vm::test_guest_page();
+        let until = |done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done() {
+                assert!(std::time::Instant::now() < end);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        };
+        let mut holder: libc::pthread_t = 0;
+        assert_eq!(signals::create_host_thread(&mut holder, ptr::null(), holds_a_lock, page as *mut c_void), 0);
+        until(&|| LOCK_WORD.load(Ordering::SeqCst) != 0);
+        let word = LOCK_WORD.load(Ordering::SeqCst);
+        // Without an end, and then with one that comes first.
+        // SAFETY: the test's guest page.
+        unsafe { assert_eq!(do_ulock_wait(2, page, u64::from(word), 0), Sys::ok(0)) };
+        until(&|| LOCK_WORD.load(Ordering::SeqCst) == 0);
+        assert_eq!(HOLDER[0].load(Ordering::SeqCst), 10, "the loan ends with the lock");
+        // SAFETY: as above.
+        unsafe { assert_eq!(do_ulock_wait(2, page, 0, 3_000_000), Sys::fail(d::ETIMEDOUT_)) };
+
+        // (1 << (8 + QoS - 1): user-interactive 6, utility 3)
+        let (thread, interactive, utility) = (u64::from(word | 3), 1 << 13, 1 << 10);
+        // SAFETY: as above.
+        unsafe { AtomicU32::from_ptr(page as *mut u32) }.store(0x1234_5603, Ordering::SeqCst);
+        qos_override(&[0x400, thread, interactive, page]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // SAFETY: as above.
+        unsafe { AtomicU32::from_ptr(page as *mut u32) }.store(word, Ordering::SeqCst);
+        assert_eq!(LOCK_WORD.load(Ordering::SeqCst), 0, "another one holds it by now");
+        qos_override(&[0x400, thread, interactive, page]);
+        qos_override(&[0x400, thread, utility, 0]);
+        until(&|| LOCK_WORD.load(Ordering::SeqCst) == 1);
+        qos_override(&[0x80, thread, 0, 0]);
+        until(&|| HOLDER[1].load(Ordering::SeqCst) == 1);
+        qos_override(&[0x40, thread, utility, 0]);
+        // SAFETY: joins the thread made above.
+        unsafe { assert_eq!(libc::pthread_join(holder, ptr::null_mut()), 0) };
+        assert_eq!(HOLDER[2].load(Ordering::SeqCst), 10);
+        // A wide dispatch_apply at a background QoS takes no more threads than it gets cores.
+        let all = bsd_sysctl::ncpu() as u64;
+        assert_eq!(qos_max_parallelism(2, 1, 0), Sys::ok(3.min(all)));
+        assert_eq!(qos_max_parallelism(3, 1, 0), Sys::ok(all));
     }
 
     #[test]

@@ -281,26 +281,34 @@ fn set_thread_nice(tid: c_int, nice: c_int) -> bool {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, clamped) == 0 }
 }
 
-/// The nice of a thread that runs the program's code: `usual`, or its place while iOS starts (`start_order.rs`). The
-/// engine's own helpers keep theirs: nothing would find them again at the end of the start.
+/// The nice of a thread that runs the program's code: `usual`, or its place while iOS starts (`start_order.rs`) or in a
+/// program that does background work alone (`background_cores.rs`), with the cores that go with it. The engine's own
+/// helpers keep theirs: nothing would find them again at the end of the start.
 fn set_guest_nice(tid: c_int, usual: c_int) -> bool {
+    use crate::{background_cores, start_order};
     loop {
         // Again if the program's place changed meanwhile: `apply_nice_again` may have come before this one was set.
-        let nice = crate::start_order::nice(usual);
+        let own = background_cores::nice(usual);
+        let nice = start_order::nice(own);
         let set = set_thread_nice(tid, nice);
-        if crate::start_order::nice(usual) == nice {
+        background_cores::place(tid, own);
+        if start_order::nice(background_cores::nice(usual)) == nice {
             return set;
         }
     }
 }
 
-/// The nice of every thread that runs the program's code again, after `start_order::nice` changed.
+/// The nice of every thread that runs the program's code again, after `start_order::nice` or `background_cores::nice`
+/// changed.
 pub fn apply_nice_again() {
     crate::signals::each_live_thread(apply_state_nice);
 }
 
+/// A helper of the engine has its creator's nice and cores at first.
 pub(crate) fn reset_helper_nice() {
-    set_thread_nice(0, current_process_sched_tier().baseline_nice());
+    let nice = current_process_sched_tier().baseline_nice();
+    set_thread_nice(0, nice);
+    crate::background_cores::place(0, crate::background_cores::nice(nice));
 }
 
 /// Applies the QoS-mapped Linux nice for `pthread_priority_t` `pp` to the calling thread.
@@ -338,8 +346,13 @@ fn nice_for_importance(tier: ProcessSchedTier, imp: i32, base: c_int) -> c_int {
 /// The nice of a thread that set its own QoS or had a Mach policy set on it (iDroid #3177, #4428):
 /// background first, then realtime, then its QoS, then its fixed/precedence importance, else what it
 /// started with. Realtime (-6) and high-priority fixed/precedence (-5) stay ahead of UI (-4) while
-/// leaving poster extensions behind what is on the screen.
+/// leaving poster extensions behind what is on the screen. Never worse than what somebody lends it who waits for it.
 pub fn nice_for_state(tier: ProcessSchedTier, state: u32, base: c_int) -> c_int {
+    let own = own_nice_for_state(tier, state, base);
+    qos::lent(state).map_or(own, |lent| own.min(lent))
+}
+
+fn own_nice_for_state(tier: ProcessSchedTier, state: u32, base: c_int) -> c_int {
     if qos::background(state) {
         nice_for_qos(tier, kQosBackground, false)
     } else if qos::realtime(state) {
@@ -390,6 +403,61 @@ pub fn change_own_state(change: qos::Change) {
 /// thread_policy_set on the thread `port` names, in this process. Another process's thread is left alone.
 pub fn change_thread_state(port: u32, change: qos::Change) -> bool {
     crate::signals::with_thread(port, |th| change_state(th, change))
+}
+
+/// The nice a thread would have by itself, or has by a loan.
+fn usual_nice(th: &ThreadHost) -> c_int {
+    let (state, base) = (th.sched_state.load(Ordering::SeqCst), th.base_nice.load(Ordering::SeqCst));
+    nice_for_state(current_process_sched_tier(), state, base)
+}
+
+/// The caller waits for an unfair lock whose word is `word`: its holder runs no later than the caller until it gives the
+/// lock up (`return_loan`). XNU does so with the lock's turnstile. The word is the holder's thread port; its two lowest
+/// bits, set in every port's name, are the lock's flags.
+pub fn lend_to_holder(word: u32) {
+    // SAFETY: the calling thread's own block, or none.
+    let Some(mine) = unsafe { current_thread().as_ref() }.map(usual_nice) else { return };
+    crate::signals::with_thread_named(word | 3, |th| {
+        if usual_nice(th) > mine {
+            change_state(th, qos::Change::Lend(qos::Lender::Waiter, mine));
+        }
+    });
+}
+
+/// The caller gave up an unfair lock that somebody waited for. (One that it still holds may have had a waiter too: that
+/// one lends again when it has waited for long enough.)
+pub fn return_loan() {
+    take_back(qos::Lender::Waiter);
+}
+
+fn take_back(lender: qos::Lender) {
+    // SAFETY: the calling thread's own block, or none.
+    if let Some(th) = unsafe { current_thread().as_ref() } {
+        if qos::has_loan(th.sched_state.load(Ordering::SeqCst), lender) {
+            change_state(th, qos::Change::TakeBack(lender));
+        }
+    }
+}
+
+/// bsdthread_ctl's QOS_OVERRIDE_START and QOS_OVERRIDE_DISPATCH: work of priority `pp` waits behind the thread `port`. The
+/// second one (`dispatch`) is for workqueue threads alone, and ends with the request the thread works on.
+pub fn lend_override(port: u32, pp: u64, dispatch: bool) {
+    let nice = nice_for_qos(current_process_sched_tier(), qos_from_pthread_priority(pp), false);
+    crate::signals::with_thread_named(port | 3, |th| {
+        if usual_nice(th) > nice && (!dispatch || th.workqueue.load(Ordering::Relaxed)) {
+            change_state(th, qos::Change::Lend(qos::Lender::Override, nice));
+        }
+    });
+}
+
+/// QOS_OVERRIDE_END of the thread `port`, or QOS_OVERRIDE_RESET of the calling one.
+pub fn end_override(port: Option<u32>) {
+    let Some(port) = port else { return take_back(qos::Lender::Override) };
+    crate::signals::with_thread_named(port | 3, |th| {
+        if qos::has_loan(th.sched_state.load(Ordering::SeqCst), qos::Lender::Override) {
+            change_state(th, qos::Change::TakeBack(qos::Lender::Override));
+        }
+    });
 }
 
 /// The calling thread starts over with packed policy state `state` above `base`.
@@ -505,6 +573,8 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     };
     if !s.worker.is_null() {
         CURRENT_WORKER.with(|c| c.set(s.worker));
+        // SAFETY: thread_prepare returned this thread's live block.
+        unsafe { (*th).workqueue.store(true, Ordering::Relaxed) };
         // SAFETY: s.worker is this thread's live Worker (never freed).
         unsafe {
             (*s.worker).port = port;

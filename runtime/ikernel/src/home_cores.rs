@@ -85,7 +85,12 @@ fn slower_of(policies: &[(u64, Vec<usize>)]) -> Option<(libc::cpu_set_t, libc::c
     Some((set(ceiling), set(u64::MAX)))
 }
 
-/// This phone's (`start_order`). None where its cores are all alike.
+/// Whether `--p-cores` or `--e-cores` chooses programs' cores.
+pub(crate) fn chosen_by_hand() -> bool {
+    POLICY.get().is_some()
+}
+
+/// This phone's (`start_order`, `background_cores`). None where its cores are all alike.
 pub(crate) fn slower_cores() -> Option<(libc::cpu_set_t, libc::cpu_set_t)> {
     slower_of(&read_policies(Path::new("/sys/devices/system/cpu"), "cpuinfo_max_freq", None))
 }

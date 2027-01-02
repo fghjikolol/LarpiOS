@@ -2367,6 +2367,10 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             if a[0] == 3 && a[1] == 0 && features::on(Feature::QosPolicy) {
                 threads::change_own_state(qos::Change::Background(a[2] & 0x1000 != 0));
             }
+            // (PRIO_DARWIN_PROCESS, 0 or its own id, the same): the whole program's.
+            if a[0] == 4 && (a[1] == 0 || a[1] == proc::self_pid() as u64) {
+                crate::background_cores::set_process(a[2] & 0x1000 != 0);
+            }
             Sys::ok(0)
         }
         B_mount | B_unmount | B_fmount | B_funmount => {

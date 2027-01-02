@@ -44,6 +44,9 @@ pub enum Feature {
     /// iOS goes on drawing its Always-On Display (userland/boot-guard/oneios_always_on.m), where the phone's row asks for
     /// one until a wake.
     AodLive = 13,
+    /// Background work shares a few of the slower cores (background_cores.rs), where the phone's row asks for it. Not
+    /// without `qos-policy`.
+    BackgroundCores = 14,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -61,6 +64,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::AodKeep, "aod-keep"),
     (Feature::StartOrder, "start-order"),
     (Feature::AodLive, "aod-live"),
+    (Feature::BackgroundCores, "background-cores"),
 ];
 
 const READ: u32 = 1 << 31;

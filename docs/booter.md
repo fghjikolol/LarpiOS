@@ -3865,6 +3865,7 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 | `guest-oom-first` | ikernel, and so every iOS process, starts at `oom_score_adj` 800 (only ever raised); the GPU host and xnuhost keep the session's 500. When the host runs out of memory the kernel's OOM killer takes an iOS process (survived as a jetsam kill) before the GPU host, whose end ends the session (S23 Ultra, #527, #531, #551). Host-tested only | OneiOS |
 
 During continuous contact with a confirmed interactive GPU floor, the
+| `background-cores` | Background work shares a few of the slower cores, as on an iPhone's efficiency cores: threads of QoS background and maintenance, whole programs of launchd's type Background, and adaptive daemons that are busy for long. Who waits for such a thread lends it its priority ([s25.md](s25.md#base-s25-background-work-on-three-cores-2027-01-02)). Only where the row sets `ONEIOS_BACKGROUND_CORES=N` (the base S25: 3), and not without `qos-policy` | ours |
 native KGSL watchdog skips redundant `touch_wake` writes when both input
 and scanout were seen within 25 ms. It still checks the thermal floor at
 the existing cadence. Gaps in either stream restore the usual wake policy.

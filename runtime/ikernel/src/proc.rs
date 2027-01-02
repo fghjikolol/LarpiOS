@@ -27,6 +27,7 @@ use crate::{
     trap, vm,
 };
 
+mod busy;
 mod memory;
 mod retention;
 mod spawn;
@@ -399,6 +400,8 @@ struct Proc {
     udp_tx_packets: AtomicU64,
     dirty: memory::Dirty,
     memstat: memory::Status,
+    spawn_type: u32,    // the process type of its posix_spawn attributes (inherited by a fork)
+    on_few: AtomicBool, // busy.rs keeps it on the cores of background work
     memorystatus_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
@@ -2577,6 +2580,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
+    crate::background_cores::begin();
     threads::reset_own_state_exec();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
@@ -3050,7 +3054,8 @@ fn shed_under_pressure() {
     }
     if identity::ios() {
         retention::shed(now, total_kb, pct);
-        memory::reap_idle(now)
+        memory::reap_idle(now);
+        busy::look(now);
     }
     if pct >= 12 {
         return;
@@ -3482,6 +3487,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             {
                 let _hold = shm::Hold::new(&(*t).lock);
                 (*s).memstat.apply_spawn(&args, (*s).dirty, steady_now_ns());
+                // xpcproxy becomes the daemon: one that names no type keeps launchd's.
+                if args.proc_type != 0 {
+                    (*s).spawn_type = args.proc_type;
+                }
             }
             if have_persona {
                 let _h = shm::Hold::new(&(*t).lock);
@@ -3539,6 +3548,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             (*p).pid = new_pid;
             (*p).memstat.begin_priority_band();
             (*p).memstat.apply_spawn(&args, (*p).dirty, steady_now_ns());
+            (*p).spawn_type = args.proc_type;
             (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
             (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -3869,6 +3879,7 @@ pub fn fork() -> Sys {
         (*p).used = true;
         (*p).pid = pid;
         (*p).memstat.begin_priority_band();
+        (*p).spawn_type = (*s).spawn_type;
         (*p).ppid = (*s).pid;
         (*p).started_us = start_time_us();
         (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -5351,6 +5362,26 @@ pub fn info_of_pid(pid: i32, out: &mut Info) -> bool {
 pub fn getppid() -> Sys {
     // SAFETY: self_ptr() is this process's live Proc slot.
     Sys::ok(unsafe { (*self_ptr()).ppid } as u64)
+}
+
+/// The process type of this process's posix_spawn attributes (POSIX_SPAWN_PROC_TYPE_*, 0: none).
+pub(crate) fn spawn_type() -> u32 {
+    // SAFETY: this process's live slot; only its own spawn in place writes the word.
+    (!table_ptr().is_null()).then(|| unsafe { (*self_ptr()).spawn_type }).unwrap_or(0)
+}
+
+/// Whether `busy.rs` keeps this process on the cores of background work.
+pub(crate) fn on_few() -> bool {
+    // SAFETY: this process's live slot.
+    !table_ptr().is_null() && unsafe { (*self_ptr()).on_few.load(Ordering::Acquire) }
+}
+
+/// Another program runs here now: `busy.rs` looks at it anew.
+pub(crate) fn leave_few() {
+    if !table_ptr().is_null() {
+        // SAFETY: as above.
+        unsafe { (*self_ptr()).on_few.store(false, Ordering::Release) };
+    }
 }
 
 /// The task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them: UNSPECIFIED, FOREGROUND, DEFAULT, NONUI,

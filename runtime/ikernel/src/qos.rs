@@ -39,6 +39,10 @@ const kRealtime: u32 = 0x10;
 const kBackground: u32 = 0x20;
 const kImportanceShift: u32 = 8;
 const kImportanceMask: u32 = 0xff00;
+/// The nice that others lend the thread while they wait for it, each as nice + 32, 0 without one: six bits for the
+/// holder of a lock, six for libdispatch's override of a worker.
+const kLentMask: u32 = 0x3f;
+const kLentBias: i32 = 32;
 /// The thread changed its state itself (or another did): a worker's next request applies its nice again.
 pub const kTouched: u32 = 0x8000_0000;
 
@@ -135,9 +139,40 @@ pub fn request_qos(pp: u32) -> u32 {
     base.max(d.override_qos)
 }
 
+/// Who lends a thread the nice of more urgent work.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Lender {
+    /// A thread that waits for an unfair lock lends it to the lock's holder.
+    Waiter = 16,
+    /// bsdthread_ctl's QoS override: what a more urgent queue needs of the worker that is ahead of it.
+    Override = 22,
+}
+
+fn lent_by(state: u32, lender: Lender) -> Option<i32> {
+    let bits = state >> lender as u32 & kLentMask;
+    (bits != 0).then(|| bits as i32 - kLentBias)
+}
+
+/// The best nice lent to the thread.
+pub fn lent(state: u32) -> Option<i32> {
+    [Lender::Waiter, Lender::Override].into_iter().filter_map(|l| lent_by(state, l)).min()
+}
+
+pub fn has_loan(state: u32, lender: Lender) -> bool {
+    lent_by(state, lender).is_some()
+}
+
+fn with_loan(state: u32, lender: Lender, nice: Option<i32>) -> u32 {
+    let bits = nice.map_or(0, |n| (n + kLentBias).clamp(1, kLentMask as i32) as u32);
+    state & !(kLentMask << lender as u32) | bits << lender as u32
+}
+
 /// A change of a thread's state.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Change {
+    /// The nice of somebody who waits for it. The better one of two counts until both are taken back.
+    Lend(Lender, i32),
+    TakeBack(Lender),
     /// THREAD_TIME_CONSTRAINT_POLICY.
     Realtime,
     /// Timeshare again: no longer realtime.
@@ -160,6 +195,10 @@ pub enum Change {
 
 pub fn apply(state: u32, change: Change) -> u32 {
     let next = match change {
+        Change::Lend(lender, nice) => {
+            with_loan(state, lender, Some(lent_by(state, lender).map_or(nice, |had| had.min(nice))))
+        }
+        Change::TakeBack(lender) => with_loan(state, lender, None),
         Change::Realtime => state | kRealtime,
         Change::Timeshare => state & !kRealtime,
         Change::Fixed => state & !(kRealtime | kQosMask),
@@ -336,6 +375,28 @@ mod tests {
             Ok(Some(Change::SetSelf { qos: None, leave_realtime: true, leave_qos: true })),
             "fixed priority opts out of QoS"
         );
+    }
+
+    #[test]
+    fn a_loan_is_kept_apart_from_what_the_thread_asked_for() {
+        use Lender::*;
+        let own = pack_state(2, false, false, 17);
+        let s = apply(own, Change::Lend(Waiter, -4));
+        assert_eq!((lent(own), lent(s)), (None, Some(-4)));
+        assert_eq!((qos(s), importance(s), s & kTouched), (2, 17, kTouched));
+        // The best one counts, of several waiters as of both lenders, and each ends by itself.
+        let s = apply(apply(s, Change::Lend(Waiter, 5)), Change::Lend(Override, -8));
+        assert_eq!(lent(s), Some(-8));
+        let s = apply(s, Change::TakeBack(Override));
+        assert!(has_loan(s, Waiter) && !has_loan(s, Override));
+        assert_eq!(lent(s), Some(-4));
+        // The thread's own changes leave it.
+        let s = apply(apply(s, Change::Qos(1)), Change::Background(true));
+        assert_eq!((lent(s), qos(s), background(s)), (Some(-4), 1, true));
+        assert_eq!(apply(s, Change::TakeBack(Waiter)) & !kTouched, pack_state(1, false, true, 17));
+        for nice in [-8, 0, 19] {
+            assert_eq!(lent(apply(0, Change::Lend(Waiter, nice))), Some(nice));
+        }
     }
 
     #[test]

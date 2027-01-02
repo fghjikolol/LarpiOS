@@ -144,6 +144,7 @@ fn host_device() {
                     || v.starts_with("ONEIOS_THERMAL_PACE_BG=")
                     || v.starts_with("ONEIOS_NTSTAT=")
                     || v.starts_with("ONEIOS_START_ORDER=")
+                    || v.starts_with("ONEIOS_BACKGROUND_CORES=")
                     || v.starts_with("ONEIOS_AUDIO_MIC_REHEARSE=")
                     || v.starts_with("ONEIOS_LOAD_DETAIL=")
                     || v.starts_with("ONEIOS_AOD_KEEP=")

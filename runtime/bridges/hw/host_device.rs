@@ -667,6 +667,8 @@ static TABLE: [HostDevice; 27] = [
             "ONEIOS_NTSTAT=1",
             // docs/s25.md, "Base S25: who runs first while iOS starts": [I], host-tested.
             "ONEIOS_START_ORDER=1",
+            // docs/s25.md, "Base S25: background work on three cores": [I], host-tested.
+            "ONEIOS_BACKGROUND_CORES=3",
             // drivers/audio/README.md, "The first start, before iOS needs it": [I], host-tested.
             "ONEIOS_AUDIO_MIC_REHEARSE=1",
             // runtime/bridges/thermal/README.md, "Load accounting": twice a minute, which programs keep the CPU busy.

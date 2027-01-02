@@ -8,7 +8,8 @@
 //! screen waits for, share two of the slower cores, and the servers go first.
 //!
 //! Given every core then, those daemons fill them all for another minute or more, together, and heat the phone. So after
-//! the first minute each gets the slower cores only, after everybody else, until it is quiet by itself.
+//! the first minute each gets the slower cores only (with `background_cores` the few of them that background work has),
+//! after everybody else, until it is quiet by itself.
 //!
 //! It goes by name: what a daemon will do, and who will wait for it, is not known at its start. One that is missing from
 //! the lists runs as before. Where the phone's row asks for it (`ONEIOS_START_ORDER=1`), and off with
@@ -22,7 +23,7 @@ use std::sync::OnceLock;
 use crate::features::{self, Feature};
 use crate::global::Global;
 use crate::lock::Lock;
-use crate::{home_cores, shm, threads};
+use crate::{background_cores, home_cores, shm, threads};
 
 const kStartMs: i64 = 60_000;
 /// A daemon that starts after the first minute, but before this, comes last as well.
@@ -31,6 +32,8 @@ const kLateMs: i64 = 180_000;
 const kLookMs: i64 = 5_000;
 /// The end for those that never are.
 const kLongestMs: i64 = 600_000;
+/// The same on the few cores of `background_cores`, where the work takes longer.
+const kLongestOnFewMs: i64 = 1_800_000;
 
 /// Of every thread of a server SpringBoard waits for, at least.
 const kNiceFirst: i32 = -4;
@@ -227,25 +230,25 @@ fn quiet(cpu_ms: i64, wall_ms: i64) -> bool {
 }
 
 /// How a thread's cores are read and set.
-struct Affinity {
-    get: fn(libc::pid_t) -> Option<libc::cpu_set_t>,
-    set: fn(libc::pid_t, &libc::cpu_set_t) -> bool,
+pub(crate) struct Affinity {
+    pub get: fn(libc::pid_t) -> Option<libc::cpu_set_t>,
+    pub set: fn(libc::pid_t, &libc::cpu_set_t) -> bool,
 }
 
-const LINUX: Affinity = Affinity { get: home_cores::affinity, set: home_cores::set_affinity };
+pub(crate) const LINUX: Affinity = Affinity { get: home_cores::affinity, set: home_cores::set_affinity };
 
-fn same(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
+pub(crate) fn same(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
     // SAFETY: plain bits.
     unsafe { libc::CPU_EQUAL(a, b) }
 }
 
-fn both(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> impl Iterator<Item = usize> {
+pub(crate) fn both(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> impl Iterator<Item = usize> {
     let (a, b) = (*a, *b);
     // SAFETY: plain bits, every index below CPU_SETSIZE.
     (0..libc::CPU_SETSIZE as usize).filter(move |c| unsafe { libc::CPU_ISSET(*c, &a) && libc::CPU_ISSET(*c, &b) })
 }
 
-fn set_of(cpus: impl Iterator<Item = usize>) -> libc::cpu_set_t {
+pub(crate) fn set_of(cpus: impl Iterator<Item = usize>) -> libc::cpu_set_t {
     // SAFETY: plain bits, every index below CPU_SETSIZE.
     unsafe {
         let mut set: libc::cpu_set_t = zeroed();
@@ -312,6 +315,11 @@ fn is(part: Part) -> bool {
     PART.load(Ordering::Acquire) == part as u8
 }
 
+/// Whether this process has the cores that its place in the start gives it.
+pub(crate) fn confined() -> bool {
+    CONFINED.load(Ordering::Acquire)
+}
+
 /// The nice of a thread that runs the program's code, where the usual one is `usual`.
 pub fn nice(usual: i32) -> i32 {
     if is(Part::First) {
@@ -336,12 +344,12 @@ fn end_part(last: bool) {
             move_all(&cores.slower, &cores.all);
         }
     }
-    if last {
-        CONFINED.store(false, Ordering::Release);
+    if last && CONFINED.swap(false, Ordering::AcqRel) && background_cores::on() {
+        threads::apply_nice_again(); // its background threads to their cores
     }
 }
 
-/// The first minute is over: every slower core, but after everybody else.
+/// The first minute is over: every slower core, or those of background work, and after everybody else.
 fn ease() {
     let _hold = Ending::hold();
     let (later, last) = (Part::Later as u8, Part::Last as u8);
@@ -351,14 +359,15 @@ fn ease() {
     threads::apply_nice_again();
     if let Some(cores) = CORES.get() {
         // SAFETY: written under ENDING, which is held.
-        move_all(unsafe { &*FEW.get() }, &cores.slower);
+        move_all(unsafe { &*FEW.get() }, background_cores::few().unwrap_or(&cores.slower));
     }
 }
 
 fn wait_until_quiet() {
     let cpu_ms = || clock_ms(libc::CLOCK_PROCESS_CPUTIME_ID);
     let (mut cpu, mut at) = (cpu_ms(), coarse_ms());
-    while is(Part::Last) && left_ms(kLongestMs) != 0 {
+    let longest = if background_cores::on() { kLongestOnFewMs } else { kLongestMs };
+    while is(Part::Last) && left_ms(longest) != 0 {
         wait_ms(kLookMs);
         let (cpu_now, now) = (cpu_ms(), coarse_ms());
         if quiet(cpu_now - cpu, now - at) {

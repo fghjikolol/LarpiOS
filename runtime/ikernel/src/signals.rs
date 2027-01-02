@@ -69,6 +69,8 @@ pub struct ThreadHost {
     terminating: AtomicI32,
     /// Started for a pthread (bsdthread_create, or a workqueue thread): XNU's thread_terminate refuses it.
     pthread_made: AtomicBool,
+    /// A workqueue thread: libdispatch's overrides are for these alone.
+    pub(crate) workqueue: AtomicBool,
     /// The futex word of wait_interruptibly: a signal changes it, so one that comes just before the wait is not lost.
     wait_word: AtomicPtr<AtomicU32>,
     /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
@@ -439,6 +441,22 @@ pub(crate) fn with_thread(port: u32, f: impl FnOnce(&ThreadHost)) -> bool {
     // SAFETY: a listed block, under the lock its owner takes to leave the list.
     f(unsafe { &*th });
     true
+}
+
+/// Like `with_thread`, by the name alone and without the IPC lock: for what does no harm to a thread that has the name by
+/// chance (its own port given up and the name used again).
+pub(crate) fn with_thread_named(name: u32, f: impl FnOnce(&ThreadHost)) -> bool {
+    let _h = RetiredHold::new();
+    for slot in &g_live {
+        // SAFETY: a listed block's thread cannot retire while g_retired_lock is held.
+        if let Some(th) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
+            if th.thread_port().name == name {
+                f(th);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn caller_thread_key(caller: *mut ThreadHost) -> u64 {
@@ -1710,6 +1728,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).can_restart = 0;
         (*th).terminating.store(0, Ordering::Relaxed);
         (*th).pthread_made.store(false, Ordering::Relaxed);
+        (*th).workqueue.store(false, Ordering::Relaxed);
         (*th).wait_word.store(null_mut(), Ordering::Relaxed);
         (*th).sched_state.store(0, Ordering::Relaxed);
         (*th).base_nice.store(0, Ordering::Relaxed);

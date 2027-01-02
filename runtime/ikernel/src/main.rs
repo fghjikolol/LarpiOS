@@ -16,6 +16,7 @@
 mod log;
 mod aks_soft;
 mod appleid;
+mod background_cores;
 mod baseband;
 mod battery;
 mod brightness;
@@ -770,6 +771,7 @@ mod main_cpp {
             }
             crate::home_cores::init(core_programs);
             crate::start_order::init();
+            crate::background_cores::init();
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
             crate::brightness::init();
