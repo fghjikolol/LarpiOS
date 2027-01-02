@@ -9,6 +9,8 @@ struct Sample {
     pid: libc::pid_t,
     words: Vec<u32>,
     cores: Vec<Idle>,
+    /// When `words` became the processors' ticks, 0 while they are something else.
+    at: u64,
 }
 #[derive(Default, Clone)]
 struct Idle {
@@ -18,6 +20,8 @@ struct Idle {
     estimated: u64,
     carry: u64,
     credited: u64,
+    /// The core counts as at its slowest clock up to here, in kHz. 0: not read yet.
+    slow_khz: u64,
 }
 impl Idle {
     fn update(&mut self, now: u64, raw: u64, usage: u64, slow: impl FnOnce() -> bool) {
@@ -84,11 +88,13 @@ fn parse_stat(stat: &str, words: &mut [u32]) -> bool {
     }
     found
 }
-fn fallback(cores: &mut [Idle], words: &mut [u32]) {
+fn now_us() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: ts is writable for the duration of the call.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    let now = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000;
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+fn fallback(cores: &mut [Idle], words: &mut [u32], now: u64) {
     for (i, (cpu, row)) in cores.iter_mut().zip(words.chunks_exact_mut(4)).enumerate() {
         let read = |key: &str| {
             std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/{key}")).ok()?.trim().parse::<u64>().ok()
@@ -107,15 +113,16 @@ fn fallback(cores: &mut [Idle], words: &mut [u32]) {
             }
             cpu.previous = Some((now, u64::MAX, u64::MAX));
         } else if time != 0 || usage != 0 {
-            cpu.update(now, time, usage, || {
-                match (
-                    read("cpufreq/scaling_cur_freq"),
-                    read("cpufreq/cpuinfo_min_freq"),
-                    read("cpufreq/cpuinfo_max_freq"),
-                ) {
-                    (Some(cur), Some(min), Some(max)) if max > min => cur <= min + (max - min) / 10,
-                    _ => false,
+            // The limits are read once. On a Snapdragon 8 Elite the kernel goes through the program's mappings when
+            // somebody asks for cpuinfo_max_freq: up to a millisecond for one of iOS's (iDroid #6449).
+            if cpu.slow_khz == 0 {
+                if let (Some(min), Some(max)) = (read("cpufreq/cpuinfo_min_freq"), read("cpufreq/cpuinfo_max_freq")) {
+                    cpu.slow_khz = if max > min { min + (max - min) / 10 } else { 0 };
                 }
+            }
+            let slow_khz = cpu.slow_khz;
+            cpu.update(now, time, usage, || {
+                slow_khz != 0 && read("cpufreq/scaling_cur_freq").is_some_and(|cur| cur <= slow_khz)
             });
         }
         row[0] = (cpu.busy / 10_000) as u32;
@@ -130,12 +137,20 @@ impl Sample {
         if pid != self.pid {
             self.cores.clear();
             self.pid = pid;
+            self.at = 0;
         }
+        // iOS asks several times in a row. Less than a tick later the answer is the same, and a reading takes Linux up
+        // to a millisecond.
+        let now = now_us().max(1);
+        if self.at != 0 && now - self.at < 10_000 && self.words.len() == count * 4 {
+            return;
+        }
+        self.at = now;
         self.words.clear();
         self.words.resize(count * 4, 0);
         if !std::fs::read_to_string("/proc/stat").is_ok_and(|stat| parse_stat(&stat, &mut self.words)) {
             self.cores.resize(count, Idle::default());
-            fallback(&mut self.cores, &mut self.words);
+            fallback(&mut self.cores, &mut self.words, now);
         }
     }
 }
@@ -164,6 +179,7 @@ pub(super) fn reply(r: &mut Reply, flavor: i32) -> u32 {
     }
     SAMPLE.with_borrow_mut(|s| {
         if flavor == 1 {
+            s.at = 0;
             s.words.clear();
             for i in 0..count {
                 s.words.extend([0x0100000c, 2, 1, i as u32, u32::from(i == 0)]);
@@ -190,6 +206,21 @@ fn all_processors_together() {
     // 0.5, 3 and 20 threads on eight processors
     assert_eq!(averages([1 << 15, 3 << 16, 20 << 16], 8), [500, 3000, 20000, 7500, 5000, 380]);
     assert_eq!(averages([8 << 16, 0, 0], 8)[3..], [0, 8000, 8000]);
+}
+#[test]
+fn a_question_within_a_tick_gets_the_same_answer() {
+    let mut s = Sample::default();
+    s.load(1);
+    assert!(s.at != 0 && s.words.len() == 4);
+    s.words[0] = 0xffff_fff0; // (never a real count)
+    s.load(1);
+    assert_eq!(s.words[0], 0xffff_fff0);
+    s.load(2);
+    assert_ne!(s.words[0], 0xffff_fff0, "other processors");
+    s.words[0] = 0xffff_fff0;
+    s.at -= 10_000;
+    s.load(2);
+    assert_ne!(s.words[0], 0xffff_fff0, "a tick later");
 }
 #[test]
 fn cpu_rows_and_deferred_idle() {
