@@ -1,5 +1,5 @@
-# Which of iOS 27.2.1's daemons are background ones, and how its Camera takes a time-lapse. Labels, kinds and names of
-# methods are read. Nothing is kept.
+# Three questions about iOS 27.2.1: how its Always-On Display protects the panel, what it asks of an iPhone's
+# microphones, and whom its share sheet asks. Names of classes, methods, properties and services are read. Nothing is kept.
 name: dsc look
 on:
   push:
@@ -12,60 +12,124 @@ defaults:
 env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 jobs:
-  app:
+  cache:
     runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Get the tool
         run: |
           sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
-          brew install blacktop/tap/ipsw 2>&1 | tail -3
+          brew install blacktop/tap/ipsw 2>&1 | tail -2
+          ipsw dyld str --help 2>&1 | grep -E '^ +-|Usage|ipsw dyld str' | cut -c1-150 | head -20
+      - name: The device tree
+        run: |
+          cd "$RUNNER_TEMP"
+          url=$(ipsw download ipsw --device iPhone18,2 --build 24B156 --urls 2>/dev/null | grep -Eo 'https://[^ ]+\.ipsw' | head -1)
+          ipsw extract --dtree --remote "$url" --output dt 2>&1 | tail -2
+          f=$(find dt -iname '*v54ap*' -type f | head -1); echo "tree $f"
+          ipsw dtree "$f" > tree.txt 2>/dev/null || ipsw dtree --json "$f" > tree.txt
+          wc -l tree.txt
+          echo "===== words about the microphone, exclaves and burn-in"
+          grep -niE 'secure-mic|exclave|sil-|burnin|burn-in|microphone|acoustic|audio-id|spatial|always-on|aot|pixel-shift' tree.txt | cut -c1-170 | head -70
+          echo "===== the audio node of product"
+          awk '/product/{p=1} p' tree.txt | grep -n -i -A45 '[^a-z-]audio[^a-z-]*$' | cut -c1-130 | head -80
+      - name: Get iOS 27.2.1's shared cache
+        run: |
+          cd "$RUNNER_TEMP"
+          ipsw download ipsw --device iPhone18,2 --build 24B156 --dyld --dyld-arch arm64e --confirm --flat 2>&1 | tail -2
           df -h / | tail -1
+      - name: Burn-in protection
+        run: |
+          cd "$RUNNER_TEMP"
+          dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
+          for i in SpringBoard SpringBoardFoundation SpringBoardUIServices CoverSheet CoverSheetKit BacklightServices BacklightServicesHost QuartzCore UIKitCore PosterKit PosterBoardServices IOMobileFramebuffer; do
+            ipsw class-dump "$dsc" "$i" > "cd-$i" 2>/dev/null || true
+            echo "===== $i: $(wc -l < "cd-$i") lines"
+            grep -iE 'burn.?in|pixel.?shift|jitter' "cd-$i" | sed 's/^ *//' | sort -u | cut -c1-190 | head -30
+          done
+      - name: Microphone
+        run: |
+          cd "$RUNNER_TEMP"
+          dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
+          for i in CoreSpeech CoreSpeechFoundation AVFAudio AudioSession AudioSessionServer MediaExperience AudioDSPManager VoiceMemos CMCapture CorespeechServices; do
+            [ -f "cd-$i" ] || ipsw class-dump "$dsc" "$i" > "cd-$i" 2>/dev/null || true
+            echo "===== $i: $(wc -l < "cd-$i") lines"
+            grep -iE 'exclave|secure.?mic|secureIndicator|SILSupport' "cd-$i" | sed 's/^ *//' | sort -u | cut -c1-190 | head -25
+          done
+          echo "===== who knows the property of the tree"
+          ipsw dyld str "$dsc" 'supports-secure-microphone' 2>&1 | cut -c1-200 | head -10
+          ipsw dyld str "$dsc" 'supports-burnin-mitigation' 2>&1 | cut -c1-200 | head -10
+      - name: Share sheet
+        run: |
+          cd "$RUNNER_TEMP"
+          dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
+          mkdir -p ex
+          for i in ShareSheet SharingUI Sharing PeopleSuggester SharingUIServices ShareSheetPeople SocialLayer LinkPresentation PhotosUICore Collaboration; do
+            ipsw dyld extract "$dsc" "$i" --output ex 2>&1 | tail -1 | cut -c1-150
+            f=$(find ex -type f -name "$i" | head -1)
+            [ -n "$f" ] || { echo "no $i"; continue; }
+            echo "===== $i asks"
+            strings -a "$f" | grep -E '^com\.apple\.[A-Za-z0-9._-]+$' | sort -u | tr '\n' ' ' | fold -s -w 220 | head -40
+            echo
+          done
+          echo "===== synchronous questions of ShareSheet"
+          for i in ShareSheet SharingUI Sharing PeopleSuggester; do
+            [ -f "cd-$i" ] || ipsw class-dump "$dsc" "$i" > "cd-$i" 2>/dev/null || true
+            echo "== $i"
+            grep -iE 'synchronous|semaphore|waitFor|timeout' "cd-$i" | sed 's/^ *//' | sort -u | cut -c1-170 | head -30
+          done
+  volume:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get the tool
+        run: |
+          sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
+          brew install blacktop/tap/ipsw 2>&1 | tail -2
       - name: Get the system volume
         run: |
           cd "$RUNNER_TEMP"
           url=$(ipsw download ipsw --device iPhone18,2 --build 24B156 --urls 2>/dev/null | grep -Eo 'https://[^ ]+\.ipsw' | head -1)
-          echo "$url"
-          ipsw extract --dmg fs --remote "$url" --output fs 2>&1 | tail -5
-          find fs -type f | head; df -h / | tail -1
-      - name: Mount it
-        run: |
-          cd "$RUNNER_TEMP"
+          ipsw extract --dmg fs --remote "$url" --output fs 2>&1 | tail -2
           f=$(find fs -name '*.dmg*' -type f | head -1)
           case "$f" in
-            *.aea) ipsw fw aea --output plain "$f" 2>&1 | tail -3; rm "$f"; f=$(find plain -name '*.dmg' -type f | head -1) ;;
+            *.aea) ipsw fw aea --output plain "$f" 2>&1 | tail -1; rm "$f"; f=$(find plain -name '*.dmg' -type f | head -1) ;;
           esac
           mkdir -p vol
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" "$f" 2>&1 | tail -3
-          ls vol | head -20
-      - name: Daemons
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" "$f" 2>&1 | tail -1
+      - name: Services that are off
         run: |
           cd "$RUNNER_TEMP"
-          ls vol/System/Library/LaunchDaemons | wc -l
-          find vol/System/Library/xpc vol/private/var/db -maxdepth 2 -name '*.plist' 2>/dev/null | head
-          for f in vol/System/Library/LaunchDaemons/*.plist; do
-            [ -f "$f" ] || continue
-            kind=$(plutil -extract ProcessType raw -o - "$f" 2>/dev/null || true)
-            [ -n "$kind" ] && ! echo "$kind" | grep -q 'plist\|error\|Could' || kind=$(plutil -extract POSIXSpawnType raw -o - "$f" 2>/dev/null || true)
-            case "$kind" in Background|Adaptive|Interactive|Standard|App|Driver) ;; *) kind=none ;; esac
-            prog=$(plutil -extract Program raw -o - "$f" 2>/dev/null || true)
-            case "$prog" in /*) ;; *) prog=$(plutil -extract ProgramArguments.0 raw -o - "$f" 2>/dev/null || true) ;; esac
-            case "$prog" in /*) ;; *) prog="?$(basename "$f" .plist)" ;; esac
-            echo "$kind $(basename "$prog")"
-          done > daemons
-          cut -d' ' -f1 daemons | sort | uniq -c
-          for k in Background Interactive Standard none; do
-            echo "===== $k"
-            awk -v k="$k" '$1 == k { print $2 }' daemons | sort -u | tr '\n' ' ' | fold -s -w 180
-            echo
-          done
-      - name: Time-lapse
+          while read -r l; do
+            p="vol/System/Library/LaunchDaemons/$l.plist"
+            [ -f "$p" ] || { echo "$l: no file"; continue; }
+            s=$(plutil -extract MachServices json -o - "$p" 2>/dev/null | tr ',{}' '\n\n\n' | sed -n 's/^"\([^"]*\)":.*/\1/p' | tr '\n' ' ')
+            echo "$l: $s"
+          done < "$GITHUB_WORKSPACE/look/off.txt" | cut -c1-400
+      - name: Sound
         run: |
           cd "$RUNNER_TEMP"
-          dsc=$(find vol -name 'dyld_shared_cache_arm64e' 2>/dev/null | head -1)
-          echo "dsc $dsc"
-          [ -n "$dsc" ] || { find vol/System -maxdepth 4 -name '*dyld*' | head; exit 0; }
-          ipsw class-dump "$dsc" CameraUI --class '^CAMTimelapse' 2>/dev/null > tl || true
-          wc -l tl
-          grep '^@interface' tl | cut -c1-120
-          grep -i 'capture\|still\|frame\|interval' tl | cut -c1-170 | head -60
+          ls vol/Library/Audio vol/Library/Audio/Tunings 2>/dev/null | head -40
+          for d in vol/Library/Audio/Tunings/*/; do
+            echo "$(basename "$d"): $(find "$d" -type f | sed 's/.*\.//' | sort | uniq -c | tr '\n' ' ' | tr -s ' ')"
+          done | head -40
+          echo "===== graphs and strips by name"
+          find vol/Library/Audio/Tunings -type f | sed 's,.*/Tunings/,,' | grep -iE 'mic|siri|speech|record|voice|memo|capture|input' | sed 's,/[^/]*$,,' | sort | uniq -c | head -60
+          v=$(find vol/System/Library/Audio vol/System/Library/Extensions -name 'VirtualAudio' -type f 2>/dev/null | head -1); echo "VirtualAudio $v"
+          [ -z "$v" ] || { strings -a "$v" | grep -iE 'secure.?mic|exclave|SecureIndicator' | sort -u | cut -c1-170 | head -50; }
+      - name: Voice Memos
+        run: |
+          cd "$RUNNER_TEMP"
+          app=$(find vol/private/var vol/Applications -maxdepth 4 -name 'VoiceMemos.app' 2>/dev/null | head -1)
+          echo "app $app"; f="$app/VoiceMemos"
+          ipsw class-dump "$f" > vm 2>/dev/null || true
+          echo "===== $(wc -l < vm) lines; recorders and sessions"
+          grep -E '^@(interface|protocol)' vm | grep -iE 'record|capture|session|audio' | cut -c1-150 | head -60
+          ipsw swift-dump "$f" --demangle > vs 2>/dev/null || true
+          echo "===== $(wc -l < vs) lines of Swift; errors and kinds of recorders"
+          grep -nE 'CaptureSessionRecorder|RecorderError|enum .*(Record|Capture)' vs | cut -c1-170 | head -40
+          for n in $(grep -nE '(enum|struct|class) [A-Za-z._]*(RecorderError|CaptureSessionRecorder)' vs | cut -d: -f1 | head -4); do sed -n "${n},$((n + 34))p" vs | cut -c1-150; echo ...; done
+          echo "===== words"
+          strings -a "$f" | grep -iE 'spatial|CaptureSession|stereo|ambison|recorder' | sort -u | cut -c1-150 | head -80
