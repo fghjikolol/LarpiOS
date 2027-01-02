@@ -5,10 +5,10 @@
 //! the display off. Where SpringBoard's library (`userland/boot-guard/oneios_always_on.m`) keeps iOS drawing, this file
 //! has nothing to do. Without it ikernel keeps the panel in AOD (`brightness::resolve_power`, the hold), but iOS believes
 //! that the display is off and draws no more: the picture is whatever it left there, black after a fade, and its clock
-//! would stand still. With `auto` this file draws the time from there on, and also when iOS's picture is black without
-//! that; with `always` from the start of AOD. It uses the two paths a locked session has anyway: the GPU host lets go of the
-//! panel as for a display off (`KgslBoost::take_panel`), and the picture goes through the dumb buffers as a frame drawn
-//! on the CPU does (`Panel::host_picture`). One picture a minute.
+//! would stand still. With `auto` this file draws the time once that has lasted for a moment (`PATIENCE`), and also when
+//! iOS's picture stays black without that; with `always` from the start of AOD. It uses the two paths a locked session has
+//! anyway: the GPU host lets go of the panel as for a display off (`KgslBoost::take_panel`), and the picture goes through the
+//! dumb buffers as a frame drawn on the CPU does (`Panel::host_picture`). One picture a minute.
 //!
 //! The panel belongs to one side at a time. [`AodClock::power`] runs before the GPU host hears of a wake. It clears the
 //! panel under the lock that every take and every picture here holds, so nothing of the clock can land on iOS's lock
@@ -482,36 +482,54 @@ const LOOK_EVERY: Duration = Duration::from_secs(300);
 /// Fewer lit points than one in this many are no clock: iOS's alone is more than one in a hundred.
 const LIT_ONE_IN: u32 = 2_000;
 
+/// What the clock waits for before it takes iOS's place. Its picture was seen for a moment before iOS's own Always-On
+/// Display came (a base S25, 2027-01-02): iOS turns its display off and on again on the way there.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// How long iOS's display is off.
+    hold: Duration,
+    /// A black picture is looked at a second time after this.
+    again: Duration,
+}
+
+const PATIENCE: Patience = Patience { hold: Duration::from_secs(4), again: Duration::from_secs(2) };
+
 #[derive(Default)]
 struct State {
     on: bool,
     aod: bool,
-    /// iOS turned its display off with AOD on ([`super::brightness_link::POWER_HELD`]).
-    held: bool,
-    /// iOS's picture was looked at and is black.
+    /// Since when iOS has its display off with AOD on ([`super::brightness_link::POWER_HELD`]).
+    held: Option<Instant>,
+    /// iOS's picture was looked at twice and is black.
     black: bool,
     /// The clock has the panel.
     taken: bool,
     stop: bool,
-    /// When this AOD began, and how often its picture was looked at.
+    /// When this AOD began, how often its picture was looked at, and when it was black for the first time.
     since: Option<Instant>,
     looks: usize,
+    dark: Option<Instant>,
 }
 
 impl State {
     fn enter(&mut self, mode: PowerMode) {
         let aod = mode == PowerMode::Aod;
         self.on = mode != PowerMode::Off;
-        self.held &= aod;
+        if !aod {
+            self.held = None;
+        }
         if aod != self.aod {
-            (self.aod, self.black, self.looks) = (aod, false, 0);
+            (self.aod, self.black, self.looks, self.dark) = (aod, false, 0, None);
             self.since = aod.then(Instant::now);
         }
     }
 
     /// The next look at iOS's picture.
-    fn look_at(&self) -> Option<Instant> {
+    fn look_at(&self, patience: Patience) -> Option<Instant> {
         let since = self.since?;
+        if let Some(dark) = self.dark {
+            return Some(dark + patience.again);
+        }
         Some(match LOOKS.get(self.looks) {
             Some(&ms) => since + Duration::from_millis(ms),
             None => {
@@ -526,6 +544,7 @@ struct Inner {
     mode: AodClockMode,
     root: PathBuf,
     sinks: Sinks,
+    patience: Patience,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -541,13 +560,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Inner {
     fn wanted(&self, st: &State) -> bool {
-        st.aod && (st.held || st.black || self.mode == AodClockMode::Always)
+        let off_for_long = st.held.is_some_and(|since| since.elapsed() >= self.patience.hold);
+        st.aod && (off_for_long || st.black || self.mode == AodClockMode::Always)
     }
 
     /// Until the clock is wanted (true) or the session ends. Looks at iOS's picture now and then while that shows.
     fn wait<'a>(&'a self, mut st: MutexGuard<'a, State>) -> (MutexGuard<'a, State>, bool) {
         while !st.stop && !self.wanted(&st) {
-            let Some(due) = st.look_at() else {
+            // (with its display off iOS draws nothing that could be looked at)
+            let off = st.held.filter(|_| st.aod);
+            let Some(due) = off.map(|since| since + self.patience.hold).or_else(|| st.look_at(self.patience)) else {
                 st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
@@ -555,7 +577,13 @@ impl Inner {
                 st = self.wake.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
                 continue;
             }
-            st.looks += 1;
+            if off.is_some() {
+                continue;
+            }
+            let again = st.dark.take().is_some();
+            if !again {
+                st.looks += 1;
+            }
             let (since, looks) = (st.since, st.looks);
             drop(st); // a wake never waits for this
             let seen = (self.sinks.lit)();
@@ -563,8 +591,10 @@ impl Inner {
             let Some((lit, of)) = seen else { continue };
             let black = lit < of / LIT_ONE_IN;
             if st.since == since && st.aod {
-                st.black = black;
-                if black || looks == 1 {
+                // The first look may come between iOS's fade and its next picture.
+                st.black = black && again;
+                st.dark = (black && !again).then(Instant::now);
+                if black || again || looks == 1 {
                     logi!("ikernel: aod clock: iOS's picture has {lit} lit points of {of}");
                 }
             }
@@ -588,7 +618,7 @@ impl Inner {
             logi!(
                 "ikernel: aod clock: iOS {}, the host shows the time",
                 match (st.held, st.black) {
-                    (true, _) => "turned its display off",
+                    (Some(_), _) => "turned its display off",
                     (_, true) => "shows nothing",
                     _ => "is in AOD",
                 }
@@ -632,6 +662,10 @@ impl Inner {
 impl AodClock {
     /// None with `aod-clock=off`. `root`: iOS's files on the host, for its time zone.
     pub fn start(mode: AodClockMode, root: &Path, sinks: Sinks) -> Option<Arc<Self>> {
+        Self::begin(mode, root, sinks, PATIENCE)
+    }
+
+    fn begin(mode: AodClockMode, root: &Path, sinks: Sinks, patience: Patience) -> Option<Arc<Self>> {
         if mode == AodClockMode::Off {
             return None;
         }
@@ -639,6 +673,7 @@ impl AodClock {
             mode,
             root: root.to_owned(),
             sinks,
+            patience,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
         });
@@ -668,7 +703,7 @@ impl AodClock {
         let mut st = lock(&self.inner.state);
         st.enter(mode);
         if let Some(held) = held {
-            st.held = held && st.aod;
+            st.held = if held && st.aod { st.held.or_else(|| Some(Instant::now())) } else { None };
         }
         if st.taken && !self.inner.wanted(&st) {
             st.taken = false;
@@ -930,9 +965,11 @@ mod tests {
                 battery: Box::new(|| Some(50)),
                 now: Box::new(move || *lock(&clock_now)),
             };
-            let clock = AodClock::start(mode, Path::new("/nonexistent"), sinks).unwrap();
+            let clock = AodClock::begin(mode, Path::new("/nonexistent"), sinks, Self::PATIENCE).unwrap();
             Rig { clock, events, now, free, lit }
         }
+
+        const PATIENCE: Patience = Patience { hold: Duration::from_millis(200), again: Duration::from_millis(300) };
 
         fn next(&self) -> String {
             self.events.recv_timeout(Duration::from_secs(10)).unwrap()
@@ -958,8 +995,17 @@ mod tests {
             assert_eq!(both(mode, false), (false, false));
             rig.quiet();
         }
+        // iOS turns its display off and on again on its way into its own AOD: no clock in between.
+        for _ in 0..3 {
+            rig.clock.power_held(PowerMode::Aod, true);
+            rig.quiet();
+            assert_eq!(both(PowerMode::Aod, false), (false, false));
+            rig.quiet();
+        }
+        let began = Instant::now();
         rig.clock.power_held(PowerMode::Aod, true);
         rig.showing();
+        assert!(began.elapsed() >= Rig::PATIENCE.hold);
         // One picture a minute. The panel link's AOD does not give it to the GPU host.
         assert_eq!(both(PowerMode::Aod, true), (true, true));
         rig.quiet();
@@ -1000,9 +1046,18 @@ mod tests {
         rig.clock.power(PowerMode::Aod);
         assert_eq!(rig.next(), "look");
         assert!(began.elapsed() >= Duration::from_millis(LOOKS[0]));
+        rig.quiet();
+        assert_eq!(rig.next(), "look", "once is not enough");
         rig.showing();
         assert!(!rig.clock.power(PowerMode::On));
         assert_eq!([rig.next(), rig.next()], ["clear", "give"]);
+        // iOS's next picture was only late.
+        rig.clock.power(PowerMode::Aod);
+        assert_eq!(rig.next(), "look");
+        rig.lit.store(500, Ordering::Relaxed);
+        assert_eq!(rig.next(), "look");
+        rig.quiet();
+        rig.clock.power(PowerMode::On);
         // Nobody can say: iOS's picture stays.
         rig.lit.store(u32::MAX, Ordering::Relaxed);
         rig.clock.power(PowerMode::Aod);

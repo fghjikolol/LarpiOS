@@ -7242,9 +7242,11 @@ Where iOS hands its AOD over to the FlipBook, the panel stays in AOD (the hold o
 nothing more. With `aod-clock=auto|always` xnuhost draws a clock of its own then
 (`runtime/xnuhost/src/ikernel_host/aod_clock.rs`; default `off`, `auto` on the base S25):
 
-- **When.** `MSG_POWER` on `brightness.sock` carries a flag, `POWER_HELD`, while AOD goes on without iOS. `auto` starts with it,
-  and also when iOS's picture is black: xnuhost reads the GPU host's one-shot snapshot 2.5, 6, 12 and 30 s into AOD and every
-  five minutes from there on, and fewer than one lit point in 2000 is no clock. `always` starts with AOD.
+- **When.** `MSG_POWER` on `brightness.sock` carries a flag, `POWER_HELD`, while AOD goes on without iOS. `auto` starts once it
+  has for 4 s, and also when iOS's picture is black: xnuhost reads the GPU host's one-shot snapshot 2.5, 6, 12 and 30 s into AOD
+  and every five minutes from there on, and fewer than one lit point in 2000 is no clock. A black picture is looked at again 2 s
+  later before it counts. `always` starts with AOD. Until s25.6 the first sign was enough, and the clock flashed before iOS's own
+  AOD on a base S25 (2027-01-02): on its way there iOS turns its display off and on again.
 - **How.** The GPU host lets go of the panel as for a display off (`KgslBoost::take_panel`, its frames go back unshown), and the
   picture goes through the same dumb buffers as a frame drawn on the CPU (`Panel::host_picture`). One picture a minute: the time
   in iOS's own time zone (read from its root), day/month and the battery, in strokes on black, about 3% of the pixels. It
