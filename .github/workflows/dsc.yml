@@ -1,6 +1,5 @@
-# Two questions about iOS 27.2.1, more closely: what moves the picture of its Always-On Display, and what stands between
-# an app that wants to record and the microphone. Names of classes, methods, files and properties are read, and how a few
-# short methods decide. Nothing is kept.
+# How iOS 27.2.1 decides about a microphone that an exclave guards, what its sound plug-in needs of a microphone, and
+# whom the share sheet waits for. Names, settings and how a few short functions decide are read. Nothing is kept.
 name: dsc look
 on:
   push:
@@ -21,66 +20,58 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Get the tool
         run: |
-          sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
+          df -h / | tail -1
+          (sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android > /dev/null 2>&1 &)
           . look/tool.sh
           ipsw version
-          ipsw dyld disass --help 2>&1 | grep -E '^ +-|ipsw dyld disass' | cut -c1-150 | head -30
-          ipsw dyld symaddr --help 2>&1 | grep -E '^ +-|ipsw dyld symaddr' | cut -c1-150 | head -20
-          ipsw dyld xref --help 2>&1 | grep -E '^ +-|ipsw dyld xref' | cut -c1-150 | head -20
-          ipsw class-dump --help 2>&1 | grep -E '^ +-|ipsw class-dump' | cut -c1-150 | head -30
       - name: Get iOS 27.2.1's shared cache
         run: |
           cd "$RUNNER_TEMP"
           ipsw download ipsw --device iPhone18,2 --build 24B156 --dyld --dyld-arch arm64e --confirm --flat 2>&1 | tail -2
-      - name: The display
+      - name: The gate
         run: |
           cd "$RUNNER_TEMP"
           dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
-          echo "===== who asks for SupportsBurninMitigation"
-          ipsw dyld str "$dsc" 'SR/QIL//glHfqoE+lOAnbA' 2>&1 | cut -c1-200 | head -20
-          echo "===== words for a picture that moves"
-          ipsw dyld str "$dsc" --pattern '(?i)pixel.?shift|pixel.?wander|wander|burn.?in.?(offset|mitig|reduc|protect|guard)|(aod|always.?on).{0,24}(offset|shift|jitter|drift|nudge)|(offset|shift|jitter|drift|nudge).{0,24}(aod|always.?on)' 2>&1 | grep -vE 'AXMedia|Weather|Maps|Emoji|Health' | cut -c1-210 | sort -t= -k2 | head -120
-          for i in SpringBoard SpringBoardFoundation SpringBoardUIServices CoverSheet CoverSheetKit PosterKit ClockPoster AmbientUI; do
-            ipsw class-dump "$dsc" "/System/Library/PrivateFrameworks/$i.framework/$i" > "cd-$i" 2> err || head -c 300 err
-            echo "===== $i: $(wc -l < "cd-$i") lines"
-            grep -iE 'burn.?in|pixel.?shift|wander|jitter|(aod|alwaysOn|inactive).{0,40}(offset|shift|translation|position)|(offset|shift|translation).{0,40}(aod|alwaysOn|inactive)' "cd-$i" | grep -viE 'colorburn' | sed 's/^ *//' | sort -u | cut -c1-190 | head -40
+          d() {
+            echo "===== $1 $2"
+            ipsw dyld disass "$dsc" --symbol-image "$1" --symbol "$2" --no-color 2>&1 | grep -vE '^ *$' | cut -c1-170 | head "-${3:-110}"
+          }
+          d MediaExperience ___CMSMDeviceState_DeviceHasExclaveMicInputCapability_block_invoke
+          d MediaExperience ___CMSMDeviceState_DeviceHasExclaveCapability_block_invoke
+          d MediaExperience '-[MXCoreSession requiresExclaveSensor]'
+          d MediaExperience '-[MXSessionManager(Utilities) updateExclaveSensorStatusIfNeeded]'
+          d CoreSpeechFoundation '+[CSUtils isExclaveHardware]'
+          for i in CoreSpeechFoundation AVFAudio MediaExperience CoreAudio AudioToolboxCore; do
+            echo "===== functions of $i"
+            ipsw dyld symaddr "$dsc" --image $i --no-color 2> err | grep -iE 'xclave.{0,12}(capab|support|hardware|platform|enabled)|(capab|support|has|is).{0,12}xclave|HACProduct|onclaveEnabled' |
+              grep -viE '__const|__bss|OBJC_\$' | c++filt | cut -c1-170 | sort -u | head -30
           done
-          echo "===== symbols of QuartzCore"
-          ipsw dyld symaddr "$dsc" --image QuartzCore > sym 2> err || head -c 300 err
-          wc -l < sym
-          grep -iE 'burn|pixel_?shift|jitter|wander|nudge|flipbook|always_?on|aod|dst_rect|swap_?set_?layer|SwapSetLayer' sym | c++filt | sed 's/^[^:]*: *//' | sort -u | cut -c1-170 | head -90
-      - name: The microphone
+      - name: Who asks
         run: |
           cd "$RUNNER_TEMP"
           dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
-          for k in 'X6NGcYcvHmbqlR8hLXASJA spatial-audio-capture' 'U+73bmG4kBGj6kpreQXUTQ always-listening' 'YlK+0xmxNWhNn/+r8SM8kA stereo-recording' 'm11MsNSYjt01x9XXhNXt8Q stereo' '94JGwCLDcp9AxB4EAXaWZg HasExclaves' 'sYBYfMJ8gcTRw1vsWpiTWQ DeviceSupportsExclaves' 'Vxm9hr6mCWrtCIbce2HjuA ExclavesEnabled'; do
-            echo "===== who asks for ${k#* }"
-            ipsw dyld str "$dsc" "${k%% *}" 2>&1 | grep image= | sed 's/.*image=//' | sort | uniq -c | head -30
-          done
-          echo "===== who knows the indicator's property"
-          ipsw dyld str "$dsc" --pattern 'sil-enabled|(?i)secure.?indicator|silSupport|supportsSIL|isSIL' 2>&1 | grep image= | sed 's/.*image=//' | sort | uniq -c | sort -rn | head -40
-          ipsw dyld str "$dsc" 'sil-enabled' 2>&1 | cut -c1-200 | head
-          echo "===== what the audio sessions say of exclaves"
-          ipsw dyld str "$dsc" --pattern '(?i)exclave|sensor status|SIL ' 2>&1 | grep -E 'image=(MediaExperience|AudioSession|AudioSessionServer|CoreSpeechFoundation|CoreSpeech|AVFAudio|AudioToolbox|AudioToolboxCore|CoreAudio|caulk|CMCapture|ExclaveAudio[A-Za-z]*|Exclave[A-Za-z]*)' | sed 's/^0x[0-9a-f]*: *//' | sort -u | cut -c1-230 | head -150
-          [ -s cd-CSF ] || ipsw class-dump "$dsc" CoreSpeechFoundation > cd-CSF 2> err
-          echo "===== CSUtils"
-          grep -E '^\+\[CSUtils|^-\[CSUtils|^\+\[CSConfig' cd-CSF | grep -iE 'support|exclave|channel|beam|hardware|AOP|hearst|record' | sort -u | cut -c1-170 | head -90
-          ipsw dyld symaddr "$dsc" --image MediaExperience > symx 2> err || head -c 300 err
-          echo "===== functions of MediaExperience about them: $(wc -l < symx)"
-          grep -iE 'exclave|sensor|SIL|allowedToRecord|AllowRecording|CanRecord' symx | c++filt | sed 's/^[^:]*: *//' | sort -u | cut -c1-170 | head -90
-          for s in '-[MXExclaves init]' '+[MXExclaves sharedInstance]' '-[MXCoreSession requiresExclaveSensor]' '-[MXSessionManager updateExclaveSensorStatusIfNeeded]'; do
-            echo "===== $s"
-            ipsw dyld disass "$dsc" --image MediaExperience --symbol "$s" 2>&1 | grep -vE '^ *$' | cut -c1-150 | head -90
-          done
+          ipsw dyld str "$dsc" --no-color --pattern '^(DeviceSupportsSpatialAudioCapture|DeviceSupportsStereoAudioRecording|StereoAudioRecording|DeviceSupportsAlwaysListening|DeviceSupportsExclaves|HasExclaves|ExclavesEnabled|.*[Ss]ecureMicrophone.*|kern\.exclaves.*|com\.apple\..*(sharesheet|ShareSheet|slot).*)$' 2>&1 |
+            grep image= | sed 's/^0x[0-9a-f]*: *//' | sort -u | cut -c1-200 | head -220
       - name: The share sheet
         run: |
           cd "$RUNNER_TEMP"
           dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
-          for i in ShareSheet SharingUI PhotosUICore SocialLayer; do
-            ipsw class-dump "$dsc" "/System/Library/PrivateFrameworks/$i.framework/$i" > "cd-$i" 2> err || head -c 300 err
-            echo "===== $i: $(wc -l < "cd-$i") lines"
-            grep -iE 'synchronous|semaphore|waitFor|timeout|blocking|dispatch_group' "cd-$i" | sed 's/^ *//' | sort -u | cut -c1-170 | head -60
-            ipsw dyld str "$dsc" --image "$i" --pattern '^com\.apple\.[A-Za-z0-9._-]+$|(?i)synchronousRemote|timed out|sync ipc' 2>&1 | grep image= | sed 's/^0x[0-9a-f]*: *//' | cut -c1-120 | sort -u | head -120
+          for i in ShareSheet Sharing; do
+            ipsw class-dump "$dsc" "/System/Library/PrivateFrameworks/$i.framework/$i" --no-color > "cd-$i" 2> err || head -c 300 err
+            echo "===== $i: slots"
+            grep -iE 'slot' "cd-$i" | sed 's/^ *//' | sort -u | cut -c1-220 | head -90
+          done
+          echo "===== the sheet's way to its remote side"
+          grep -E '^-\[SHSheet(Remote|Service|Scene|Router|Session|Interactor|Presenter)' cd-ShareSheet | grep -iE 'connect|activat|start|present|wait|launch|slot|scene' | sort -u | cut -c1-170 | head -120
+      - name: The display
+        run: |
+          cd "$RUNNER_TEMP"
+          dsc=$(find . -name dyld_shared_cache_arm64e -maxdepth 4 | head -1)
+          for i in SpringBoard CoverSheet PosterKit SpringBoardFoundation BacklightServicesHost; do
+            [ -s "cd-$i" ] || ipsw class-dump "$dsc" "/System/Library/PrivateFrameworks/$i.framework/$i" --no-color > "cd-$i" 2> err || head -c 300 err
+            echo "===== $i"
+            grep -iE '(always.?on|inactive|backlight|luminance|aod|flipbook).{0,50}(scale|transform|parallax|inset|motion|origin|translat|zoom)|(scale|transform|parallax|inset|motion|origin|translat|zoom).{0,50}(always.?on|inactive|backlight|luminance|aod|flipbook)' "cd-$i" |
+              sed 's/^ *//' | sort -u | cut -c1-190 | head -50
           done
   volume:
     runs-on: macos-26-intel
@@ -89,7 +80,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Get the tool
         run: |
-          sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android || true
+          df -h / | tail -1
+          (sudo rm -rf /Applications/Xcode_26.[0-5]*.app /Library/Developer/CoreSimulator/Volumes ~/Library/Android > /dev/null 2>&1 &)
           . look/tool.sh
       - name: Get the system volume
         run: |
@@ -102,26 +94,30 @@ jobs:
           esac
           mkdir -p vol
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" "$f" 2>&1 | tail -1
-      - name: Tunings
-        run: |
-          cd "$RUNNER_TEMP/vol/Library/Audio/Tunings"
-          for d in AID8022/VAD AID8022/AU AID8022/VPVX Generic/VAD Generic/AU; do
-            echo "===== $d"; find "$d" -type f | sed "s,^$d/,," | sort | cut -c1-150 | head -90
-          done
-      - name: VirtualAudio
+      - name: The sound plug-in
         run: |
           cd "$RUNNER_TEMP"
-          v=$(find vol/System/Library/Audio vol/System/Library/Extensions -name 'VirtualAudio' -type f 2>/dev/null | head -1); echo "$v"
+          v=$(find vol/Library/Audio vol/System/Library/Audio -name VirtualAudio -type f 2> /dev/null | head -1); echo "$v"
           strings -a "$v" > va; wc -l < va
           echo "===== the microphone"
-          grep -iE 'mic' va | grep -viE 'atomic|dynamic|microsec|semicol|demic|comic' | sort -u | cut -c1-170 | head -220
-          echo "===== stereo, sources, channels"
-          grep -iE 'stereo|data ?source|polar|beam|channel.?(count|map|layout)|mismatch|unsupported|cannot|failed to (create|find|load|start)' va | sort -u | cut -c1-170 | head -200
+          grep -iE 'mic|exclave|sensor' va | grep -viE 'atomic|dynamic|microsec|semicol|demic|comic|^_?_ZN|^NSt|^N[0-9]' | sort -u | cut -c1-190 | head -260
+          echo "===== graphs, sources, channels"
+          grep -iE 'dspg|strips|graph|stereo|data ?source|polar|beam|channel.?(count|map|layout)|mismatch|unsupported|cannot|failed to|tuning|acoustic' va | grep -viE '^_?_ZN|^NSt|^N[0-9]' | sort -u | cut -c1-190 | head -260
           echo "===== properties of the tree"
-          grep -E '^[a-z]+(-[a-z0-9]+)+$' va | sort -u | tr '\n' ' ' | fold -s -w 200 | head -40
-      - name: Corespeechd
+          grep -E '^[a-z]+(-[a-z0-9]+)+$' va | sort -u | tr '\n' ' ' | fold -s -w 190 | head -40
+      - name: The microphone's graphs
+        run: |
+          cd "$RUNNER_TEMP/vol/Library/Audio/Tunings/AID8022/VAD"
+          echo "===== the list"
+          plutil -p graph_configurations.plist | cut -c1-150 | head -330
+          for g in built_in_mic_hardware bottom_mic_general beam_mic_general mic_voice_recognition flexible_video_recording; do
+            echo "===== $g"; file "$g.dspg" | cut -c1-120; grep -aiE 'chan|^in|^out|wire.*(in|out)|format' "$g.dspg" | cut -c1-150 | head -40
+          done
+      - name: The sharing service
         run: |
           cd "$RUNNER_TEMP"
-          f=$(find vol/System/Library/PrivateFrameworks/CoreSpeech.framework vol/usr/libexec -name corespeechd -type f 2>/dev/null | head -1); echo "$f"
-          strings -a "$f" 2>/dev/null | grep -iE 'exclave|record|mic' | sort -u | cut -c1-170 | head -60
-          find vol/System/Library/LaunchDaemons -name '*corespeech*' -exec plutil -p {} \; | cut -c1-140 | head -60
+          f=vol/usr/libexec/sharingd
+          ipsw class-dump "$f" --no-color > sd 2> err || head -c 300 err; wc -l < sd
+          echo "===== the share sheet's part"
+          grep -iE 'ShareSheet|Slot' sd | sed 's/^ *//' | sort -u | cut -c1-200 | head -150
+          strings -a "$f" | grep -iE 'slot|share ?sheet' | sort -u | cut -c1-190 | head -120
