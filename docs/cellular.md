@@ -989,6 +989,24 @@ part of this.
 
 To revert, set `native-cellular=0` and start a new session.
 
+#### Phone calls
+
+What it takes, read in the code and in reports (2027-01-02). Nobody has reported a call on a base S25.
+
+| Way | State |
+|---|---|
+| A call over 3G or 2G: iOS's Phone app, its own CommCenter, QMI VOICE, the phone's modem, and Android's audio in call mode ([call_audio.rs](../runtime/bridges/baseband/call_audio.rs)) | Every part is there and on for this model. Calls were seen on an S23 Ultra in the native engine ([#687](https://github.com/akshaynexus/OneiOS/pull/687), [#701](https://github.com/akshaynexus/OneiOS/pull/701), both in 0.1.129), and on one S25 Ultra in the hosted engine with partial sound (ASoftware). The modem refuses it where the network has no such service: `VOICE DialCall refused 0x005a` |
+| A call over 4G or 5G (VoLTE, VoNR), by iOS itself as on an iPhone | iOS asks for a data connection of its own for it. On a Samsung phone Android's `imsd` holds that one (`WDS StartNetworkInterface failed 0x000e`), and the host gives iOS a single connection, for the internet. It needs a second one on a mux of its own with an address on `pdp_ip1`, the encrypted link to the operator (IPsec with the card's keys, which the native engine does not have), and the sound path of such a call, which nobody has traced. Weeks of work with logs of a phone on a live network |
+| The same by Samsung's own calling app | It needs Android's framework, which a takeover stops. iOS in an app beside Android (iDroid) keeps it, so Android takes the calls there |
+| The modem's own calling software | It would need a change of the modem's operator settings. Not done on purpose: it lasts beyond the session and can take away the phone's own calls |
+
+Which one matters depends on the network. In Vietnam 2G has been off since September 2026
+([VietnamPlus](https://www.vietnamplus.vn/nha-mang-se-chinh-thuc-tat-song-2g-tren-toan-quoc-tu-0-gio-ngay-169-post1136201.vnp));
+Viettel has no 3G any more either, VinaPhone and MobiFone do ([Nhan Dan](https://nhandan.vn/bat-tinh-nang-volte-truoc-ngay-159-post988619.html)).
+So only the first way can be tried there, with one of these two cards: Wi-Fi off, iOS's Phone app, a number of the operator.
+Look for `VOICE msg=0x0020` in `xnuhost.log`, for who hears whom, and call from One UI again after the return.
+Until then: forward calls to another number before iOS starts, and call in apps over the internet.
+
 ### Mobile data of each app
 
 Settings, Mobile Data shows what every app used. CommCenter adds that up from Darwin's network statistics
