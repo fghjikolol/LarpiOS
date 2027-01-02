@@ -3945,7 +3945,7 @@ a clean picture at 120 Hz.
 **Tested on a software driver only; no phone boot yet (2027-01-01).** A runtime may carry a second `libreims_vgpu.so`, in
 `lib/ikernel-gpu-tuned/`. It is the stock one with
 [25 more patches](../userland/metal/ikernel-patches/tuned/README.md), 16 of them from iDroid's work of late December and
-six from upstream's open PR #708. The stock library stays in the package as it is.
+six from upstream's PR #708, merged after 0.1.129. The stock library stays in the package as it is.
 
 What the patches are for. The numbers are iDroid's, measured on an Adreno 840 phone at 120 Hz unless said otherwise:
 

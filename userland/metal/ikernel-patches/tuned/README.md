@@ -30,8 +30,9 @@ For iDroid `1a7bdada`, Metal2Vulkan `2d78d33a` and Reims `3b899cbd`:
 | `reims-vgpu/0007` | OneiOS #708 | after compute work only the buffers that its shader can write are compared |
 
 On Turnip each buffer and surface that iOS shares with the GPU is a copy, and the CPU compares the two after the work. The
-last three make that cheaper. #708 is not merged upstream yet; its author measured on a Galaxy S24 Ultra that 77 % of the GPU
-host's CPU time in a long compute job went into that comparison, and saw 0004 give memory back there. Left out of it: the
+last three make that cheaper. #708 went into upstream's `main` after 0.1.129 (`75fdb6be`); its author measured on a Galaxy
+S24 Ultra that 77 % of the GPU host's CPU time in a long compute job went into that comparison, and saw 0004 give memory
+back there. Left out of it: the
 import of iOS's surface files without a copy, since Turnip takes them without cache coherence; a larger shared region; and a
 faster clock during an app's compute work.
 
