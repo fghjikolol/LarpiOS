@@ -1449,7 +1449,7 @@ for 14 days. Four jobs:
   linker, so they are not compared byte for byte. `oneios-tool ios macho-check` checks that iOS can load them.
 - `graphics` builds the [tuned graphics library](gpu.md#the-tuned-library-base-galaxy-s25) with
   `oneios-tool build ikernel gpu --gpu-parts tuned`. It stops unless the library offers the same functions as the official
-  one, needs the same libraries, and Android can load it.
+  one and `rvg_android_reclaim_unused`, needs the same libraries, and Android can load it.
 - `package` puts these files and the changed session scripts into the official package. It stops unless that package has
   its published SHA-256, `oneios-tool package manifest` writes its `runtime.json` again byte for byte, no other file
   changed, the tuned library is the only added one, and every setting of the official catalog is still there.

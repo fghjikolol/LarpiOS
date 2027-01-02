@@ -249,6 +249,9 @@ jobs:
             echo "$w: $(stat -c %s "$of") bytes, $(wc -l < "$w.offers") functions"
           done
           grep -c '^rvg_' "$RUNNER_TEMP/tuned.offers"
+          # The one function that it adds. The graphics host asks for it by name and does without it.
+          echo rvg_android_reclaim_unused >> "$RUNNER_TEMP/official.offers"
+          LC_ALL=C sort -o "$RUNNER_TEMP/official.offers" "$RUNNER_TEMP/official.offers"
           for f in offers names; do diff "$RUNNER_TEMP/official.$f" "$RUNNER_TEMP/tuned.$f"; done
           sh runtime/package/elf-check.sh --api 33 "$out/$lib"
           cd "$out"
@@ -344,7 +347,12 @@ jobs:
             word scripts/oneios_return.sh "$w"
           done
           for w in 'its side button pressed' 'the swipe that woke iOS' 'VoiceMemos spatial capture'; do word bin/ikernel "$w"; done
-          for w in ikernel-island 'swipe up in AOD' spay_enable "iOS's programs"; do word bin/xnuhost "$w"; done
+          for w in ikernel-island 'swipe up in AOD' spay_enable "iOS's programs" ONEIOS_RETURN_RESERVE_BYTES \
+            ONEIOS_BACKGROUND_CORES=3; do
+            word bin/xnuhost "$w"
+          done
+          word bin/ikernel 'it shares them now'
+          word bin/ikernel-gpuhost rvg_android_reclaim_unused
           for w in rehearsal stand-in; do word bin/oneios-audio "$w"; done
           word bin/oneios-camera 'flash LED again'
           for w in ikernel-island= ONEIOS_ISLAND_AUTO; do word bin/oneios-tool "$w"; done
