@@ -47,9 +47,11 @@ double ultra_home_grid_expansion(double width, double height, unsigned long colu
 
 ultra_island_rect ultra_island_cutout(double width, double height, bool small_phone)
 {
-    /* An estimate for the base S25: the Ultra's lens in millimeters, at 65 mm for 360 points, and 1 point of room. */
+    /* Nobody has measured the base S25's. Room for both guesses: the Ultra's lens in millimeters is at 5 to 25 points,
+     * and the cutout of a Galaxy S24, a panel of the same size, ends at 103 of 2340 px and is 58 px wide (iDroid
+     * #6012), so its lens is at 15 to 34 points. */
     if (small_phone && fabs(width - 360.0) <= 2.0 && fabs(height - 780.0) <= 2.0)
-        return (ultra_island_rect){(width - 20.0) * 0.5, 5.0, 20.0, 20.0};
+        return (ultra_island_rect){(width - 20.0) * 0.5, 5.0, 20.0, 30.0};
     /* SM-S938U survey in s25u-ui, with the same QHD+ geometry on SM-S928.
      * Smaller tiers scale the physical lens. SM-S948 uses this family profile. */
     double ratio;

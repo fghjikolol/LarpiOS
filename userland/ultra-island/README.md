@@ -18,8 +18,11 @@ preferences, as in [iDroid #3501](https://github.com/tiann/iDroid/pull/3501)), a
 `ikernel-island=activities` in `xnuhost.conf`, or **Dynamic Island** in the Android app's switches, takes both away at the
 next switch; `always` gives the black pill to another phone as well, without the library.
 
-The lens at 360 × 780 pt is 20 pt wide at y=5 pt. That is an estimate: the Ultra's lens in millimeters on a panel 65 mm
-wide, with a point of room. On the page **Full Size Around the Camera** moves the full pill up until the lens is inside it.
+Nobody has measured where this phone's lens is. The library leaves room for two guesses at 360 × 780 pt, 20 pt wide: the
+Ultra's lens in millimeters would be at y=5 to 25 pt, and that of a Galaxy S24, whose panel has the same size, is at 15 to
+34 pt (a cutout of 58 × 103 px, [iDroid #6012](https://github.com/tiann/iDroid/issues/6012)). In the second case the
+Island of an iPhone covers it as it is. On the page **Full Size Around the Camera** moves the full pill up until both are
+inside it.
 Host-tested, not booted.
 
 ## SpringBoard layout
