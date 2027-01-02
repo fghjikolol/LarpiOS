@@ -11,9 +11,9 @@ iKernel in Android takeover only.
 
 **A phone has run its first build (0.1.129.1-s25.4, base Galaxy S25, 2027-01-01): Windows 11 found the iPhone and put Apple's
 driver on it, and Apple's service did not list it.** The service speaks version 1 of the mux, and that build only answered
-version 2. Since s25.5 this side answers both. On a real Windows, Apple's own driver and service list it now and connect, with a
-program in the phone's place ([Tests](#tests)). No phone has run s25.5 yet. The Trust prompt, pairing, iTunes, 3uTools and an
-app's installation are untried.
+version 2. Since s25.5 this side answers both. On a real Windows, Apple's own driver and service list it now and connect, with
+a program in the phone's place ([Tests](#tests)). No report from a phone with s25.5 has come yet. The Trust prompt, pairing,
+iTunes, 3uTools and an app's installation are untried.
 
 ## What happens
 
