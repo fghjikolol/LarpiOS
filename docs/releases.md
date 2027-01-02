@@ -1443,10 +1443,10 @@ for 14 days. Four jobs:
 - `programs` checks its own recipe first. It builds the untouched 0.1.129 with the compiler of the official package (rustc
   1.100.1), in folders with the names that the official programs contain, and stops unless every program comes out byte for
   byte. Then it builds the branch the same way. A program that the branch does not change comes out like the official one;
-  the others go on, with `lib/switches.json` from the branch's catalog.
-- `ios-parts` builds `OneiOS.app` and `liboneios-boot-guard.dylib` on a Mac with `oneios-tool build ikernel guest`. Xcode
-  26.6 has the iOS SDK that the official ones were linked for (26.5), but another linker, so they are not compared byte for
-  byte. `oneios-tool ios macho-check` checks that iOS can load them.
+  the others go on, with `lib/switches.json` from the branch's catalog. `bin/ikernel-gpuhost` is among them.
+- `ios-parts` builds `OneiOS.app`, `liboneios-boot-guard.dylib` and `liboneios-ultra-island.dylib` on a Mac with
+  `oneios-tool build ikernel guest`. Xcode 26.6 has the iOS SDK that the official ones were linked for (26.5), but another
+  linker, so they are not compared byte for byte. `oneios-tool ios macho-check` checks that iOS can load them.
 - `graphics` builds the [tuned graphics library](gpu.md#the-tuned-library-base-galaxy-s25) with
   `oneios-tool build ikernel gpu --gpu-parts tuned`. It stops unless the library offers the same functions as the official
   one, needs the same libraries, and Android can load it.

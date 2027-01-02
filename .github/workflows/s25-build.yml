@@ -1,5 +1,5 @@
 # This fork's test build for the base Galaxy S25. It rebuilds what the branch changes (programs of the phone, session
-# scripts, OneiOS.app and SpringBoard's library) and puts it into the official runtime package, with the tuned graphics
+# scripts, OneiOS.app and SpringBoard's two libraries) and puts it into the official runtime package, with the tuned graphics
 # library as the one added file. Every other file stays byte for byte. It publishes nothing: the package is an artifact of
 # the run. docs/releases.md, "The S25 test build of this fork".
 name: s25 test build
@@ -15,14 +15,14 @@ env:
   BASE: 0.1.129
   BASE_SHA256: e286b19a0fc352b8f1c39ddc6ca165861d5f5e77998c22fb2f9b40f0e550b0b0
   # OneOS replaces an equal version by the official release. The fourth number ranks this one above 0.1.129.
-  VERSION: 0.1.129.1-s25.5
+  VERSION: 0.1.129.1-s25.6
   CARGO_INCREMENTAL: '0'
 defaults:
   run:
     shell: bash
 jobs:
   ios-parts:
-    # The two iOS programs that the branch changes. Xcode 26.6 has the SDK that the official ones name too (26.5).
+    # The iOS programs that the branch changes. Xcode 26.6 has the SDK that the official ones name too (26.5).
     runs-on: macos-26-intel
     timeout-minutes: 60
     env:
@@ -72,19 +72,19 @@ jobs:
       - name: Build OneiOS.app and SpringBoard's library
         run: |
           tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
-          "$tool" build ikernel guest --guest-parts boot-guard,oneios-app
+          "$tool" build ikernel guest --guest-parts boot-guard,oneios-app,ultra-island
           cd out/ikernel/guest
-          app=Applications/OneiOS.app/OneiOS lib=usr/local/lib/liboneios-boot-guard.dylib
-          "$tool" ios macho-check --sdk "$app" "$lib"
-          for f in "$app" "$lib"; do
+          app=Applications/OneiOS.app/OneiOS lib=usr/local/lib/liboneios-boot-guard.dylib island=usr/local/lib/liboneios-ultra-island.dylib
+          "$tool" ios macho-check --sdk "$app" "$lib" "$island"
+          for f in "$app" "$lib" "$island"; do
             otool -hv "$f"
             otool -L "$f"
             codesign -dvv "$f" 2>&1
           done
           mkdir -p "$RUNNER_TEMP/parts"
-          cp "$app" "$lib" "$RUNNER_TEMP/parts/"
+          cp "$app" "$lib" "$island" "$RUNNER_TEMP/parts/"
           cd "$RUNNER_TEMP/parts"
-          shasum -a 256 OneiOS liboneios-boot-guard.dylib > SHA256SUMS
+          shasum -a 256 OneiOS liboneios-boot-guard.dylib liboneios-ultra-island.dylib > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -131,13 +131,16 @@ jobs:
           cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost -p oneios-switches -p onecell -p onecell-parse \
             -p onebridges -p oneencoder --lib -- \
             cell baseband pdn line slot base_s25 switch catalog perf nap low_power boost radio thermal codec panel hw decoder \
-            package_apps aod brightness screen_nap bt_link gpu_library every_ikernel usb_mux config::tests::host_device
-          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- sim cellular prepare_v54 host
+            package_apps aod brightness screen_nap bt_link gpu_library every_ikernel usb_mux config::tests::host_device \
+            options:: touch camera_link realtime bridge:: control_link awdl audio::
+          cargo test --locked --manifest-path runtime/Cargo.toml -p onecamera --lib
+          cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- sim cellular prepare_v54 host island
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-sapd --lib -- kit_tests
           cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- proc::tests frame_pace hostlink brightness:: \
             bsd_net::ntstat bsd_net::netsrc bt:: features:: start_order home_cores threads:: qos:: a_process_can_wait_at \
             an_entry_is_kept each_handoff_of macos_block_storage usb_mux at_the_other_end_of_the_cable a_pc_on_the_cable \
-            so_nosigpipe
+            so_nosigpipe kevent:: signals:: bsd_net::look away_touch unanswered_connect voice_memos mig:: iosurface::
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool -- tuned resolve_parts source_stamp boot_guard
       - name: Unpack the official package
         run: .github/scripts/s25-official.sh "$RUNNER_TEMP/official"
@@ -161,7 +164,7 @@ jobs:
           git -C "$repo" fetch -q --depth 1 https://github.com/akshaynexus/OneiOS "$BASE_COMMIT"
           { echo "OFFICIAL_HOME=$home"; echo "OFFICIAL_REPO=$repo"; echo "OFFICIAL_TOOLCHAIN=$toolchain"; } >> "$GITHUB_ENV"
           cat > "$RUNNER_TEMP/build.sh" <<'BUILD'
-          # build.sh COMMIT OUT: the runtime's programs, the phone's oneios-tool and ikernel of COMMIT
+          # build.sh COMMIT OUT: the runtime's programs, the phone's oneios-tool, ikernel and the graphics host of COMMIT
           set -eu
           cd "$OFFICIAL_REPO"
           git checkout -q --detach "$1"
@@ -169,8 +172,8 @@ jobs:
           export SOURCE_DATE_EPOCH HOME="$OFFICIAL_HOME" CARGO_HOME="$OFFICIAL_HOME/.cargo" PATH="$OFFICIAL_TOOLCHAIN/bin:$PATH"
           "$ONEIOS_TOOL" build --progress off runtime "$2"
           "$ONEIOS_TOOL" build --progress off package phone-tool "$BASE" "$2"
-          "$ONEIOS_TOOL" build --progress off ikernel rust --out "$2/ikernel"
-          install -m 755 "$2/ikernel/bin/ikernel" "$2/bin/ikernel"
+          "$ONEIOS_TOOL" build --progress off ikernel rust gpuhost --out "$2/ikernel"
+          install -m 755 "$2/ikernel/bin/ikernel" "$2/ikernel/bin/ikernel-gpuhost" "$2/bin/"
           BUILD
       - name: Build the untouched official source
         run: |
@@ -307,7 +310,9 @@ jobs:
           done
           guest=lib/guest/ikernel/24B156
           put "$parts/ios-parts/OneiOS" "$guest/Applications/OneiOS.app/OneiOS"
-          put "$parts/ios-parts/liboneios-boot-guard.dylib" "$guest/usr/local/lib/liboneios-boot-guard.dylib"
+          for f in liboneios-boot-guard.dylib liboneios-ultra-island.dylib; do
+            put "$parts/ios-parts/$f" "$guest/usr/local/lib/$f"
+          done
           put "$parts/programs/switches.json" lib/switches.json
           # The one file that the official package does not have.
           tuned=lib/ikernel-gpu-tuned
@@ -332,11 +337,22 @@ jobs:
             word bin/ikernel "$w"
           done
           for w in charge-heat-limit perf-mode preferapn oneios_sileo_placed s25-cell-on; do word bin/oneios-tool "$w"; done
-          for w in charge_step nap_step mode_tick data_line_save 'a PC finds an iPhone on this port now'; do
+          for w in charge_step nap_step mode_tick data_line_save 'a PC finds an iPhone on this port now' 'mC on average'; do
             word scripts/oneios_switch.sh "$w"
           done
-          for w in charge_restore 'Android has its USB port back'; do word scripts/oneios_return.sh "$w"; done
+          for w in charge_restore 'Android has its USB port back' "is the camera driver's again"; do
+            word scripts/oneios_return.sh "$w"
+          done
+          for w in 'its side button pressed' 'the swipe that woke iOS' 'VoiceMemos spatial capture'; do word bin/ikernel "$w"; done
+          for w in ikernel-island 'swipe up in AOD' spay_enable "iOS's programs"; do word bin/xnuhost "$w"; done
+          for w in rehearsal stand-in; do word bin/oneios-audio "$w"; done
+          word bin/oneios-camera 'flash LED again'
+          for w in ikernel-island= ONEIOS_ISLAND_AUTO; do word bin/oneios-tool "$w"; done
           word "$guest/Applications/OneiOS.app/OneiOS" 'Naps with Screen Off'
+          for w in 'Full Size Around the Camera' 'Busiest Programs' 'AirDrop Radio'; do
+            word "$guest/Applications/OneiOS.app/OneiOS" "$w"
+          done
+          word "$guest/usr/local/lib/liboneios-ultra-island.dylib" SM-S931
           for w in ONEIOS_SPRINGBOARD_WATCH OneiOSDisplayState BLSDisableFlipbookAttribute; do
             word "$guest/usr/local/lib/liboneios-boot-guard.dylib" "$w"
           done
