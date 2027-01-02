@@ -333,7 +333,7 @@ pub fn busiest(
         };
         *sums.entry(who).or_default() += d;
     }
-    let share = |d: u64| if dt == 0 { 0 } else { ((d * 100 * ncpu + dt / 2) / dt) as u32 };
+    let share = |d: u64| (d * 100 * ncpu + dt / 2).checked_div(dt).unwrap_or(0) as u32;
     let mut v: Vec<(String, u32)> = sums.into_iter().map(|(n, d)| (n, share(d))).filter(|e| e.1 >= 3).collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     v.truncate(n);
