@@ -1159,9 +1159,10 @@ pub(crate) fn receiver_of(id: u32, gen: u32) -> Receiver {
 }
 
 /// Under the IPC lock: the message that was queued at `dest` asks for an answer at the port the task calls `reply`.
-fn note_asked(reply: u32, disposition: u32, dest: u32, id: u32) {
+/// Gives the pid of who was asked where that one is to come forward (`proc::needed::need`, without the lock).
+fn note_asked(reply: u32, disposition: u32, dest: u32, id: u32) -> Option<i32> {
     if disposition != 21 {
-        return;
+        return None;
     }
     let e = entry(reply);
     // SAFETY: hold g->lock.
@@ -1170,6 +1171,9 @@ fn note_asked(reply: u32, disposition: u32, dest: u32, id: u32) {
             let p = port_ptr((*e).port);
             ((*p).asked_port, (*p).asked_gen, (*p).asked_id) = (dest, (*port_ptr(dest)).gen, id);
         }
+        let to = port_ptr(dest);
+        let holder = if (*to).recv_task < 0 && (*to).in_queue_of != 0 { port_ptr((*to).in_queue_of) } else { to };
+        proc::needed::behind((*holder).recv_task)
     }
 }
 
@@ -6338,6 +6342,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
         let bank_sender = (a.voucher != 0 && matches!((a.bits >> 16) & 0x1f, 17 | 19)).then(proc::bank_identity);
         let mut send_err = MACH_MSG_SUCCESS as u64;
         let mut deallocs = DeallocList::new();
+        let mut needed = None;
         {
             let _h = match wait_for_room(a) {
                 Ok(hold) => hold,
@@ -6411,7 +6416,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                             (*m).dest_right = right;
                             (*m).owns_dest_send = right == R_SEND;
                         }
-                        note_asked(a.local, (a.bits >> 8) & 0x1F, dest_id, a.id);
+                        needed = note_asked(a.local, (a.bits >> 8) & 0x1F, dest_id, a.id);
                         enqueue(dest_id, m);
                     } else if right == R_SEND {
                         drop_send(dest_id);
@@ -6420,6 +6425,9 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
             }
         }
         deallocs.run();
+        if let Some(pid) = needed {
+            proc::needed::need(pid);
+        }
         if send_err != 0 {
             return send_err;
         }

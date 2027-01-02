@@ -70,6 +70,7 @@ fn a_program_s_part_goes_by_its_whole_name() {
         b"/System/Library/CoreServices/SpringBoard.app/SpringBoard".as_slice(),
         b"/usr/libexec/backboardd", // ahead of all by its class (threads.rs)
         b"/usr/libexec/geod",       // audiomxd waits for it
+        b"/usr/libexec/sharingd",   // AirDrop and the share sheet
         b"/usr/sbin/audiomxd",
         b"/usr/libexec/searchd2",
         b"/searchd/x",
@@ -240,4 +241,38 @@ fn a_daemon_is_confined_until_its_time_is_up_and_an_exec_gives_the_cores_back() 
     assert!(is(Part::Usual) && now() == mine);
     // SAFETY: two words of the arena.
     unsafe { assert_eq!(((*s).first.load(Ordering::Relaxed), (*s).later.load(Ordering::Relaxed)), (0, 3)) };
+}
+
+/// The thread that ends the part is told when a program in use waits for the daemon (`proc/needed.rs`).
+#[test]
+fn a_daemon_that_is_needed_goes_on_at_once() {
+    if !crate::kevent::tests::isolated_kevent_test() {
+        return;
+    }
+    let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    shm::init();
+    crate::proc::init_first(1);
+    let own = home_cores::affinity(0).unwrap();
+    let mine = listed(&own);
+    if mine.len() < 2 {
+        return;
+    }
+    assert!(CORES.set(Cores { slower: own, all: own }).is_ok());
+    let s = shm::make::<Shared>(1);
+    // SAFETY: a word of the arena.
+    unsafe { (*s).began.store(coarse_ms(), Ordering::Relaxed) };
+    SHARED.store(s, Ordering::Release);
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::yield_now();
+        }
+    };
+    begin(b"/usr/libexec/contactsd");
+    assert!(is(Part::Later) && confined());
+    needed::tests::somebody_needs_this_one();
+    wait_for("the first minute is over for it", &|| is(Part::Usual) && !confined());
+    wait_for("its thread ended", &|| WAITER.load(Ordering::Acquire) == 0);
+    assert_eq!(listed(&home_cores::affinity(0).unwrap()), mine);
 }

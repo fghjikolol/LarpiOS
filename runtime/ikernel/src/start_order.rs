@@ -9,7 +9,8 @@
 //!
 //! Given every core then, those daemons fill them all for another minute or more, together, and heat the phone. So after
 //! the first minute each gets the slower cores only (with `background_cores` the few of them that background work has),
-//! after everybody else, until it is quiet by itself.
+//! after everybody else, until it is quiet by itself. One that a program in use waits for is let go at once
+//! (`proc/needed.rs`).
 //!
 //! It goes by name: what a daemon will do, and who will wait for it, is not known at its start. One that is missing from
 //! the lists runs as before. Where the phone's row asks for it (`ONEIOS_START_ORDER=1`), and off with
@@ -23,6 +24,7 @@ use std::sync::OnceLock;
 use crate::features::{self, Feature};
 use crate::global::Global;
 use crate::lock::Lock;
+use crate::proc::needed::{self, Held};
 use crate::{background_cores, home_cores, shm, threads};
 
 const kStartMs: i64 = 60_000;
@@ -64,7 +66,8 @@ const FIRST: &[&[u8]] = &[
 ];
 
 /// Not here: apsd, whose pushes and calls should come through at once, and geod: audiomxd asks it before it answers
-/// anybody, and SpringBoard waits for that through liveactivitiesd.
+/// anybody, and SpringBoard waits for that through liveactivitiesd. Nor sharingd, which iDroid has here: it answers other
+/// devices over AirDrop, which iDroid does not have and which give up after a few seconds, and it makes the share sheet.
 const LATER: &[&[u8]] = &[
     b"CallHistorySyncHelper",
     b"IMDPersistenceAgent",
@@ -117,7 +120,6 @@ const LATER: &[&[u8]] = &[
     b"remindd",
     b"searchd",
     b"searchpartyd",
-    b"sharingd",
     b"siriactionsd",
     b"sirittsd",
     b"spaceattributiond",
@@ -335,6 +337,7 @@ pub fn nice(usual: i32) -> i32 {
 fn end_part(last: bool) {
     let _hold = Ending::hold();
     let was = PART.swap(Part::Usual as u8, Ordering::AcqRel);
+    needed::held_back(Held::No);
     if was == Part::First as u8 || was == Part::Last as u8 {
         threads::apply_nice_again();
     }
@@ -356,6 +359,7 @@ fn ease() {
     if PART.compare_exchange(later, last, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
+    needed::held_back(Held::Last);
     threads::apply_nice_again();
     if let Some(cores) = CORES.get() {
         // SAFETY: written under ENDING, which is held.
@@ -368,7 +372,9 @@ fn wait_until_quiet() {
     let (mut cpu, mut at) = (cpu_ms(), coarse_ms());
     let longest = if background_cores::on() { kLongestOnFewMs } else { kLongestMs };
     while is(Part::Last) && left_ms(longest) != 0 {
-        wait_ms(kLookMs);
+        if needed::sleep_unless_needed(kLookMs) {
+            return;
+        }
         let (cpu_now, now) = (cpu_ms(), coarse_ms());
         if quiet(cpu_now - cpu, now - at) {
             return;
@@ -386,9 +392,11 @@ extern "C" fn waiter_main(_: *mut c_void) -> *mut c_void {
             move_thread(&cores.slower, &cores.all, 0, &LINUX);
         }
     }
-    loop {
+    let mut needed = false;
+    while !needed {
         match left_ms(kStartMs) {
             0 => break,
+            left if is(Part::Later) => needed = needed::sleep_unless_needed(left),
             left => wait_ms(left),
         }
     }
@@ -399,8 +407,10 @@ extern "C" fn waiter_main(_: *mut c_void) -> *mut c_void {
             s.later.load(Ordering::Relaxed)
         );
     }
-    ease();
-    wait_until_quiet();
+    if !needed {
+        ease();
+        wait_until_quiet();
+    }
     WAITER.store(0, Ordering::Release);
     end_part(false);
     if CONFINED.load(Ordering::Acquire) {
@@ -466,6 +476,7 @@ pub fn begin(path: &[u8]) {
         // SAFETY: under ENDING.
         unsafe { *FEW.get() = few };
         CONFINED.store(true, Ordering::Release);
+        needed::held_back(Held::FirstMinute);
         s.later.fetch_add(1, Ordering::Relaxed);
     }
     PART.store(part as u8, Ordering::Release);

@@ -6,9 +6,9 @@
 //! program in use waits for its answer. Indexing after an update, a library that is analyzed or a sync that starts over
 //! and over then costs an iPhone little. Here each of them has every core, and together they fill them all.
 //!
-//! Who waits for whom is not followed, so launchd's process looks at what they do: one that takes nearly half a core or
-//! more for eight seconds goes to those few cores until it is quiet. What somebody waits for is answered sooner than that,
-//! and a long job of somebody's goes on there, next to fewer others.
+//! So launchd's process looks at what they do: one that takes nearly half a core or more for eight seconds goes to those
+//! few cores until it is quiet, or until a program in use waits for its answer (`needed.rs`). A long job that nobody waits
+//! for goes on there, next to fewer others.
 
 use core::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -91,7 +91,7 @@ fn mark(slot: usize, was: &Seen, few: bool) -> bool {
     unsafe {
         let _hold = shm::Hold::new(&(*t).lock);
         let p: &Proc = &(&(*t).procs)[slot];
-        let same = p.used && !p.exited && p.pid == was.pid && p.host_pid == was.host;
+        let same = p.used && !p.exited && p.pid == was.pid && p.host_pid == was.host && !(few && p.is_needed());
         if same {
             p.on_few.store(few, Ordering::Release);
         }
@@ -110,21 +110,22 @@ pub(super) fn look(now: i64) {
         return;
     }
     state.last = now;
-    let mut daemons: Vec<(usize, i32, i32, [u8; 17])> = Vec::with_capacity(kMaxProcs);
+    let mut daemons: Vec<(usize, i32, i32, [u8; 17], bool)> = Vec::with_capacity(kMaxProcs);
     let t = table_ptr();
     // SAFETY: copies scalars under the table's lock.
     unsafe {
         let _hold = shm::Hold::new(&(*t).lock);
         for (k, p) in (*t).procs.iter().enumerate() {
             if p.used && !p.exited && p.host_pid > 0 && p.pid > 1 && may_wait(p.spawn_type, cbuf(&p.path).to_bytes()) {
-                daemons.push((k, p.pid, p.host_pid, p.comm));
+                daemons.push((k, p.pid, p.host_pid, p.comm, p.is_needed()));
             }
         }
     }
     let was = std::mem::take(&mut state.seen);
-    for (slot, pid, host, comm) in daemons {
+    for (slot, pid, host, comm, needed) in daemons {
         let Some(cpu) = cpu_ns(host) else { continue };
-        let known = was.iter().find(|s| s.pid == pid && s.host == host);
+        // Who is needed was let go (`needed.rs`), and is looked at anew once it is not.
+        let known = was.iter().find(|s| s.pid == pid && s.host == host && !needed);
         let mut one = known.copied().unwrap_or(Seen { pid, host, cpu_ns: cpu, at: now, busy: 0, few: false });
         if known.is_some() {
             let (step, percent) = one.step(cpu, now);

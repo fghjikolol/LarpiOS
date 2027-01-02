@@ -149,6 +149,11 @@ pub fn current_process_is_app() -> bool {
     current_process_sched_tier() == ProcessSchedTier::ForegroundApp
 }
 
+/// An app, or what draws the screen around it.
+pub fn current_process_is_on_screen() -> bool {
+    !matches!(current_process_sched_tier(), ProcessSchedTier::BackgroundPoster | ProcessSchedTier::Default)
+}
+
 static UI_FLOOR: AtomicBool = AtomicBool::new(false);
 static PROCESS_TIER: AtomicI32 = AtomicI32::new(ProcessSchedTier::Default as i32);
 

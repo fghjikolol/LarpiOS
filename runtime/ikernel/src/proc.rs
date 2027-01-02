@@ -29,6 +29,7 @@ use crate::{
 
 mod busy;
 mod memory;
+pub(crate) mod needed;
 mod retention;
 mod spawn;
 pub(crate) use memory::{
@@ -400,8 +401,11 @@ struct Proc {
     udp_tx_packets: AtomicU64,
     dirty: memory::Dirty,
     memstat: memory::Status,
-    spawn_type: u32,    // the process type of its posix_spawn attributes (inherited by a fork)
-    on_few: AtomicBool, // busy.rs keeps it on the cores of background work
+    spawn_type: u32,     // the process type of its posix_spawn attributes (inherited by a fork)
+    on_few: AtomicBool,  // busy.rs keeps it on the cores of background work
+    held_back: AtomicU8, // needed::Held: start_order.rs keeps it behind the others
+    needed: AtomicI64,   // needed.rs: until then a program in use waits for it (ms)
+    need_seq: AtomicU32, // bumped with it
     memorystatus_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
@@ -2582,6 +2586,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     }
     crate::background_cores::begin();
     crate::waits::begin_program();
+    needed::begin_program();
     threads::reset_own_state_exec();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;

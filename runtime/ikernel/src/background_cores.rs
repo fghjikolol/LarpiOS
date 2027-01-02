@@ -11,8 +11,8 @@
 //! Where the phone's row asks for it (`ONEIOS_BACKGROUND_CORES=N`) these threads share N of the slower cores. Off with
 //! `ikernel-features=-background-cores`.
 //!
-//! Most of iOS's daemons are adaptive ones, which XNU keeps in the background unless a program in use waits for them. Who
-//! waits for them is not followed here, so they have every core until they work for long (`proc/busy.rs`).
+//! Most of iOS's daemons are adaptive ones, which XNU keeps in the background unless a program in use waits for them.
+//! Here they have every core until they work for long (`proc/busy.rs`), and again when one waits (`proc/needed.rs`).
 //!
 //! The others may wait for a background thread. XNU then gives the holder of an unfair lock the priority of whoever waits
 //! for it, and libdispatch raises a worker that more urgent work waits behind (bsdthread_ctl's overrides). Both are done

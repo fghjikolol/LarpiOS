@@ -918,8 +918,8 @@ off). A reply port remembers where the message went that is not answered yet. Af
 any other thread, `xnuhost.log` has who was asked:
 
 ```
-ikernel: long wait: Photos (pid 220, main thread 5120) has waited 3 s for an answer of sharingd (pid 88), which has read message 0x10000000
-ikernel: long wait: Photos (pid 220, thread 5120) went on after 12.4 s
+ikernel: long wait: MobileSlideShow (pid 220, main thread 5120) has waited 3 s for an answer of sharingd (pid 88), which has read message 0x10000000
+ikernel: long wait: MobileSlideShow (pid 220, thread 5120) went on after 12.4 s
 ```
 
 `which has not read` means that the daemon does not look at its port. `a service that is not running` means that launchd still
