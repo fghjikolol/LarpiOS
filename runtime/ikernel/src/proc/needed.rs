@@ -10,15 +10,20 @@
 //!
 //! So one that is asked is let go: at once, when an app in use wants an answer and iOS's first minute is over. Before,
 //! while the Home Screen needs the cores, only when somebody has waited for the answer for longer than a moment
-//! (`waits.rs`). It is not sent back while the questions go on.
+//! (`waits.rs`). It is not sent back while the questions go on. Whoever it waits for itself comes forward with it, as XNU
+//! hands importance on to the questions that are on their way.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::{by_pid, self_ptr, shm, table_ptr, Proc};
 use crate::{background_cores, threads};
 
 /// How long after a question the daemon counts as needed. One is rarely the only one.
 const kLastsMs: i64 = 10_000;
+/// So many threads of a process can say whom they wait for (`Proc::asks`).
+pub(super) const kAsks: usize = 6;
+/// From one who waits to the next, so many at most.
+const kChain: usize = 8;
 /// The log names so many for each program that asks.
 const kLines: u32 = 12;
 static LINES: AtomicU32 = AtomicU32::new(0);
@@ -77,27 +82,57 @@ pub(crate) fn behind(task: i32) -> Option<i32> {
     }
     // SAFETY: a slot of the shared table, of which only atomics and the pid are read. At worst another process that took
     // the slot is let go.
-    let p: &Proc = unsafe { (&(*t).procs).get(usize::try_from(task).ok()?)? };
+    let procs = unsafe { &(*t).procs };
+    let p: &Proc = procs.get(usize::try_from(task).ok()?)?;
     (p.is_behind() && in_use()).then_some(p.pid)
 }
 
-/// Somebody at the screen needs the answer of `pid`.
+/// A thread of this process has waited for `pid` for a moment, and nobody needs this process. It is to come forward as
+/// soon as somebody does ([`need`]). What it gives is for [`has_answer`].
+pub(crate) fn waits_for(pid: i32) -> Option<usize> {
+    let free = |at: &AtomicI32| at.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+    me()?.asks.iter().position(free)
+}
+
+pub(crate) fn has_answer(at: usize) {
+    if let Some(me) = me() {
+        me.asks[at].store(0, Ordering::Release);
+    }
+}
+
+/// Somebody at the screen needs the answer of `pid`, and of everybody it waits for.
 pub(crate) fn need(pid: i32) {
+    let mut chain = [pid; kChain];
+    let (mut at, mut end) = (0, 1);
+    while at < end {
+        for pid in need_one(chain[at]) {
+            if pid > 1 && end < kChain && !chain[..end].contains(&pid) {
+                chain[end] = pid;
+                end += 1;
+            }
+        }
+        at += 1;
+    }
+}
+
+/// Gives whom its threads wait for.
+fn need_one(pid: i32) -> [i32; kAsks] {
     let t = table_ptr();
     if t.is_null() || pid <= 1 {
-        return;
+        return [0; kAsks];
     }
     // SAFETY: the lock guards the slot; what is used after it is an atomic of the shared table, which stays mapped.
-    let (was_on_few, was_held, host, comm, seq) = unsafe {
+    let (was_on_few, was_held, host, comm, seq, asks) = unsafe {
         let _hold = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() || (*p).exited || (*p).host_pid <= 0 || p == self_ptr() {
-            return;
+            return [0; kAsks];
         }
         let p: &Proc = &*p;
         p.needed.store(now_ms() + kLastsMs, Ordering::Release);
         let held = p.held_back.load(Ordering::Acquire) != Held::No as u8;
-        (p.on_few.swap(false, Ordering::AcqRel), held, p.host_pid, p.comm, &p.need_seq)
+        let asks = p.asks.each_ref().map(|ask| ask.load(Ordering::Acquire));
+        (p.on_few.swap(false, Ordering::AcqRel), held, p.host_pid, p.comm, &p.need_seq, asks)
     };
     if was_on_few {
         background_cores::place_process(host, false);
@@ -110,6 +145,7 @@ pub(crate) fn need(pid: i32) {
         let mine = unsafe { (*self_ptr()).comm };
         logf!("ikernel: importance: %s waits for %s (pid %d): it comes forward", mine.as_ptr(), comm.as_ptr(), pid);
     }
+    asks
 }
 
 /// `start_order.rs` says whether it holds this process back.
@@ -141,6 +177,7 @@ pub(crate) fn begin_program() {
     if let Some(me) = me() {
         me.needed.store(0, Ordering::Release);
         me.held_back.store(Held::No as u8, Ordering::Release);
+        me.asks.iter().for_each(|ask| ask.store(0, Ordering::Release));
     }
 }
 
@@ -162,11 +199,15 @@ pub(crate) mod tests {
     fn daemon() -> &'static Proc {
         shm::init();
         super::super::init_first(1);
+        another(1, DAEMON)
+    }
+
+    fn another(slot: usize, pid: i32) -> &'static Proc {
         // SAFETY: a fresh table, and a slot that nobody uses.
         unsafe {
-            let p = core::ptr::addr_of_mut!((*table_ptr()).procs[1]);
+            let p = core::ptr::addr_of_mut!((*table_ptr()).procs[slot]);
             core::ptr::write_bytes(p, 0, 1);
-            ((*p).used, (*p).pid, (*p).host_pid) = (true, DAEMON, i32::MAX - 7);
+            ((*p).used, (*p).pid, (*p).host_pid) = (true, pid, i32::MAX - slot as i32);
             &*p
         }
     }
@@ -209,6 +250,28 @@ pub(crate) mod tests {
         }
         begin_program();
         assert!(!me().unwrap().is_needed());
+    }
+
+    #[test]
+    fn whoever_the_daemon_waits_for_comes_forward_with_it() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let (first, second, other) = (daemon(), another(2, DAEMON + 1), another(3, DAEMON + 2));
+        second.on_few.store(true, Ordering::Release);
+        first.asks[3].store(DAEMON + 1, Ordering::Release);
+        second.asks[0].store(DAEMON, Ordering::Release); // and round again
+        need(DAEMON);
+        assert!(first.is_needed() && second.is_needed() && !other.is_needed());
+        assert!(!second.on_few.load(Ordering::Acquire));
+
+        // Threads of this process that wait, one more than there is room for.
+        let at: Vec<_> = (0..=kAsks).map(|_| waits_for(DAEMON)).collect();
+        assert_eq!((at[0], at[kAsks - 1], at[kAsks]), (Some(0), Some(kAsks - 1), None));
+        has_answer(2);
+        assert_eq!(waits_for(DAEMON + 2), Some(2));
+        begin_program();
+        assert_eq!(waits_for(DAEMON), Some(0), "another program runs here now");
     }
 
     #[test]

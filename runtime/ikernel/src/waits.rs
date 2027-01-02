@@ -25,7 +25,7 @@ use crate::{background_cores, proc, signals};
 const kSlowAppNs: i64 = 3_000_000_000;
 /// Any other thread. Daemons ask each other for things that take a while.
 const kSlowNs: i64 = 8_000_000_000;
-/// After so long who was asked comes forward: the main thread of a program in use, and its other threads. Most answers
+/// After so long who was asked comes forward: the main thread of a program in use, and any other thread. Most answers
 /// are there sooner, and a start of iOS has thousands of them.
 const kNeedMainNs: i64 = 100_000_000;
 const kNeedNs: i64 = 300_000_000;
@@ -51,6 +51,8 @@ pub(crate) struct Watch {
     /// When who was asked is to come forward, in ns from `began`. 0: nobody is.
     need: i64,
     asks: u8,
+    /// Where this process says whom the thread waits for ([`needed::waits_for`]).
+    noted: Option<usize>,
     /// When to say it. 0: not at all.
     limit: i64,
     said: bool,
@@ -112,7 +114,7 @@ fn on_main_thread() -> bool {
 
 impl Watch {
     pub(crate) const fn new() -> Self {
-        Self { what: None, began: 0, need: 0, asks: 0, limit: 0, said: false }
+        Self { what: None, began: 0, need: 0, asks: 0, noted: None, limit: 0, said: false }
     }
 
     /// The thread is about to wait. Only the first word counts.
@@ -126,8 +128,8 @@ impl Watch {
         if what == For::Own && !main {
             return;
         }
-        if what != For::Own && background_cores::on() && needed::in_use() {
-            self.need = if first { kNeedMainNs } else { kNeedNs };
+        if what != For::Own && background_cores::on() {
+            self.need = if first && needed::in_use() { kNeedMainNs } else { kNeedNs };
         }
         if features::on(Feature::LongWaits) {
             self.limit = if main { kSlowAppNs } else { kSlowNs };
@@ -163,9 +165,14 @@ impl Watch {
             // launchd holds the port until the daemon runs: it is asked again then, as is one that goes on waiting.
             let again = match what {
                 For::Answer { port, gen, .. } => match ipc::receiver_of(port, gen) {
-                    Receiver::Task { pid, .. } if pid > 1 => {
+                    Receiver::Task { pid, .. } if pid > 1 && needed::in_use() => {
                         needed::need(pid);
                         kNeedAgainNs
+                    }
+                    // Nobody at the screen waits for this process. Whoever does later needs that one as well.
+                    Receiver::Task { pid, .. } if pid > 1 => {
+                        self.noted = needed::waits_for(pid);
+                        0
                     }
                     _ => kNeedNs,
                 },
@@ -243,6 +250,9 @@ fn say(what: For, waited: i64) {
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        if let Some(at) = self.noted {
+            needed::has_answer(at);
+        }
         if !self.said {
             return;
         }
@@ -300,7 +310,7 @@ mod tests {
 
     fn watch(ago_ms: i64, limit_ms: i64) -> Watch {
         let (began, limit) = (now_ns() - ago_ms * 1_000_000, limit_ms * 1_000_000);
-        Watch { what: Some(For::Own), began, need: 0, asks: 0, limit, said: false }
+        Watch { what: Some(For::Own), began, need: 0, asks: 0, noted: None, limit, said: false }
     }
 
     /// A wait is cut into two goes at most, and never made longer.

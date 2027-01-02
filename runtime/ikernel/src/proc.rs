@@ -406,6 +406,7 @@ struct Proc {
     held_back: AtomicU8, // needed::Held: start_order.rs keeps it behind the others
     needed: AtomicI64,   // needed.rs: until then a program in use waits for it (ms)
     need_seq: AtomicU32, // bumped with it
+    asks: [AtomicI32; needed::kAsks], // needed.rs: whom its threads have waited for for a moment (pids)
     memorystatus_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
