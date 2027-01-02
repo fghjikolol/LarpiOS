@@ -355,7 +355,7 @@ jobs:
           word bin/ikernel-gpuhost rvg_android_reclaim_unused
           for w in rehearsal stand-in; do word bin/oneios-audio "$w"; done
           word bin/oneios-camera 'flash LED again'
-          for w in ikernel-island= ONEIOS_ISLAND_AUTO; do word bin/oneios-tool "$w"; done
+          for w in 'invalid ikernel-island value' ONEIOS_ISLAND_AUTO; do word bin/oneios-tool "$w"; done
           word "$guest/Applications/OneiOS.app/OneiOS" 'Naps with Screen Off'
           for w in 'Full Size Around the Camera' 'Busiest Programs' 'AirDrop Radio'; do
             word "$guest/Applications/OneiOS.app/OneiOS" "$w"
